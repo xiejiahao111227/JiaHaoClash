@@ -150,6 +150,7 @@ flutter build apk --release --target-platform android-arm64
 - `flutter --no-version-check build apk --release --target-platform android-arm64`：成功（构建日志未入库）
 - 用 `aapt2 dump badging` 核对 APK：`versionName=1.0.0-pre.2`、`versionCode=2026122702`、`application-label=嘉豪Clash`、`minSdk=24`、`targetSdk=37`、native-code 仍为三套 ABI
 - 本地 APK 大小 54,021,695 字节，SHA-256 为 `a8f7b83e…0064`，与仓库根目录 APK、校验文件和 GitHub Release 资产一致
+- 用更新代码实际请求 GitHub API：`checkForUpdate(UpdateChannel.stable, installedVersion: '1.0.0-pre.1')` 正确发现 `v1.0.0-pre.2`，返回的资产名与 `JiaHaoClash-1.0.0-pre.2-arm64-release.apk`、`JiaHaoClash-1.0.0-pre.2-SHA256SUMS.txt` 一致；`parseReleaseBody` 从实际 Release 说明中解析出 7 条本次更新；`UpdateChannel.pre` 的 `/releases` 列表也能找到该版本；已安装版本为 pre.2 时返回空（视为最新）
 
 已知限制与未验证项：
 
