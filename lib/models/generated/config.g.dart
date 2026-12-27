@@ -33,6 +33,7 @@ _AppSettingProps _$AppSettingPropsFromJson(
   trafficStatistics: json['trafficStatistics'] as bool? ?? true,
   showNotificationStopAction:
       json['showNotificationStopAction'] as bool? ?? true,
+  liveUpdates: json['liveUpdates'] as bool? ?? true,
   autoLaunch: json['autoLaunch'] as bool? ?? false,
   silentLaunch: json['silentLaunch'] as bool? ?? false,
   autoRun: json['autoRun'] as bool? ?? false,
@@ -124,6 +125,7 @@ Map<String, dynamic> _$AppSettingPropsToJson(_AppSettingProps instance) =>
       'onlyStatisticsProxy': instance.onlyStatisticsProxy,
       'trafficStatistics': instance.trafficStatistics,
       'showNotificationStopAction': instance.showNotificationStopAction,
+      'liveUpdates': instance.liveUpdates,
       'autoLaunch': instance.autoLaunch,
       'silentLaunch': instance.silentLaunch,
       'autoRun': instance.autoRun,
@@ -508,6 +510,9 @@ Map<String, dynamic> _$TextScaleToJson(_TextScale instance) =>
     <String, dynamic>{'enable': instance.enable, 'scale': instance.scale};
 
 _ThemeProps _$ThemePropsFromJson(Map<String, dynamic> json) => _ThemeProps(
+  skin:
+      $enumDecodeNullable(_$ThemeSkinEnumMap, json['skin']) ??
+      ThemeSkin.appleLiquidGlass,
   primaryColor: (json['primaryColor'] as num?)?.toInt(),
   primaryColors:
       (json['primaryColors'] as List<dynamic>?)
@@ -531,7 +536,7 @@ _ThemeProps _$ThemePropsFromJson(Map<String, dynamic> json) => _ThemeProps(
         _$LiquidGlassModeEnumMap,
         _readLiquidGlass(json, 'liquidGlass'),
       ) ??
-      LiquidGlassMode.none,
+      LiquidGlassMode.standard,
   textScale: json['textScale'] == null
       ? const TextScale()
       : TextScale.fromJson(json['textScale'] as Map<String, dynamic>),
@@ -540,6 +545,7 @@ _ThemeProps _$ThemePropsFromJson(Map<String, dynamic> json) => _ThemeProps(
 
 Map<String, dynamic> _$ThemePropsToJson(_ThemeProps instance) =>
     <String, dynamic>{
+      'skin': _$ThemeSkinEnumMap[instance.skin]!,
       'primaryColor': instance.primaryColor,
       'primaryColors': instance.primaryColors,
       'themeMode': _$ThemeModeEnumMap[instance.themeMode]!,
@@ -551,6 +557,11 @@ Map<String, dynamic> _$ThemePropsToJson(_ThemeProps instance) =>
       'textScale': instance.textScale,
       'systemFontFamily': instance.fontFamily,
     };
+
+const _$ThemeSkinEnumMap = {
+  ThemeSkin.appleLiquidGlass: 'appleLiquidGlass',
+  ThemeSkin.hyperOs: 'hyperOs',
+};
 
 const _$ThemeModeEnumMap = {
   ThemeMode.system: 'system',

@@ -1730,16 +1730,25 @@ void main() {
     );
   });
 
-  test('shared state carries the notification stop action switch', () async {
-    loadAppLocalizations(const Locale('en'));
-    container.listen(sharedStateProvider, (_, _) {});
-    expect(container.read(sharedStateProvider).showStopAction, true);
+  test(
+    'shared state carries the notification stop action and live updates switches',
+    () async {
+      loadAppLocalizations(const Locale('en'));
+      container.listen(sharedStateProvider, (_, _) {});
+      expect(container.read(sharedStateProvider).showStopAction, true);
+      expect(container.read(sharedStateProvider).liveUpdates, true);
 
-    container
-        .read(appSettingProvider.notifier)
-        .update((state) => state.copyWith(showNotificationStopAction: false));
-    expect(container.read(sharedStateProvider).showStopAction, false);
-  });
+      container
+          .read(appSettingProvider.notifier)
+          .update((state) => state.copyWith(showNotificationStopAction: false));
+      expect(container.read(sharedStateProvider).showStopAction, false);
+
+      container
+          .read(appSettingProvider.notifier)
+          .update((state) => state.copyWith(liveUpdates: false));
+      expect(container.read(sharedStateProvider).liveUpdates, false);
+    },
+  );
 
   test('shared state follows the locale whose messages are loaded', () async {
     container.listen(sharedStateProvider, (_, _) {});

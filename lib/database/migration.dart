@@ -229,7 +229,9 @@ Config _followDefaultColor(Config config) {
   return config.copyWith(
     themeProps: theme.copyWith(
       primaryColor: untouched ? defaultPrimaryColor : theme.primaryColor,
-      primaryColors: colors.contains(defaultPrimaryColor)
+      primaryColors: untouched
+          ? defaultPrimaryColors
+          : colors.contains(defaultPrimaryColor)
           ? colors
           : [defaultPrimaryColor, ...colors],
     ),

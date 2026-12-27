@@ -2,9 +2,11 @@ import 'dart:async';
 
 import 'package:fl_clash/common/common.dart';
 import 'package:fl_clash/common/launch.dart';
+import 'package:fl_clash/core/service_probe.dart';
 import 'package:fl_clash/enum/enum.dart';
 import 'package:fl_clash/plugins/app.dart';
 import 'package:fl_clash/plugins/service.dart';
+import 'package:fl_clash/providers/outbound_ip.dart';
 import 'package:fl_clash/providers/providers.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -20,6 +22,28 @@ class AndroidManager extends ConsumerStatefulWidget {
 
 class _AndroidContainerState extends ConsumerState<AndroidManager>
     with ServiceListener {
+  bool _liveUpdateExitWatched = false;
+
+  void _watchExitForLiveUpdates() {
+    if (_liveUpdateExitWatched ||
+        ref.read(runTimeProvider) == null ||
+        !ref.read(appSettingProvider).liveUpdates) {
+      return;
+    }
+    _liveUpdateExitWatched = true;
+    final probe = ref.read(outboundIpProbeProvider.notifier);
+    probe.watch(routedOutbound);
+    probe.refresh(const [routedOutbound]);
+  }
+
+  void _stopLiveUpdateExitWatch() {
+    if (!_liveUpdateExitWatched) {
+      return;
+    }
+    _liveUpdateExitWatched = false;
+    ref.read(outboundIpProbeProvider.notifier).unwatch(routedOutbound);
+  }
+
   @override
   void initState() {
     super.initState();
@@ -55,6 +79,23 @@ class _AndroidContainerState extends ConsumerState<AndroidManager>
       (_, next) => _setUsageRecording(next),
       fireImmediately: true,
     );
+    ref.listenManual(runTimeProvider, (prev, next) {
+      if (next == null) {
+        _stopLiveUpdateExitWatch();
+      } else if (prev == null) {
+        _watchExitForLiveUpdates();
+      }
+    }, fireImmediately: true);
+    ref.listenManual(appSettingProvider.select((state) => state.liveUpdates), (
+      _,
+      next,
+    ) {
+      if (next) {
+        _watchExitForLiveUpdates();
+      } else {
+        _stopLiveUpdateExitWatch();
+      }
+    });
     ref.read(setupActionProvider.notifier).observeService();
     service?.addListener(this);
     app?.onPackagesChanged = _reloadPackages;

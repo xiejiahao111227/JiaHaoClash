@@ -124,6 +124,10 @@ class ThemeSummary extends ConsumerWidget {
                 runSpacing: 8,
                 children: [
                   capsule(
+                    const GlyphIcon(AppGlyphs.layers, size: 16),
+                    theme.skin.label,
+                  ),
+                  capsule(
                     _dot(16, colorScheme.primary),
                     theme.colorStyle.label,
                   ),

@@ -10,6 +10,9 @@ data class SharedState(
     val stopText: String = "Stop",
     val onlyStatisticsProxy: Boolean = false,
     val showStopAction: Boolean = true,
+    val liveUpdates: Boolean = true,
+    val exitCountryCode: String = "",
+    val exitIp: String = "",
     val mitm: Boolean = false,
     val vpnOptions: VpnOptions? = null,
     /** Where the controller listens, empty when it is closed. */

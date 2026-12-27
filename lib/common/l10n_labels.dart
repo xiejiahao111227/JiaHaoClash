@@ -135,6 +135,16 @@ extension ColorStyleL10n on ColorStyle {
   }
 }
 
+extension ThemeSkinL10n on ThemeSkin {
+  String get label {
+    final appLocalizations = currentAppLocalizations;
+    return switch (this) {
+      ThemeSkin.appleLiquidGlass => appLocalizations.appleLiquidGlass,
+      ThemeSkin.hyperOs => appLocalizations.hyperOs,
+    };
+  }
+}
+
 extension LocaleL10n on Locale {
   String get label {
     final appLocalizations = currentAppLocalizations;

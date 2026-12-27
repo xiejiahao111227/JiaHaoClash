@@ -175,6 +175,9 @@ abstract class SharedState with _$SharedState {
     required String stopText,
     required bool onlyStatisticsProxy,
     @Default(true) bool showStopAction,
+    @Default(true) bool liveUpdates,
+    @Default('') String exitCountryCode,
+    @Default('') String exitIp,
     @Default(false) bool mitm,
 
     /// Where the controller listens, empty when it is closed, for Android's replay.

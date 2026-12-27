@@ -1049,6 +1049,18 @@ class AppLocalizationsZh extends AppLocalizations {
   String get showNotificationStopAction => '通知栏显示停止按钮';
 
   @override
+  String get themeSkin => '皮肤';
+
+  @override
+  String get appleLiquidGlass => 'Apple 液态玻璃';
+
+  @override
+  String get hyperOs => '澎湃 OS';
+
+  @override
+  String get liveUpdates => '实时活动通知';
+
+  @override
   String get pureBlackMode => '纯黑模式';
 
   @override
@@ -1338,14 +1350,14 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get disclaimerDesc =>
-      '在使用 FlClash（以下简称“本软件”）前，请仔细阅读并充分理解本声明。点击“同意”表示你已阅读并理解以下内容；如不想继续，可点击“退出”。';
+      '在使用嘉豪Clash（以下简称“本软件”，其基于 FlClash 修改）前，请仔细阅读并充分理解本声明。点击“同意”表示你已阅读并理解以下内容；如不想继续，可点击“退出”。';
 
   @override
   String get disclaimerSoftwareTitle => '软件性质';
 
   @override
   String get disclaimerSoftwareContent =>
-      '本软件是基于 Concord 内核的开源网络代理客户端，仅提供配置管理、规则分流与流量转发等本地工具功能。';
+      '本软件（嘉豪Clash）是基于开源项目 FlClash 修改的非官方版本，沿用 Concord 内核与 prism_ui 界面组件库，提供配置管理、规则分流、流量转发、主题自定义和 Android 实时活动通知（超级岛）等本地工具功能。';
 
   @override
   String get disclaimerNoServiceStatement =>
@@ -1356,7 +1368,7 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get disclaimerUsageContent =>
-      '任何人基于本软件开展的商业活动，包括付费分发、捆绑销售或作为商业服务的组成部分，均与本软件的开发者无关，开发者不为其提供背书、支持或担保。\n\n你须自行遵守所在国家或地区的法律法规，因违法使用本软件产生的后果由你自行承担。';
+      '任何人基于本软件开展的商业活动，包括付费分发、捆绑销售或作为商业服务的组成部分，均与嘉豪Clash维护者及 FlClash 上游作者无关，维护者不为其提供背书、支持或担保。\n\n你须自行遵守所在国家或地区的法律法规，因违法使用本软件产生的后果由你自行承担。';
 
   @override
   String get disclaimerResponsibilityTitle => '用户责任';
@@ -1384,7 +1396,7 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get disclaimerLiabilityContent =>
-      '在适用法律允许的最大范围内，开发者及所有贡献者均不对因使用或无法使用本软件而产生的任何直接、间接、偶然、特殊、惩罚性或后果性损害承担责任，包括但不限于数据丢失、设备损坏、网络异常、业务中断、利润损失或因此引起的任何法律纠纷，即使已被告知发生此类损害的可能性。';
+      '在适用法律允许的最大范围内，嘉豪Clash维护者、FlClash 上游作者及所有贡献者均不对因使用或无法使用本软件而产生的任何直接、间接、偶然、特殊、惩罚性或后果性损害承担责任，包括但不限于数据丢失、设备损坏、网络异常、业务中断、利润损失或因此引起的任何法律纠纷，即使已被告知发生此类损害的可能性。';
 
   @override
   String get disclaimerPrivacyTitle => '数据收集与隐私';
@@ -1398,7 +1410,7 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get disclaimerLicenseContent =>
-      '本软件以 GPL-3.0 协议开源，你可以依该协议运行、研究、修改和分发本软件；分发本软件或其修改版本时，须同样以 GPL-3.0 协议提供源代码并保留原有的版权声明。\n\n本软件包含的第三方组件（包括 Concord 内核）分别遵循其各自的开源协议。基于本软件修改或分发的版本所产生的任何问题，与原作者无关。';
+      '本软件是 FlClash 的修改版本，同样以 GPL-3.0 协议开源。你可以依该协议运行、研究、修改和分发本软件；分发本软件或其修改版本时，须同样以 GPL-3.0 协议提供源代码并保留原有的版权声明。\n\n本软件包含的第三方组件（包括 Concord 内核与 prism_ui）分别遵循其各自的开源协议。FlClash、Concord 与 prism_ui 归各自作者所有；嘉豪Clash维护者与上述原作者无从属关系，也不代表其立场。基于本软件修改或分发的版本所产生的任何问题，与原作者无关。';
 
   @override
   String get disclaimerChangesTitle => '声明变更';

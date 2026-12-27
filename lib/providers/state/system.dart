@@ -268,13 +268,23 @@ SharedState sharedState(Ref ref) {
       (state) => (
         onlyStatisticsProxy: state.onlyStatisticsProxy,
         showStopAction: state.showNotificationStopAction,
+        liveUpdates: state.liveUpdates,
       ),
     ),
+  );
+  final exit = ref.watch(
+    outboundIpProbeProvider.select((state) {
+      final info = state.valueOf(routedOutbound);
+      return (countryCode: info?.countryCode ?? '', ip: info?.ip ?? '');
+    }),
   );
   return SharedState(
     currentProfileName: currentProfileName,
     onlyStatisticsProxy: appSetting.onlyStatisticsProxy,
     showStopAction: appSetting.showStopAction,
+    liveUpdates: appSetting.liveUpdates,
+    exitCountryCode: exit.countryCode,
+    exitIp: exit.ip,
     stopText: currentAppLocalizations.stop,
     stopTip: currentAppLocalizations.stopVpn,
     startTip: currentAppLocalizations.startVpn,

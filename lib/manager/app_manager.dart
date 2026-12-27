@@ -6,10 +6,8 @@ import 'package:fl_clash/enum/enum.dart';
 import 'package:fl_clash/models/models.dart';
 import 'package:fl_clash/providers/mitm.dart';
 import 'package:fl_clash/providers/providers.dart';
-import 'package:fl_clash/state.dart';
 import 'package:fl_clash/ui/ui.dart';
 import 'package:fl_clash/widgets/icon.dart';
-import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -138,30 +136,8 @@ class AppEnvManager extends ConsumerWidget {
 
   const AppEnvManager({super.key, required this.child});
 
-  String? _bannerMessage({required bool developerBuild}) {
-    if (developerBuild) {
-      return 'DEVELOPER';
-    }
-    if (!globalState.isPre) {
-      return null;
-    }
-    return kDebugMode ? 'DEBUG' : globalState.appEnv.toUpperCase();
-  }
-
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
-    final message = _bannerMessage(
-      developerBuild: ref.watch(isDeveloperBuildProvider),
-    );
-    if (message == null) {
-      return child;
-    }
-    return Banner(
-      message: message,
-      location: BannerLocation.topEnd,
-      child: child,
-    );
-  }
+  Widget build(BuildContext context, WidgetRef ref) => child;
 }
 
 class _Sidebar extends ConsumerWidget {

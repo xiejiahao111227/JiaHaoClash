@@ -314,9 +314,7 @@ void main() {
   });
 
   group('liquid glass', () {
-    testWidgets('is off until a tier is chosen, and switches back', (
-      tester,
-    ) async {
+    testWidgets('starts on the Apple tier, and switches back', (tester) async {
       await pumpThemeView(tester);
       final group = find.ancestor(
         of: find.text('Liquid Glass').first,
@@ -325,15 +323,15 @@ void main() {
       Finder choice(String label) =>
           find.descendant(of: group, matching: find.text(label)).last;
 
-      expect(readTheme().liquidGlass, LiquidGlassMode.none);
-
-      await tester.tap(choice('Standard'));
-      await tester.pumpAndSettle();
       expect(readTheme().liquidGlass, LiquidGlassMode.standard);
 
       await tester.tap(choice('None'));
       await tester.pumpAndSettle();
       expect(readTheme().liquidGlass, LiquidGlassMode.none);
+
+      await tester.tap(choice('Standard'));
+      await tester.pumpAndSettle();
+      expect(readTheme().liquidGlass, LiquidGlassMode.standard);
     });
   });
 

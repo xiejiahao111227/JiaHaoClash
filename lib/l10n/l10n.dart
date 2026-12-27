@@ -2109,6 +2109,30 @@ abstract class AppLocalizations {
   /// **'Stop button in notification'**
   String get showNotificationStopAction;
 
+  /// No description provided for @themeSkin.
+  ///
+  /// In en, this message translates to:
+  /// **'Theme'**
+  String get themeSkin;
+
+  /// No description provided for @appleLiquidGlass.
+  ///
+  /// In en, this message translates to:
+  /// **'Apple Liquid Glass'**
+  String get appleLiquidGlass;
+
+  /// No description provided for @hyperOs.
+  ///
+  /// In en, this message translates to:
+  /// **'HyperOS'**
+  String get hyperOs;
+
+  /// No description provided for @liveUpdates.
+  ///
+  /// In en, this message translates to:
+  /// **'Live updates'**
+  String get liveUpdates;
+
   /// No description provided for @pureBlackMode.
   ///
   /// In en, this message translates to:
@@ -2688,7 +2712,7 @@ abstract class AppLocalizations {
   /// No description provided for @disclaimerDesc.
   ///
   /// In en, this message translates to:
-  /// **'Before using FlClash (\"the Software\"), please read this statement carefully and make sure you understand it. Tapping \"Agree\" means you have read and understood what follows. If you do not want to continue, tap \"Exit\".'**
+  /// **'Before using JiahaoClash (the Software), a modified build of FlClash, please read this statement carefully and make sure you understand it. Tapping Agree means you have read and understood what follows. If you do not want to continue, tap Exit.'**
   String get disclaimerDesc;
 
   /// No description provided for @disclaimerSoftwareTitle.
@@ -2700,7 +2724,7 @@ abstract class AppLocalizations {
   /// No description provided for @disclaimerSoftwareContent.
   ///
   /// In en, this message translates to:
-  /// **'The Software is an open-source network proxy client built on the Concord core. It only provides local tooling such as configuration management, rule-based routing, and traffic forwarding.'**
+  /// **'JiahaoClash is an unofficial modified build of the open-source FlClash project, based on the Concord core and the prism_ui interface library. It is limited to local tooling: profile management, rule-based routing, traffic forwarding, theme customization, and Android Live Updates support.'**
   String get disclaimerSoftwareContent;
 
   /// No description provided for @disclaimerNoServiceStatement.
@@ -2718,7 +2742,7 @@ abstract class AppLocalizations {
   /// No description provided for @disclaimerUsageContent.
   ///
   /// In en, this message translates to:
-  /// **'Any commercial activity anyone carries out with the Software, including paid distribution, bundled sales, or use as part of a commercial service, is unrelated to the Software\'s developers, who do not endorse, support, or guarantee it.\n\nYou are responsible for complying with the laws where you live, and you bear the consequences of any unlawful use of the Software.'**
+  /// **'Any commercial activity anyone carries out with the Software, including paid distribution, bundled sales, or use as part of a commercial service, is unrelated to the maintainers of JiahaoClash and to the FlClash upstream team, who do not endorse, support, or guarantee it.\n\nYou are responsible for complying with the laws where you live, and you bear the consequences of any unlawful use of the Software.'**
   String get disclaimerUsageContent;
 
   /// No description provided for @disclaimerResponsibilityTitle.
@@ -2766,7 +2790,7 @@ abstract class AppLocalizations {
   /// No description provided for @disclaimerLiabilityContent.
   ///
   /// In en, this message translates to:
-  /// **'To the maximum extent permitted by applicable law, neither the developers nor any contributor shall be liable for any direct, indirect, incidental, special, punitive, or consequential damages arising from the use of or inability to use the Software, including but not limited to data loss, device damage, network failures, business interruption, lost profits, or any resulting legal dispute, even if advised of the possibility of such damages.'**
+  /// **'To the maximum extent permitted by applicable law, neither the maintainers of JiahaoClash, nor the FlClash upstream authors, nor any contributor shall be liable for any direct, indirect, incidental, special, punitive, or consequential damages arising from the use of or inability to use the Software, including but not limited to data loss, device damage, network failures, business interruption, lost profits, or any resulting legal dispute, even if advised of the possibility of such damages.'**
   String get disclaimerLiabilityContent;
 
   /// No description provided for @disclaimerPrivacyTitle.
@@ -2790,7 +2814,7 @@ abstract class AppLocalizations {
   /// No description provided for @disclaimerLicenseContent.
   ///
   /// In en, this message translates to:
-  /// **'The Software is open source under the GPL-3.0 license. Under that license you may run, study, modify, and distribute it; when you distribute the Software or a modified version, you must provide its source code under GPL-3.0 as well and keep the original copyright notices.\n\nThird-party components in the Software, including the Concord core, follow their own licenses. The original authors are not responsible for any problem arising from versions modified or distributed by others.'**
+  /// **'JiahaoClash is a modified distribution of FlClash and is likewise licensed under GPL-3.0. Under that license you may run, study, modify, and distribute it; when you distribute the Software or a modified version, you must provide its source code under GPL-3.0 as well and keep the original copyright notices.\n\nThird-party components in the Software, including the Concord core and prism_ui, follow their own licenses. FlClash, Concord, and prism_ui are the work of their respective authors; the JiahaoClash maintainer is not affiliated with and does not represent them. Problems arising from this modified build are unrelated to the original authors.'**
   String get disclaimerLicenseContent;
 
   /// No description provided for @disclaimerChangesTitle.

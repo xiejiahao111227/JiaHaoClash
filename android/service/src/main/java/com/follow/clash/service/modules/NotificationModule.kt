@@ -7,6 +7,7 @@ import android.content.Intent
 import android.os.Build
 import android.os.PowerManager
 import androidx.core.app.NotificationCompat
+import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.getSystemService
 import com.follow.clash.common.Components
 import com.follow.clash.common.GlobalState
@@ -30,11 +31,15 @@ import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.launch
+import java.util.Locale
 
 private data class ExtendedNotificationParams(
     val title: String,
     val stopText: String,
     val showStopAction: Boolean,
+    val liveUpdates: Boolean,
+    val exitCountryCode: String,
+    val exitIp: String,
     val contentText: String,
 )
 
@@ -42,8 +47,21 @@ private fun NotificationParams.extended(speedText: String) = ExtendedNotificatio
     title,
     stopText,
     showStopAction,
+    liveUpdates,
+    exitCountryCode,
+    exitIp,
     speedText,
 )
+
+private fun countryFlag(code: String): String =
+    String(Character.toChars(0x1F1E6 + (code[0] - 'A'))) +
+        String(Character.toChars(0x1F1E6 + (code[1] - 'A')))
+
+private fun ExtendedNotificationParams.regionLabel(): String {
+    val code = exitCountryCode.trim().uppercase(Locale.ROOT)
+    if (code.length != 2 || code.any { it !in 'A'..'Z' }) return ""
+    return "${countryFlag(code)} $code"
+}
 
 @OptIn(ExperimentalCoroutinesApi::class)
 internal class NotificationModule(
@@ -90,7 +108,7 @@ internal class NotificationModule(
             GlobalState.NOTIFICATION_CHANNEL,
         ).apply {
             setSmallIcon(R.drawable.ic_service)
-            setContentTitle("FlClash")
+            setContentTitle(service.getString(com.follow.clash.common.R.string.app_name))
             setContentIntent(intent.toPendingIntent)
             setPriority(NotificationCompat.PRIORITY_LOW)
             setCategory(NotificationCompat.CATEGORY_SERVICE)
@@ -104,8 +122,26 @@ internal class NotificationModule(
     }
 
     private val stopIntent by lazy { QuickAction.STOP.quickIntent.toPendingIntent }
+    private val liveUpdateStartedAt = System.currentTimeMillis()
+
+    private fun canPostPromotedNotifications(): Boolean =
+        Build.VERSION.SDK_INT >= 36 && runCatching {
+            NotificationManagerCompat.from(service).canPostPromotedNotifications()
+        }.getOrDefault(false)
 
     private fun update(params: ExtendedNotificationParams) {
+        val promoted = params.liveUpdates && canPostPromotedNotifications()
+        val region = params.regionLabel()
+        val appName = service.getString(com.follow.clash.common.R.string.app_name)
+        val content = if (region.isEmpty()) {
+            params.contentText
+        } else {
+            "$region · ${params.contentText}"
+        }
+        val detail = listOfNotNull(
+            appName,
+            params.exitIp.trim().takeIf { it.isNotEmpty() },
+        ).joinToString(" · ")
         service.startForeground(
             with(notificationBuilder) {
                 setContentTitle(params.title)
@@ -113,6 +149,25 @@ internal class NotificationModule(
                 clearActions()
                 if (params.showStopAction) {
                     addAction(0, params.stopText, stopIntent)
+                }
+                if (promoted) {
+                    setWhen(liveUpdateStartedAt)
+                    setUsesChronometer(true)
+                    setContentText(content)
+                    setSubText(detail)
+                    setShortCriticalText(region.ifEmpty { params.contentText })
+                    setStyle(
+                        NotificationCompat.ProgressStyle()
+                            .setProgressIndeterminate(true)
+                            .setStyledByProgress(true),
+                    )
+                    setRequestPromotedOngoing(true)
+                } else {
+                    setUsesChronometer(false)
+                    setSubText(null)
+                    setRequestPromotedOngoing(false)
+                    setStyle(null)
+                    setShortCriticalText("")
                 }
                 build()
             },

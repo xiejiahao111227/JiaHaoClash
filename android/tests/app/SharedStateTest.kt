@@ -53,6 +53,9 @@ class SharedStateTest {
               "stopText": "Halt",
               "onlyStatisticsProxy": true,
               "showStopAction": false,
+              "liveUpdates": false,
+              "exitCountryCode": "JP",
+              "exitIp": "203.0.113.1",
               "vpnOptions": {
                 "enable": true,
                 "port": 7890,
@@ -79,6 +82,9 @@ class SharedStateTest {
         assertEquals("Work", state.currentProfileName)
         assertEquals(true, state.onlyStatisticsProxy)
         assertEquals(false, state.showStopAction)
+        assertEquals(false, state.liveUpdates)
+        assertEquals("JP", state.exitCountryCode)
+        assertEquals("203.0.113.1", state.exitIp)
         assertEquals(7890, state.vpnOptions?.port)
         assertEquals(
             AccessControlMode.REJECT_SELECTED,
@@ -95,6 +101,9 @@ class SharedStateTest {
         assertEquals("Stop", defaults.stopText)
         assertEquals(false, defaults.onlyStatisticsProxy)
         assertEquals(true, defaults.showStopAction)
+        assertEquals(true, defaults.liveUpdates)
+        assertEquals("", defaults.exitCountryCode)
+        assertEquals("", defaults.exitIp)
         assertNull(defaults.vpnOptions)
     }
 

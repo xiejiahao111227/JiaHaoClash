@@ -1052,6 +1052,18 @@ class AppLocalizationsKo extends AppLocalizations {
   String get showNotificationStopAction => '알림에 중지 버튼 표시';
 
   @override
+  String get themeSkin => '스킨';
+
+  @override
+  String get appleLiquidGlass => 'Apple 리퀴드 글래스';
+
+  @override
+  String get hyperOs => 'HyperOS';
+
+  @override
+  String get liveUpdates => '실시간 업데이트';
+
+  @override
   String get pureBlackMode => '퓨어 블랙 모드';
 
   @override
@@ -1341,14 +1353,14 @@ class AppLocalizationsKo extends AppLocalizations {
 
   @override
   String get disclaimerDesc =>
-      'FlClash(이하 \"본 소프트웨어\")를 사용하기 전에 본 고지를 주의 깊게 읽고 충분히 이해해 주세요. \"동의\"를 누르면 아래 내용을 읽고 이해했음을 뜻합니다. 계속하지 않으려면 \"종료\"를 누르세요.';
+      'FlClash를 수정한 버전인 JiahaoClash(본 소프트웨어)를 사용하기 전에 본 고지를 주의 깊게 읽고 충분히 이해해 주세요. 동의를 누르면 아래 내용을 읽고 이해했음을 뜻합니다. 계속하지 않으려면 종료를 누르세요.';
 
   @override
   String get disclaimerSoftwareTitle => '소프트웨어의 성격';
 
   @override
   String get disclaimerSoftwareContent =>
-      '본 소프트웨어는 Concord 코어를 기반으로 한 오픈 소스 네트워크 프록시 클라이언트입니다. 구성 관리, 규칙 기반 라우팅, 트래픽 전달과 같은 로컬 도구만 제공합니다.';
+      'JiahaoClash(嘉豪Clash)는 오픈 소스 프로젝트 FlClash를 수정한 비공식 버전으로, Concord 코어와 prism_ui 인터페이스 라이브러리를 기반으로 합니다. 구성 관리, 규칙 기반 라우팅, 트래픽 전달, 테마 사용자 지정, Android 라이브 업데이트 등 로컬 도구 기능을 제공합니다.';
 
   @override
   String get disclaimerNoServiceStatement =>
@@ -1359,7 +1371,7 @@ class AppLocalizationsKo extends AppLocalizations {
 
   @override
   String get disclaimerUsageContent =>
-      '유료 배포, 끼워 팔기, 상용 서비스의 일부로 사용하는 것 등 누구든 본 소프트웨어로 하는 상업 활동은 본 소프트웨어의 개발자와 무관하며, 개발자는 이를 보증하거나 지원하거나 보장하지 않습니다.\n\n거주 국가 또는 지역의 법령은 직접 준수해야 하며, 본 소프트웨어를 불법적으로 사용하여 생긴 결과는 본인이 책임집니다.';
+      '본 소프트웨어를 이용한 모든 상업 활동(유료 배포, 번들 판매, 상업 서비스의 일부로 사용하는 것을 포함)은 JiahaoClash 유지보수자 및 FlClash 원작자와 무관하며, 이들은 이를 보증, 지원 또는 보장하지 않습니다.\n\n거주 지역의 법률을 준수할 책임은 사용자에게 있으며, 불법 사용으로 인한 결과는 사용자 본인이 부담합니다.';
 
   @override
   String get disclaimerResponsibilityTitle => '사용자의 책임';
@@ -1387,7 +1399,7 @@ class AppLocalizationsKo extends AppLocalizations {
 
   @override
   String get disclaimerLiabilityContent =>
-      '관련 법률이 허용하는 최대 범위에서, 개발자와 기여자는 본 소프트웨어의 사용 또는 사용 불능으로 발생하는 직접, 간접, 부수적, 특별, 징벌적 또는 결과적 손해에 대해 책임을 지지 않습니다. 여기에는 데이터 손실, 기기 손상, 네트워크 장애, 사업 중단, 이익 손실 및 그로 인한 법적 분쟁이 포함되며 이에 국한되지 않고, 그러한 손해의 가능성을 사전에 통지받은 경우에도 마찬가지입니다.';
+      '적용 법률이 허용하는 최대 범위에서 JiahaoClash 유지보수자, FlClash 원작자 및 모든 기여자는 본 소프트웨어의 사용 또는 사용 불능으로 인해 발생하는 직간접적, 우발적, 특별, 징벌적 또는 결과적 손해(데이터 손실, 기기 손상, 네트워크 장애, 업무 중단, 이익 손실, 법적 분쟁을 포함하되 이에 국한되지 않음)에 대해 책임지지 않습니다.';
 
   @override
   String get disclaimerPrivacyTitle => '데이터 수집 및 개인정보 보호';
@@ -1401,7 +1413,7 @@ class AppLocalizationsKo extends AppLocalizations {
 
   @override
   String get disclaimerLicenseContent =>
-      '본 소프트웨어는 GPL-3.0 라이선스로 공개된 오픈 소스입니다. 이 라이선스에 따라 실행, 연구, 수정, 배포할 수 있으며, 본 소프트웨어나 그 수정본을 배포할 때는 마찬가지로 GPL-3.0으로 소스 코드를 제공하고 원래의 저작권 고지를 유지해야 합니다.\n\n본 소프트웨어에 포함된 서드파티 구성 요소(Concord 코어 포함)는 각자의 라이선스를 따릅니다. 다른 사람이 수정하거나 배포한 버전에서 생긴 문제에 대해 원저작자는 책임지지 않습니다.';
+      'JiahaoClash는 FlClash의 수정 배포판이며 GPL-3.0 라이선스로 공개됩니다. 이 라이선스에 따라 실행, 연구, 수정, 배포할 수 있으며, 본 소프트웨어나 수정본을 배포할 때는 GPL-3.0으로 소스 코드를 제공하고 원래의 저작권 고지를 유지해야 합니다.\n\n본 소프트웨어의 제3자 구성 요소(Concord 코어 및 prism_ui 포함)는 각자의 라이선스를 따릅니다. FlClash, Concord, prism_ui는 각 저작자의 저작물이며, JiahaoClash 유지보수자는 이들과 제휴하거나 이를 대표하지 않습니다. 이 수정본에서 발생하는 문제에 대해 원작자는 책임지지 않습니다.';
 
   @override
   String get disclaimerChangesTitle => '본 문서의 변경';

@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:math';
 
 import 'package:fl_clash/common/common.dart';
+import 'package:fl_clash/common/theme_tokens.dart';
 import 'package:fl_clash/enum/enum.dart';
 import 'package:fl_clash/models/models.dart';
 import 'package:fl_clash/providers/config.dart';
@@ -43,10 +44,11 @@ class ThemePrimaryColorItem extends ConsumerWidget {
       return;
     }
     ref.read(themeSettingProvider.notifier).update((state) {
+      final tokens = AppThemeTokens.of(state.skin);
       return state.copyWith(
-        primaryColors: defaultPrimaryColors,
-        primaryColor: defaultPrimaryColor,
-        colorStyle: ColorStyle.vivid,
+        primaryColors: tokens.primaryColors,
+        primaryColor: tokens.primaryColor,
+        colorStyle: tokens.colorStyle,
       );
     });
   }
@@ -68,11 +70,12 @@ class ThemePrimaryColorItem extends ConsumerWidget {
       return;
     }
     ref.read(themeSettingProvider.notifier).update((state) {
+      final tokens = AppThemeTokens.of(state.skin);
       final primaryColors = List<int>.from(state.primaryColors)..remove(color);
       var primaryColor = state.primaryColor;
       if (primaryColor == color) {
-        primaryColor = primaryColors.contains(defaultPrimaryColor)
-            ? defaultPrimaryColor
+        primaryColor = primaryColors.contains(tokens.primaryColor)
+            ? tokens.primaryColor
             : null;
       }
       return state.copyWith(
@@ -153,20 +156,21 @@ class ThemePrimaryColorItem extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final appLocalizations = context.appLocalizations;
     final themeColors = ref.watch(
-      themeSettingProvider.select(
-        (state) => ThemeColorsSelectorState(
+      themeSettingProvider.select((state) {
+        final tokens = AppThemeTokens.of(state.skin);
+        return ThemeColorsSelectorState(
           primaryColor: state.primaryColor,
           primaryColors: state.primaryColors,
           colorStyle: state.colorStyle,
           isDefault:
-              state.primaryColor == defaultPrimaryColor &&
+              state.primaryColor == tokens.primaryColor &&
               intListEquality.equals(
                 state.primaryColors,
-                defaultPrimaryColors,
+                tokens.primaryColors,
               ) &&
-              state.colorStyle == ColorStyle.vivid,
-        ),
-      ),
+              state.colorStyle == tokens.colorStyle,
+        );
+      }),
     );
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,

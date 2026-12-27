@@ -1093,6 +1093,18 @@ class AppLocalizationsEs extends AppLocalizations {
       'Botón de detener en la notificación';
 
   @override
+  String get themeSkin => 'Piel';
+
+  @override
+  String get appleLiquidGlass => 'Apple Liquid Glass';
+
+  @override
+  String get hyperOs => 'HyperOS';
+
+  @override
+  String get liveUpdates => 'Actualizaciones en vivo';
+
+  @override
   String get pureBlackMode => 'Modo negro puro';
 
   @override
@@ -1391,14 +1403,14 @@ class AppLocalizationsEs extends AppLocalizations {
 
   @override
   String get disclaimerDesc =>
-      'Antes de usar FlClash («el Software»), lee atentamente esta declaración y asegúrate de entenderla. Tocar «Aceptar» significa que has leído y entendido lo que sigue. Si no quieres continuar, toca «Salir».';
+      'Antes de usar JiahaoClash («el Software»), una versión modificada de FlClash, lee atentamente esta declaración y asegúrate de entenderla. Tocar «Aceptar» significa que has leído y entendido lo que sigue. Si no quieres continuar, toca «Salir».';
 
   @override
   String get disclaimerSoftwareTitle => 'Naturaleza del software';
 
   @override
   String get disclaimerSoftwareContent =>
-      'El Software es un cliente proxy de red de código abierto basado en el núcleo Concord. Solo ofrece herramientas locales como la gestión de configuración, el enrutamiento basado en reglas y el reenvío de tráfico.';
+      'JiahaoClash es una versión modificada no oficial del proyecto de código abierto FlClash, basada en el núcleo Concord y la biblioteca de interfaz prism_ui. Se limita a herramientas locales: gestión de configuraciones, enrutamiento por reglas, reenvío de tráfico, temas personalizados y actualizaciones en vivo en Android.';
 
   @override
   String get disclaimerNoServiceStatement =>
@@ -1409,7 +1421,7 @@ class AppLocalizationsEs extends AppLocalizations {
 
   @override
   String get disclaimerUsageContent =>
-      'Cualquier actividad comercial que alguien realice con el Software, incluida la distribución de pago, la venta en paquete o su uso como parte de un servicio comercial, no tiene relación con los desarrolladores del Software, que no la respaldan, apoyan ni garantizan.\n\nEres responsable de cumplir las leyes del país o región donde te encuentres y asumes las consecuencias de cualquier uso ilegal del Software.';
+      'Cualquier actividad comercial realizada con el Software, incluida la distribución de pago, la venta en paquetes o su uso como parte de un servicio comercial, es ajena a los mantenedores de JiahaoClash y al equipo original de FlClash, que no la respaldan, apoyan ni garantizan.\n\nEres responsable de cumplir las leyes de tu lugar de residencia y asumes las consecuencias de cualquier uso ilícito del Software.';
 
   @override
   String get disclaimerResponsibilityTitle => 'Tu responsabilidad';
@@ -1437,7 +1449,7 @@ class AppLocalizationsEs extends AppLocalizations {
 
   @override
   String get disclaimerLiabilityContent =>
-      'En la máxima medida permitida por la ley aplicable, ni los desarrolladores ni ningún colaborador serán responsables de ningún daño directo, indirecto, incidental, especial, punitivo o emergente derivado del uso o de la imposibilidad de usar el Software, incluidos, entre otros, la pérdida de datos, los daños al dispositivo, los fallos de red, la interrupción de la actividad, el lucro cesante o cualquier disputa legal resultante, incluso si se les hubiera advertido de la posibilidad de tales daños.';
+      'En la máxima medida permitida por la ley aplicable, ni los mantenedores de JiahaoClash ni los autores originales de FlClash ni ningún colaborador serán responsables de daños directos, indirectos, incidentales, especiales, punitivos o consecuentes derivados del uso o de la imposibilidad de usar el Software, incluidos, entre otros, pérdida de datos, daños al dispositivo, fallos de red, interrupción del negocio, pérdida de beneficios o cualquier disputa legal resultante, aunque se les haya advertido de la posibilidad de tales daños.';
 
   @override
   String get disclaimerPrivacyTitle => 'Recopilación de datos y privacidad';
@@ -1451,7 +1463,7 @@ class AppLocalizationsEs extends AppLocalizations {
 
   @override
   String get disclaimerLicenseContent =>
-      'El Software es de código abierto bajo la licencia GPL-3.0. Según esa licencia puedes ejecutarlo, estudiarlo, modificarlo y distribuirlo; al distribuir el Software o una versión modificada, debes proporcionar también su código fuente bajo GPL-3.0 y conservar los avisos de derechos de autor originales.\n\nLos componentes de terceros del Software, incluido el núcleo Concord, siguen sus propias licencias. Los autores originales no son responsables de los problemas de las versiones modificadas o distribuidas por otros.';
+      'JiahaoClash es una distribución modificada de FlClash y también está publicada bajo GPL-3.0. Según esa licencia puedes ejecutarlo, estudiarlo, modificarlo y distribuirlo; al distribuir el Software o una versión modificada, debes proporcionar también su código fuente bajo GPL-3.0 y conservar los avisos de derechos de autor originales.\n\nLos componentes de terceros del Software, incluido el núcleo Concord y prism_ui, siguen sus propias licencias. FlClash, Concord y prism_ui son obra de sus respectivos autores; los mantenedores de JiahaoClash no están afiliados a ellos ni los representan. Los problemas derivados de esta versión modificada son ajenos a los autores originales.';
 
   @override
   String get disclaimerChangesTitle => 'Cambios en esta declaración';

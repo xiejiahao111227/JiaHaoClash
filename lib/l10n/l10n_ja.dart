@@ -1052,6 +1052,18 @@ class AppLocalizationsJa extends AppLocalizations {
   String get showNotificationStopAction => '通知に停止ボタンを表示';
 
   @override
+  String get themeSkin => 'スキン';
+
+  @override
+  String get appleLiquidGlass => 'Apple リキッドグラス';
+
+  @override
+  String get hyperOs => 'HyperOS';
+
+  @override
+  String get liveUpdates => 'ライブアップデート';
+
+  @override
   String get pureBlackMode => 'ピュアブラックモード';
 
   @override
@@ -1341,14 +1353,14 @@ class AppLocalizationsJa extends AppLocalizations {
 
   @override
   String get disclaimerDesc =>
-      'FlClash（以下「本ソフトウェア」）を使用する前に、本声明をよくお読みのうえ十分に理解してください。「同意する」をタップすると、以下の内容を読み理解したことになります。続行しない場合は「終了」をタップしてください。';
+      '嘉豪Clash（FlClash を改変した本ソフトウェア）を使用する前に、本声明をよくお読みのうえ十分に理解してください。「同意する」をタップすると、以下の内容を読み理解したことになります。続行しない場合は「終了」をタップしてください。';
 
   @override
   String get disclaimerSoftwareTitle => 'ソフトウェアの性質';
 
   @override
   String get disclaimerSoftwareContent =>
-      '本ソフトウェアは Concord コアをベースとしたオープンソースのネットワークプロキシクライアントであり、設定管理、ルールによる振り分け、トラフィック転送などのローカルツール機能のみを提供します。';
+      '嘉豪Clash はオープンソースプロジェクト FlClash を改変した非公式版で、Concord コアと prism_ui インターフェースライブラリに基づきます。設定管理、ルールによる振り分け、トラフィック転送、テーマのカスタマイズ、Android のライブアップデート対応など、ローカルツール機能を提供します。';
 
   @override
   String get disclaimerNoServiceStatement =>
@@ -1359,7 +1371,7 @@ class AppLocalizationsJa extends AppLocalizations {
 
   @override
   String get disclaimerUsageContent =>
-      '有料配布、抱き合わせ販売、商用サービスの一部としての利用など、本ソフトウェアを用いて誰かが行う商業活動は本ソフトウェアの開発者とは無関係であり、開発者はそれを推奨、支援、保証しません。\n\nお住まいの国または地域の法令はご自身で遵守してください。本ソフトウェアの違法な使用により生じた結果はご自身の責任となります。';
+      '本ソフトウェアを用いて行うあらゆる商業活動（有償配布、バンドル販売、商業サービスの一部としての利用を含む）は、嘉豪Clash のメンテナーおよび FlClash 原作者とは関係がなく、いずれも承認、支援、保証をしません。\n\nあなたは居住地の法律を守る責任を負い、違法な利用によって生じた結果はすべて自己責任となります。';
 
   @override
   String get disclaimerResponsibilityTitle => '利用者の責任';
@@ -1387,7 +1399,7 @@ class AppLocalizationsJa extends AppLocalizations {
 
   @override
   String get disclaimerLiabilityContent =>
-      '適用法で認められる最大限の範囲において、開発者およびすべての貢献者は、本ソフトウェアの使用または使用不能に起因する直接的、間接的、偶発的、特別、懲罰的または結果的な損害（データの消失、機器の損傷、ネットワーク障害、業務の中断、逸失利益、およびそれに起因する法的紛争を含むがこれらに限らない）について、その可能性を知らされていた場合であっても、一切責任を負いません。';
+      '適用法で認められる最大の範囲において、嘉豪Clash のメンテナー、FlClash 原作者、およびすべての貢献者は、本ソフトウェアの利用または利用不能から生じる直接、間接、偶発、特別、懲罰的、または結果的損害（データの損失、機器の破損、ネットワーク障害、業務中断、利益の逸失、法的紛争を含むがこれらに限らない）について、たとえその可能性を知らされていたとしても責任を負いません。';
 
   @override
   String get disclaimerPrivacyTitle => 'データ収集とプライバシー';
@@ -1401,7 +1413,7 @@ class AppLocalizationsJa extends AppLocalizations {
 
   @override
   String get disclaimerLicenseContent =>
-      '本ソフトウェアは GPL-3.0 ライセンスのもとで公開されたオープンソースソフトウェアです。同ライセンスに従って実行、研究、改変、配布することができます。本ソフトウェアまたはその改変版を配布する場合は、同じく GPL-3.0 のもとでソースコードを提供し、元の著作権表示を保持する必要があります。\n\n本ソフトウェアに含まれるサードパーティコンポーネント（Concord コアを含む）は、それぞれのライセンスに従います。他者が改変または配布したバージョンにより生じた問題について、原作者は責任を負いません。';
+      '嘉豪Clash は FlClash の改変版であり、GPL-3.0 ライセンスのもとで公開されています。同ライセンスに従って実行、研究、改変、配布することができます。本ソフトウェアまたはその改変版を配布する場合は、同じく GPL-3.0 のもとでソースコードを提供し、元の著作権表示を保持する必要があります。\n\n本ソフトウェアに含まれる第三者コンポーネント（Concord コアおよび prism_ui を含む）は、それぞれのライセンスに従います。FlClash、Concord、prism_ui はそれぞれの作者の著作物であり、嘉豪Clash のメンテナーはこれらと提携しておらず、代表しません。本改変版から生じる問題について、原作者は責任を負いません。';
 
   @override
   String get disclaimerChangesTitle => '本声明の変更';

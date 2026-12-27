@@ -1,4 +1,5 @@
 import 'package:fl_clash/common/common.dart';
+import 'package:fl_clash/common/theme_tokens.dart';
 import 'package:fl_clash/enum/enum.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
@@ -309,6 +310,7 @@ abstract class AppSettingProps with _$AppSettingProps {
     @Default(false) bool onlyStatisticsProxy,
     @Default(true) bool trafficStatistics,
     @Default(true) bool showNotificationStopAction,
+    @Default(true) bool liveUpdates,
     @Default(false) bool autoLaunch,
     @Default(false) bool silentLaunch,
     @Default(false) bool autoRun,
@@ -597,6 +599,7 @@ Object? _readLiquidGlass(Map<dynamic, dynamic> json, String key) {
 @freezed
 abstract class ThemeProps with _$ThemeProps {
   const factory ThemeProps({
+    @Default(ThemeSkin.appleLiquidGlass) ThemeSkin skin,
     int? primaryColor,
     @Default(defaultPrimaryColors) List<int> primaryColors,
     @Default(ThemeMode.system) ThemeMode themeMode,
@@ -606,7 +609,7 @@ abstract class ThemeProps with _$ThemeProps {
     @Default(false) bool pureBlack,
     @Default(false) bool sidebarBlur,
     @Default(false) bool filledPrefixIcons,
-    @Default(LiquidGlassMode.none)
+    @Default(LiquidGlassMode.standard)
     @JsonKey(readValue: _readLiquidGlass)
     LiquidGlassMode liquidGlass,
     @Default(TextScale()) TextScale textScale,
@@ -623,6 +626,19 @@ abstract class ThemeProps with _$ThemeProps {
       return defaultThemeProps;
     }
     return decodeSalvaging('theme settings', json, ThemeProps.fromJson);
+  }
+
+  const ThemeProps._();
+
+  ThemeProps applySkin(ThemeSkin skin) {
+    final tokens = AppThemeTokens.of(skin);
+    return copyWith(
+      skin: skin,
+      primaryColor: tokens.primaryColor,
+      primaryColors: tokens.primaryColors,
+      colorStyle: tokens.colorStyle,
+      liquidGlass: tokens.liquidGlass,
+    );
   }
 }
 

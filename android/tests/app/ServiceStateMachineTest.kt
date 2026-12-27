@@ -547,6 +547,25 @@ class ServiceStateMachineTest {
     }
 
     @Test
+    fun `notification params carry the live updates switch`() {
+        val params = ServiceStateMachine.notificationParams(
+            SharedState(liveUpdates = false),
+        )
+
+        assertEquals(false, params.liveUpdates)
+    }
+
+    @Test
+    fun `notification params carry the exit region and address`() {
+        val params = ServiceStateMachine.notificationParams(
+            SharedState(exitCountryCode = "JP", exitIp = "203.0.113.1"),
+        )
+
+        assertEquals("JP", params.exitCountryCode)
+        assertEquals("203.0.113.1", params.exitIp)
+    }
+
+    @Test
     fun `a synced shared state hands the service its MITM switch`() = runTest {
         val host = FakeHost(backgroundScope)
         val machine = host.machine

@@ -1,4 +1,5 @@
 import 'package:fl_clash/common/common.dart';
+import 'package:fl_clash/common/theme_tokens.dart';
 import 'package:fl_clash/enum/enum.dart';
 import 'package:fl_clash/providers/config.dart';
 import 'package:fl_clash/providers/state.dart';
@@ -28,6 +29,8 @@ class ThemeView extends StatelessWidget {
         children: [
           const ThemeLivePreview(),
           const SizedBox(height: infoSectionSpacing),
+          const _ThemeSkinItem(),
+          const SizedBox(height: infoSectionSpacing),
           const _ThemeModeItem(),
           const SizedBox(height: infoSectionSpacing),
           const _PureBlackItem(),
@@ -51,6 +54,61 @@ class ThemeView extends StatelessWidget {
           const ThemeTextScaleItem(),
         ],
       ),
+    );
+  }
+}
+
+class _ThemeSkinItem extends ConsumerWidget {
+  const _ThemeSkinItem();
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final appLocalizations = context.appLocalizations;
+    final skin = ref.watch(themeSettingProvider.select((state) => state.skin));
+    final brightness = Theme.of(context).brightness;
+    final floatingBar = ref.watch(themeFloatingBarProvider);
+    Widget preview(ThemeSkin candidate) {
+      final tokens = AppThemeTokens.of(candidate);
+      final colorScheme = seededColorScheme(
+        seedColor: Color(tokens.primaryColor),
+        brightness: brightness,
+        style: tokens.colorStyle,
+      );
+      return MiniScreenThumb(
+        screen: MiniScreen(
+          colorScheme: colorScheme,
+          floatingBar: floatingBar,
+          liquidGlass: tokens.liquidGlass != LiquidGlassMode.none,
+        ),
+      );
+    }
+
+    return PreviewChoiceGroup<ThemeSkin>(
+      info: Info(
+        label: appLocalizations.themeSkin,
+        glyph: AppGlyphs.paintbrush,
+      ),
+      value: skin,
+      choices: [
+        PreviewChoice(
+          value: ThemeSkin.appleLiquidGlass,
+          label: appLocalizations.appleLiquidGlass,
+          pictogram: preview(ThemeSkin.appleLiquidGlass),
+        ),
+        PreviewChoice(
+          value: ThemeSkin.hyperOs,
+          label: appLocalizations.hyperOs,
+          pictogram: preview(ThemeSkin.hyperOs),
+        ),
+      ],
+      onChanged: (value) {
+        if (value == skin) {
+          return;
+        }
+        ref
+            .read(themeSettingProvider.notifier)
+            .update((state) => state.applySkin(value));
+      },
     );
   }
 }
