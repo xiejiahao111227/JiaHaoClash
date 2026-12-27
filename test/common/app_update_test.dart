@@ -4,6 +4,7 @@ import 'dart:io';
 
 import 'package:crypto/crypto.dart';
 import 'package:fl_clash/common/app_update.dart';
+import 'package:fl_clash/common/constant.dart';
 import 'package:fl_clash/common/release_asset.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -14,19 +15,13 @@ void main() {
   }
 
   group('selfUpdateAssetFor', () {
-    test('names the APK built for the running ABI', () {
-      expect(
-        nameOn(Abi.androidArm64, replaceable: false),
-        'FlClash-0.9.4-android-arm64.apk',
-      );
-      expect(
-        nameOn(Abi.androidArm, replaceable: false),
-        'FlClash-0.9.4-android-armv7.apk',
-      );
-      expect(
-        nameOn(Abi.androidX64, replaceable: false),
-        'FlClash-0.9.4-android-amd64.apk',
-      );
+    test('names the one JiaHaoClash APK on every Android ABI', () {
+      for (final abi in [Abi.androidArm64, Abi.androidArm, Abi.androidX64]) {
+        expect(
+          nameOn(abi, replaceable: false),
+          'JiaHaoClash-0.9.4-arm64-release.apk',
+        );
+      }
     });
 
     test('names the Windows installer only for an installed build', () {
@@ -65,12 +60,41 @@ void main() {
 
     expect(
       updateAssetName('v0.9.4-pre.1+2', asset),
-      'FlClash-0.9.4-pre.1.2-android-arm64.apk',
+      'JiaHaoClash-0.9.4-pre.1.2-arm64-release.apk',
     );
     expect(
       updateChecksumsName('v0.9.4-pre.1+2'),
-      'FlClash-0.9.4-pre.1.2-SHA256SUMS',
+      'JiaHaoClash-0.9.4-pre.1.2-SHA256SUMS.txt',
     );
+  });
+
+  test('points updates at the JiaHaoClash repository and release files', () {
+    final asset = selfUpdateAssetFor(Abi.androidArm64, replaceable: false)!;
+    expect(repository, 'xiejiahao111227/JiaHaoClash');
+    expect(
+      updateAssetName('v1.0.0-pre.1', asset),
+      'JiaHaoClash-1.0.0-pre.1-arm64-release.apk',
+    );
+    expect(
+      updateChecksumsName('v1.0.0-pre.1'),
+      'JiaHaoClash-1.0.0-pre.1-SHA256SUMS.txt',
+    );
+    expect(
+      releaseAssetUri(
+        'v1.0.0-pre.1',
+        updateAssetName('v1.0.0-pre.1', asset),
+      ).toString(),
+      'https://github.com/xiejiahao111227/JiaHaoClash/releases/download/'
+      'v1.0.0-pre.1/JiaHaoClash-1.0.0-pre.1-arm64-release.apk',
+    );
+  });
+
+  test('a tag carrying a path names no Android update file', () {
+    final asset = selfUpdateAssetFor(Abi.androidArm64, replaceable: false)!;
+    for (final tag in ['v1.0.0-a/../../b', 'v1.0.0/..', '../v1.0.0']) {
+      expect(() => updateAssetName(tag, asset), throwsArgumentError);
+      expect(() => updateChecksumsName(tag), throwsArgumentError);
+    }
   });
 
   test('a test runner outside an app bundle has nothing to replace', () {
@@ -98,6 +122,11 @@ void main() {
     test('answers null for a file the listing does not name', () {
       expect(releaseChecksum('$digest  other.apk\n', 'FlClash.apk'), isNull);
       expect(releaseChecksum('not a listing', 'FlClash.apk'), isNull);
+    });
+
+    test('reads the JiaHaoClash checksum file entry', () {
+      const name = 'JiaHaoClash-1.0.0-pre.1-arm64-release.apk';
+      expect(releaseChecksum('$digest  $name\r\n', name), digest);
     });
   });
 

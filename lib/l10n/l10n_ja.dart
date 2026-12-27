@@ -4623,13 +4623,13 @@ class AppLocalizationsJa extends AppLocalizations {
 
   @override
   String get updateInstallPermissionDesc =>
-      'FlClash にはまだアプリをインストールする権限がないため、Android はこのアップデートをブロックします。システム設定で FlClash の「不明なアプリのインストール」をオンにしてから、戻ってアップデートをインストールしてください。';
+      'JiahaoClash にはまだアプリをインストールする権限がないため、Android はこのアップデートをブロックします。システム設定で JiahaoClash の「不明なアプリのインストール」をオンにしてから、戻ってアップデートをインストールしてください。';
 
   @override
   String get updateNotVerified => 'ダウンロードした更新を検証できませんでした。';
 
   @override
-  String get updateRestartTip => '更新をインストールするため FlClash を終了し、完了後に再び起動します。';
+  String get updateRestartTip => '更新をインストールするため JiahaoClash を終了し、完了後に再び起動します。';
 
   @override
   String get updateDownloadFailed => '更新をダウンロードできませんでした。';

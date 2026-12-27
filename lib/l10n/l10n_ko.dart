@@ -4707,13 +4707,14 @@ class AppLocalizationsKo extends AppLocalizations {
 
   @override
   String get updateInstallPermissionDesc =>
-      'FlClash에 아직 앱 설치 권한이 없어 Android가 이 업데이트를 차단합니다. 시스템 설정에서 FlClash의 “출처를 알 수 없는 앱 설치”를 켠 다음 돌아와서 업데이트를 설치하세요.';
+      'JiahaoClash에 아직 앱 설치 권한이 없어 Android가 이 업데이트를 차단합니다. 시스템 설정에서 JiahaoClash의 “출처를 알 수 없는 앱 설치”를 켠 다음 돌아와서 업데이트를 설치하세요.';
 
   @override
   String get updateNotVerified => '다운로드한 업데이트를 확인할 수 없습니다.';
 
   @override
-  String get updateRestartTip => '업데이트를 설치하기 위해 FlClash가 종료되며, 완료되면 다시 열립니다.';
+  String get updateRestartTip =>
+      '업데이트를 설치하기 위해 JiahaoClash가 종료되며, 완료되면 다시 열립니다.';
 
   @override
   String get updateDownloadFailed => '업데이트를 다운로드할 수 없습니다.';

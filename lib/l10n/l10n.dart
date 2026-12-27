@@ -8568,7 +8568,7 @@ abstract class AppLocalizations {
   /// No description provided for @updateInstallPermissionDesc.
   ///
   /// In en, this message translates to:
-  /// **'FlClash is not allowed to install apps yet, so Android would block this update. Turn on \"Install unknown apps\" for FlClash in system settings, then come back and install the update.'**
+  /// **'JiahaoClash is not allowed to install apps yet, so Android would block this update. Turn on \"Install unknown apps\" for JiahaoClash in system settings, then come back and install the update.'**
   String get updateInstallPermissionDesc;
 
   /// No description provided for @updateNotVerified.
@@ -8580,7 +8580,7 @@ abstract class AppLocalizations {
   /// No description provided for @updateRestartTip.
   ///
   /// In en, this message translates to:
-  /// **'FlClash closes to install the update and opens again when it is done.'**
+  /// **'JiahaoClash closes to install the update and opens again when it is done.'**
   String get updateRestartTip;
 
   /// No description provided for @updateDownloadFailed.

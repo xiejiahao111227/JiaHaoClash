@@ -4832,7 +4832,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get updateInstallPermissionDesc =>
-      'FlClash is not allowed to install apps yet, so Android would block this update. Turn on \"Install unknown apps\" for FlClash in system settings, then come back and install the update.';
+      'JiahaoClash is not allowed to install apps yet, so Android would block this update. Turn on \"Install unknown apps\" for JiahaoClash in system settings, then come back and install the update.';
 
   @override
   String get updateNotVerified =>
@@ -4840,7 +4840,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get updateRestartTip =>
-      'FlClash closes to install the update and opens again when it is done.';
+      'JiahaoClash closes to install the update and opens again when it is done.';
 
   @override
   String get updateDownloadFailed => 'The update could not be downloaded.';

@@ -17,7 +17,7 @@ const releaseNotesEndMarker = '<!-- flclash:changelog:end -->';
 
 List<String> parseReleaseBody(String? body) {
   if (body == null) return [];
-  final regex = RegExp(r'^[ \t]*-[ \t]+(.*)$', multiLine: true);
+  final regex = RegExp(r'^[ \t]*(?:-|\d+\.)[ \t]+(.*)$', multiLine: true);
   return regex
       .allMatches(scopeReleaseNotes(body))
       .map((match) => match.group(1)?.trim() ?? '')

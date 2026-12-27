@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:ffi' show Abi;
 
 const releaseFilePrefix = 'FlClash';
+const updateFilePrefix = 'JiaHaoClash';
 
 /// The Core executable beside the app, without the platform's extension.
 const coreFileName = 'FlClashCore';
@@ -97,8 +98,12 @@ SelfUpdateAsset? selfUpdateAssetFor(Abi abi, {required bool replaceable}) {
 }
 
 String updateAssetName(String tag, SelfUpdateAsset asset) {
+  final version = _checkedVersion(releaseVersionOfTag(tag));
+  if (asset.os == ReleaseOs.android) {
+    return '$updateFilePrefix-$version-arm64-release.apk';
+  }
   return releaseAssetName(
-    version: releaseVersionOfTag(tag),
+    version: version,
     os: asset.os,
     arch: asset.arch,
     form: asset.form,
@@ -112,7 +117,7 @@ bool namesReleaseFiles(String tag) =>
     _version.hasMatch(releaseVersionOfTag(tag));
 
 String updateChecksumsName(String tag) {
-  return releaseChecksumsName(releaseVersionOfTag(tag));
+  return '$updateFilePrefix-${_checkedVersion(releaseVersionOfTag(tag))}-SHA256SUMS.txt';
 }
 
 final _checksumLine = RegExp(r'^([0-9a-fA-F]{64}) [ *](.+)$');
