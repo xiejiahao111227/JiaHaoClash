@@ -549,6 +549,119 @@ void main() {
       await tester.pump(const Duration(seconds: 10));
     });
 
+    group('live updates', () {
+      late List<UpdateLiveUpdateNotification> notifications;
+
+      setUp(() {
+        notifications = [];
+        final previous = updateLiveUpdateSender;
+        updateLiveUpdateSender = (notification) async {
+          notifications.add(notification);
+          return true;
+        };
+        addTearDown(() => updateLiveUpdateSender = previous);
+      });
+
+      testWidgets('shows an update on the island and clears it on dismiss', (
+        tester,
+      ) async {
+        final container = await pumpApp(tester);
+        _serveRelease(_bulletsOnly);
+        final shown = checkUpdate(container, user: true);
+        await tester.pumpAndSettle();
+
+        final available = notifications.singleWhere(
+          (notification) => notification.state == 'available',
+        );
+        expect(available.title, 'New version found');
+        expect(available.text, contains('0.8.96'));
+        expect(available.shortText, 'Update');
+
+        await tapCancel(tester);
+        await shown;
+        await tester.pumpAndSettle();
+        expect(notifications.last.state, 'clear');
+      });
+
+      testWidgets(
+        'tracks download progress and readiness, then clears on discard',
+        (tester) async {
+          request.releaseDio.httpClientAdapter = _ReleaseAdapter(
+            sums: '$digest  $asset\n',
+            asset: () => ResponseBody.fromBytes(package, 200),
+          );
+
+          final container = await startUpdate(tester);
+          await settleUntil(
+            tester,
+            () => container.read(appUpdateStateProvider) is UpdateReady,
+          );
+          await tester.pumpAndSettle();
+
+          final states = notifications.map(
+            (notification) => notification.state,
+          );
+          expect(states.first, 'available');
+          expect(states, contains('downloading'));
+          expect(states.last, 'ready');
+          final downloading = notifications.lastWhere(
+            (notification) => notification.state == 'downloading',
+          );
+          expect(downloading.title, 'Downloading update');
+          expect(downloading.text, contains('0.8.96'));
+          expect(downloading.received, isNotNull);
+          expect(downloading.total, isNotNull);
+          final ready = notifications.last;
+          expect(ready.title, 'Update ready');
+          expect(ready.text, contains('0.8.96'));
+          expect(ready.shortText, 'Update ready');
+
+          await tester.runAsync(
+            container.read(updateActionProvider.notifier).discard,
+          );
+          await tester.pumpAndSettle();
+          expect(notifications.last.state, 'clear');
+        },
+      );
+
+      testWidgets('clears the island when verification fails', (tester) async {
+        request.releaseDio.httpClientAdapter = _ReleaseAdapter(
+          sums: '$digest  $asset\n',
+          asset: () => ResponseBody.fromBytes(utf8.encode('tampered'), 200),
+        );
+
+        await startUpdate(tester);
+        await settleUntil(tester, () => shows('Update failed'));
+        await tester.pumpAndSettle();
+
+        expect(notifications.last.state, 'clear');
+        await tapCancel(tester);
+      });
+
+      testWidgets('leaves the island alone when live updates are disabled', (
+        tester,
+      ) async {
+        final container = await pumpApp(tester);
+        container
+            .read(appSettingProvider.notifier)
+            .update((state) => state.copyWith(liveUpdates: false));
+        _serveRelease(_bulletsOnly);
+        final shown = checkUpdate(container, user: true);
+        await tester.pumpAndSettle();
+
+        expect(
+          notifications.where(
+            (notification) => notification.state == 'available',
+          ),
+          isEmpty,
+        );
+        await tapCancel(tester);
+        await shown;
+        await tester.pumpAndSettle();
+        expect(notifications.last.state, 'clear');
+      });
+    });
+
     group('installing the APK', () {
       const channel = MethodChannel('$packageName/app');
       const title = 'Permission needed';

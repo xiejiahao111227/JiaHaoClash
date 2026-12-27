@@ -4553,6 +4553,14 @@ class AppLocalizationsZh extends AppLocalizations {
   String get updateDownloadStarted => '已开始下载更新，可在首页查看进度';
 
   @override
+  String updateAvailable(Object version) {
+    return '发现新版本 $version，点按打开应用查看';
+  }
+
+  @override
+  String get updateDownloading => '正在下载更新';
+
+  @override
   String get updateReady => '更新已就绪';
 
   @override

@@ -4852,6 +4852,14 @@ class AppLocalizationsEs extends AppLocalizations {
       'Se inició la descarga de la actualización. Consulta el progreso en el panel.';
 
   @override
+  String updateAvailable(Object version) {
+    return 'La versión $version está disponible. Toca para abrir la aplicación.';
+  }
+
+  @override
+  String get updateDownloading => 'Descargando actualización';
+
+  @override
   String get updateReady => 'Actualización lista';
 
   @override

@@ -1573,6 +1573,8 @@
   "updateDownloadTest": "Update download test",
   "liveStatusTest": "Live status cards test",
   "updateDownloadStarted": "Downloading the update. Follow its progress on the dashboard.",
+  "updateAvailable": "Version {version} is available. Tap to open the app.",
+  "updateDownloading": "Downloading update",
   "updateReady": "Update ready",
   "updateReadyTip": "The update has downloaded. Tap to install it.",
   "stopUpdateDownloadTip": "Stop downloading the update?",

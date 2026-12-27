@@ -4803,6 +4803,14 @@ class AppLocalizationsRu extends AppLocalizations {
       'Загрузка обновления началась. Следите за ходом на главной странице.';
 
   @override
+  String updateAvailable(Object version) {
+    return 'Доступна версия $version. Нажмите, чтобы открыть приложение.';
+  }
+
+  @override
+  String get updateDownloading => 'Загрузка обновления';
+
+  @override
   String get updateReady => 'Обновление готово';
 
   @override

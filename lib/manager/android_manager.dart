@@ -94,6 +94,7 @@ class _AndroidContainerState extends ConsumerState<AndroidManager>
         _watchExitForLiveUpdates();
       } else {
         _stopLiveUpdateExitWatch();
+        unawaited(clearUpdateLiveUpdate());
       }
     });
     ref.read(setupActionProvider.notifier).observeService();

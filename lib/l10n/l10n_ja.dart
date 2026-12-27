@@ -4595,6 +4595,14 @@ class AppLocalizationsJa extends AppLocalizations {
       'アップデートのダウンロードを開始しました。進行状況はダッシュボードで確認できます。';
 
   @override
+  String updateAvailable(Object version) {
+    return 'バージョン $version が利用可能です。タップしてアプリを開きます。';
+  }
+
+  @override
+  String get updateDownloading => 'アップデートをダウンロード中';
+
+  @override
   String get updateReady => 'アップデートの準備完了';
 
   @override

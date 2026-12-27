@@ -8511,6 +8511,18 @@ abstract class AppLocalizations {
   /// **'Downloading the update. Follow its progress on the dashboard.'**
   String get updateDownloadStarted;
 
+  /// No description provided for @updateAvailable.
+  ///
+  /// In en, this message translates to:
+  /// **'Version {version} is available. Tap to open the app.'**
+  String updateAvailable(Object version);
+
+  /// No description provided for @updateDownloading.
+  ///
+  /// In en, this message translates to:
+  /// **'Downloading update'**
+  String get updateDownloading;
+
   /// No description provided for @updateReady.
   ///
   /// In en, this message translates to:

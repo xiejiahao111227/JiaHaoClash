@@ -1400,6 +1400,8 @@
   "updateDownloadTest": "アップデートのダウンロードテスト",
   "liveStatusTest": "ライブステータスカードのテスト",
   "updateDownloadStarted": "アップデートのダウンロードを開始しました。進行状況はダッシュボードで確認できます。",
+  "updateAvailable": "バージョン {version} が利用可能です。タップしてアプリを開きます。",
+  "updateDownloading": "アップデートをダウンロード中",
   "updateReady": "アップデートの準備完了",
   "updateReadyTip": "アップデートをダウンロードしました。タップしてインストールします。",
   "stopUpdateDownloadTip": "アップデートのダウンロードを中止しますか？",

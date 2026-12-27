@@ -235,6 +235,34 @@ class App extends AppIconSource {
     await methodChannel.invokeMethod<bool>('clearDownloads');
   }
 
+  Future<bool> updateLiveUpdate({
+    required String state,
+    String? title,
+    String? text,
+    String? shortText,
+    int? received,
+    int? total,
+  }) async {
+    if (!Platform.isAndroid) return false;
+    try {
+      return await methodChannel.invokeMethod<bool>('updateLiveUpdate', {
+            'state': state,
+            'title': title,
+            'text': text,
+            'shortText': shortText,
+            'received': received,
+            'total': total,
+          }) ??
+          false;
+    } catch (error) {
+      commonPrint.log(
+        'Update live update failed: ${compactError(error)}',
+        logLevel: LogLevel.warning,
+      );
+      return false;
+    }
+  }
+
   Future<bool> canRequestPackageInstalls() async =>
       await methodChannel.invokeMethod<bool>('canRequestPackageInstalls') ??
       true;

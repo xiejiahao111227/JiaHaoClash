@@ -1400,6 +1400,8 @@
   "updateDownloadTest": "Prueba de descarga de actualización",
   "liveStatusTest": "Prueba de tarjetas de estado en vivo",
   "updateDownloadStarted": "Se inició la descarga de la actualización. Consulta el progreso en el panel.",
+  "updateAvailable": "La versión {version} está disponible. Toca para abrir la aplicación.",
+  "updateDownloading": "Descargando actualización",
   "updateReady": "Actualización lista",
   "updateReadyTip": "La actualización se descargó. Toca para instalarla.",
   "stopUpdateDownloadTip": "¿Detener la descarga de la actualización?",

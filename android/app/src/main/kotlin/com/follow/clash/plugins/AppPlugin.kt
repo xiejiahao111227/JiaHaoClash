@@ -67,6 +67,10 @@ class AppPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAware 
 
     private val downloads by lazy { AppDownloadManager(GlobalState.application) }
 
+    private val updateLiveUpdate by lazy {
+        UpdateLiveUpdate(GlobalState.application)
+    }
+
     private val installer by lazy {
         AppPackageInstaller(
             application = GlobalState.application,
@@ -277,6 +281,16 @@ class AppPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAware 
             "clearDownloads" -> reply(result) {
                 downloads.clear()
                 true
+            }
+            "updateLiveUpdate" -> reply(result) {
+                updateLiveUpdate.update(
+                    state = requireNotNull(call.argument<String>("state")),
+                    title = call.argument<String>("title"),
+                    text = call.argument<String>("text"),
+                    shortText = call.argument<String>("shortText"),
+                    received = call.argument<Number>("received")?.toLong(),
+                    total = call.argument<Number>("total")?.toLong(),
+                )
             }
             "canRequestPackageInstalls" -> result.success(systemActions.canRequestPackageInstalls())
             "openInstallPermissionSettings" -> result.success(systemActions.openInstallPermissionSettings())

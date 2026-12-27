@@ -4803,6 +4803,14 @@ class AppLocalizationsEn extends AppLocalizations {
       'Downloading the update. Follow its progress on the dashboard.';
 
   @override
+  String updateAvailable(Object version) {
+    return 'Version $version is available. Tap to open the app.';
+  }
+
+  @override
+  String get updateDownloading => 'Downloading update';
+
+  @override
   String get updateReady => 'Update ready';
 
   @override

@@ -4853,6 +4853,14 @@ class AppLocalizationsFr extends AppLocalizations {
       'Téléchargement de la mise à jour lancé. Suivez la progression sur le tableau de bord.';
 
   @override
+  String updateAvailable(Object version) {
+    return 'La version $version est disponible. Touchez pour ouvrir l’application.';
+  }
+
+  @override
+  String get updateDownloading => 'Téléchargement de la mise à jour';
+
+  @override
   String get updateReady => 'Mise à jour prête';
 
   @override

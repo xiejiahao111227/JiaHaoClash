@@ -3,6 +3,7 @@ part of '../action.dart';
 @Riverpod(keepAlive: true)
 class UpdateAction extends _$UpdateAction {
   CancelToken? _cancelToken;
+  Future<void> _liveUpdateQueue = Future.value();
 
   @override
   void build() {}
@@ -52,6 +53,7 @@ class UpdateAction extends _$UpdateAction {
       if (_askedByUser) {
         _report(currentAppLocalizations.checkUpdate, error);
       }
+      _clearUpdateLive();
       _state = const UpdateIdle();
       return UpdateCheckOutcome.settled;
     }
@@ -64,6 +66,7 @@ class UpdateAction extends _$UpdateAction {
           ),
         );
       }
+      _clearUpdateLive();
       _state = const UpdateIdle();
       return UpdateCheckOutcome.settled;
     }
@@ -79,6 +82,9 @@ class UpdateAction extends _$UpdateAction {
     final user = _askedByUser;
     final tag = release['tag_name'] as String;
     final asset = selfUpdateAsset;
+    if (asset != null) {
+      _queueUpdateLive(_availableUpdateLive(tag));
+    }
     _state = const UpdatePrompted();
     bool? accepted;
     try {
@@ -99,14 +105,18 @@ class UpdateAction extends _$UpdateAction {
     }
     if (accepted == true) {
       if (asset == null) {
+        _clearUpdateLive();
         _openReleasePage(tag);
       } else {
         unawaited(_download(tag, updateAssetName(tag, asset)));
       }
-    } else if (!user && accepted == false) {
-      ref
-          .read(appSettingProvider.notifier)
-          .update((state) => state.copyWith(autoCheckUpdate: false));
+    } else {
+      _clearUpdateLive();
+      if (!user && accepted == false) {
+        ref
+            .read(appSettingProvider.notifier)
+            .update((state) => state.copyWith(autoCheckUpdate: false));
+      }
     }
     return UpdateCheckOutcome.settled;
   }
@@ -139,10 +149,92 @@ class UpdateAction extends _$UpdateAction {
         logLevel: LogLevel.warning,
       );
       _report(currentAppLocalizations.updateDownloadTest, error);
+      _clearUpdateLive();
       _state = const UpdateIdle();
       return;
     }
     unawaited(_download(tag, updateAssetName(tag, asset)));
+  }
+
+  UpdateLiveUpdateNotification _availableUpdateLive(String tag) {
+    final version = releaseVersionOfTag(tag);
+    final l = currentAppLocalizations;
+    return (
+      state: 'available',
+      title: l.discoverNewVersion,
+      text: l.updateAvailable(version),
+      shortText: l.update,
+      received: null,
+      total: null,
+    );
+  }
+
+  UpdateLiveUpdateNotification _downloadingUpdateLive(
+    String tag,
+    int received,
+    int total,
+  ) {
+    final version = releaseVersionOfTag(tag);
+    final l = currentAppLocalizations;
+    final known = total > 0;
+    final percent = known
+        ? (received * 100 / total).round().clamp(0, 100).toInt()
+        : null;
+    return (
+      state: 'downloading',
+      title: l.updateDownloading,
+      text: known ? '$version · $percent%' : version,
+      shortText: known ? '$percent%' : version,
+      received: received,
+      total: total,
+    );
+  }
+
+  UpdateLiveUpdateNotification _readyUpdateLive(String tag) {
+    final version = releaseVersionOfTag(tag);
+    final l = currentAppLocalizations;
+    return (
+      state: 'ready',
+      title: l.updateReady,
+      text: '$version · ${l.updateReadyTip}',
+      shortText: l.updateReady,
+      received: null,
+      total: null,
+    );
+  }
+
+  void _queueUpdateLive(UpdateLiveUpdateNotification notification) {
+    _liveUpdateQueue = _liveUpdateQueue.then(
+      (_) => _syncUpdateLive(notification),
+    );
+  }
+
+  void _clearUpdateLive() {
+    _queueUpdateLive((
+      state: 'clear',
+      title: null,
+      text: null,
+      shortText: null,
+      received: null,
+      total: null,
+    ));
+  }
+
+  Future<void> _syncUpdateLive(
+    UpdateLiveUpdateNotification notification,
+  ) async {
+    try {
+      if (!ref.read(appSettingProvider).liveUpdates) {
+        await clearUpdateLiveUpdate();
+        return;
+      }
+      await sendUpdateLiveUpdate(notification);
+    } catch (error) {
+      commonPrint.log(
+        'Update live update failed: ${compactError(error)}',
+        logLevel: LogLevel.warning,
+      );
+    }
   }
 
   TextSpan _releaseSpan(BuildContext context, String tagName, String? body) {
@@ -199,6 +291,7 @@ class UpdateAction extends _$UpdateAction {
     _cancelToken = cancelToken;
     _state = UpdateDownloading(tag);
     dialogs.showBanner(currentAppLocalizations.updateDownloadStarted);
+    _queueUpdateLive(_downloadingUpdateLive(tag, 0, 0));
     try {
       final directory = await appPath.updateDirPath;
       await clearUpdateDownloads();
@@ -215,6 +308,7 @@ class UpdateAction extends _$UpdateAction {
           if (received - shown < step && received != total) return;
           shown = received;
           _state = UpdateDownloading(tag, received: received, total: total);
+          _queueUpdateLive(_downloadingUpdateLive(tag, received, total));
         },
       );
       final ready = switch (macosAppUpdate) {
@@ -223,6 +317,7 @@ class UpdateAction extends _$UpdateAction {
       };
       if (cancelToken.cancelError case final cancelled?) throw cancelled;
       _state = UpdateReady(tag, ready);
+      _queueUpdateLive(_readyUpdateLive(tag));
       dialogs.showBanner(
         currentAppLocalizations.updateReadyTip,
         level: BannerLevel.success,
@@ -231,6 +326,7 @@ class UpdateAction extends _$UpdateAction {
     } catch (error) {
       _state = const UpdateIdle();
       await clearUpdateDownloads();
+      _clearUpdateLive();
       if (error is DioException && CancelToken.isCancel(error)) {
         return;
       }
@@ -256,18 +352,21 @@ class UpdateAction extends _$UpdateAction {
 
   void cancelDownload() {
     _cancelToken?.cancel();
+    _clearUpdateLive();
   }
 
   Future<void> discard() async {
     if (_state is! UpdateReady) return;
     _state = const UpdateIdle();
     await clearUpdateDownloads();
+    _clearUpdateLive();
   }
 
   Future<void> install() async {
     final download = _state;
     if (download is! UpdateReady) return;
     if (apkInstaller case final android?) {
+      _clearUpdateLive();
       await _installApk(android, download);
       return;
     }
@@ -297,6 +396,7 @@ class UpdateAction extends _$UpdateAction {
     _state = const UpdatePrompted();
     if (!await _mayInstallApk(android, download.tag)) {
       _state = download;
+      _queueUpdateLive(_readyUpdateLive(download.tag));
       return;
     }
     var failed = false;
@@ -304,6 +404,7 @@ class UpdateAction extends _$UpdateAction {
       final status = await android.installPackage(download.path);
       if (packageInstallAborted(status)) {
         _state = download;
+        _queueUpdateLive(_readyUpdateLive(download.tag));
         return;
       }
       failed = status != null && packageInstallFailed(status);
@@ -375,6 +476,7 @@ class UpdateAction extends _$UpdateAction {
   /// Clears what an earlier update left behind and reports a macOS install
   /// that could not finish after the app quit.
   Future<void> settle() async {
+    _clearUpdateLive();
     final failure = system.isMacOS
         ? await takeMacosInstallFailure(await macosInstallFailurePath)
         : null;

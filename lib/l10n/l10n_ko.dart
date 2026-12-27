@@ -4678,6 +4678,14 @@ class AppLocalizationsKo extends AppLocalizations {
   String get updateDownloadStarted => '업데이트 다운로드를 시작했습니다. 진행 상황은 대시보드에서 확인하세요.';
 
   @override
+  String updateAvailable(Object version) {
+    return '버전 $version을(를) 사용할 수 있습니다. 눌러서 앱을 여세요.';
+  }
+
+  @override
+  String get updateDownloading => '업데이트 다운로드 중';
+
+  @override
   String get updateReady => '업데이트 준비 완료';
 
   @override

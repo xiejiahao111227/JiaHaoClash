@@ -93,6 +93,46 @@ App? Function() resolveApkInstaller = () => app;
 
 App? get apkInstaller => resolveApkInstaller();
 
+typedef UpdateLiveUpdateNotification = ({
+  String state,
+  String? title,
+  String? text,
+  String? shortText,
+  int? received,
+  int? total,
+});
+
+@visibleForTesting
+Future<bool> Function(UpdateLiveUpdateNotification notification)?
+updateLiveUpdateSender;
+
+Future<bool> sendUpdateLiveUpdate(
+  UpdateLiveUpdateNotification notification,
+) async {
+  if (updateLiveUpdateSender case final sender?) {
+    return sender(notification);
+  }
+  if (!system.isAndroid) return false;
+  return await app?.updateLiveUpdate(
+        state: notification.state,
+        title: notification.title,
+        text: notification.text,
+        shortText: notification.shortText,
+        received: notification.received,
+        total: notification.total,
+      ) ??
+      false;
+}
+
+Future<bool> clearUpdateLiveUpdate() => sendUpdateLiveUpdate((
+  state: 'clear',
+  title: null,
+  text: null,
+  shortText: null,
+  received: null,
+  total: null,
+));
+
 const _builtReleaseTag = String.fromEnvironment('RELEASE_TAG');
 
 /// A prerelease build carries only `X.Y.Z` as its version name, so the tag
