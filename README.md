@@ -4,12 +4,12 @@
 
 **本项目是基于开源项目 [FlClash](https://github.com/concord-net/FlClash)（GPL-3.0，原作者及贡献者）修改而来的非官方衍生版本。** 本仓库与 FlClash、Concord、prism_ui 原作者无从属、背书或支持关系；本项目自身不提供任何代理服务器、节点或订阅服务。
 
-**下载 1.0.1 正式版（v1.0.1）：**
+**下载 1.0.6 正式版（v1.0.6）：**
 
-- [JiaHaoClash-1.0.1-arm64-release.apk](JiaHaoClash-1.0.1-arm64-release.apk)（仓库根目录，54,031,883 字节）
-- [直接下载 APK（GitHub Release）](https://github.com/xiejiahao111227/JiaHaoClash/releases/download/v1.0.1/JiaHaoClash-1.0.1-arm64-release.apk)
-- [SHA-256 校验文件](JiaHaoClash-1.0.1-SHA256SUMS.txt) · [Release 页面](https://github.com/xiejiahao111227/JiaHaoClash/releases/tag/v1.0.1)
-- 此前的预览测试版 `v1.0.1-pre.1` 保留在 [Release v1.0.1-pre.1](https://github.com/xiejiahao111227/JiaHaoClash/releases/tag/v1.0.1-pre.1)，上一稳定版在 [Release v1.0.0](https://github.com/xiejiahao111227/JiaHaoClash/releases/tag/v1.0.0)
+- [JiaHaoClash-1.0.6-arm64-release.apk](JiaHaoClash-1.0.6-arm64-release.apk)（仓库根目录，54,032,191 字节）
+- [直接下载 APK（GitHub Release）](https://github.com/xiejiahao111227/JiaHaoClash/releases/download/v1.0.6/JiaHaoClash-1.0.6-arm64-release.apk)
+- [SHA-256 校验文件](JiaHaoClash-1.0.6-SHA256SUMS.txt) · [Release 页面](https://github.com/xiejiahao111227/JiaHaoClash/releases/tag/v1.0.6)
+- 上一稳定版 `v1.0.1` 在 [Release v1.0.1](https://github.com/xiejiahao111227/JiaHaoClash/releases/tag/v1.0.1)，更早的 `v1.0.1-pre.1`、`v1.0.0`、`v1.0.0-pre.2`、`v1.0.0-pre.1` 也保留在各自 Release
 
 ## 与上游的差异
 
@@ -20,11 +20,11 @@
 | 应用显示名 | `lib/common/constant.dart` 新增 `displayName = '嘉豪Clash'`；Android `strings.xml` 的 `app_name` 改为「嘉豪Clash」，`service_channel_name` 改为「嘉豪Clash 服务」；`android/app/src/debug/AndroidManifest.xml` 的桌面和服务标签改为「嘉豪Clash Debug」；默认通知标题改为「嘉豪Clash」。窗口标题、自动启动条目、错误页标题和关于页标题同步使用 `displayName` |
 | 内部技术标识 | `appName = 'FlClash'`、包名 `com.follow.clash.dev`、`com.follow.clash.action.*` 广播动作、数据目录、socket 名等全部保持不变，避免覆盖旧版数据或让系统组件、快捷方式失效 |
 | 环境角标 | `AppEnvManager` 的 `_bannerMessage` 和 `Banner` 移除，任意构建都不再显示 `PRE` / `DEBUG` / `DEVELOPER` 角标；开发者构建的窗口标题仍带 `Developer` 后缀 |
-| 默认主题 | 默认主色由上游红 `0xFFF44847` 改为 iOS 蓝 `0xFF007AFF`；`defaultPrimaryColors` 第二色由 `0xFF007AFF` 改为 `0xFF5AC8FA`；`ThemeProps.liquidGlass` 默认值由 `none` 改为 `standard`；`ThemeProps.skin` 默认 `appleLiquidGlass` |
+| 默认主题 | 默认主色由上游红 `0xFFF44847` 改为 iOS 蓝 `0xFF007AFF`；`defaultPrimaryColors` 第二色由 `0xFF007AFF` 改为 `0xFF5AC8FA`；`ThemeProps.liquidGlass` 默认值由 `none` 改为 `ultra`（1.0.6 起默认就是极致液态玻璃，另可选 `standard` / `none`）；`ThemeProps.skin` 默认 `appleLiquidGlass` |
 | 皮肤系统 | 新增 `lib/common/theme_tokens.dart`（`AppThemeTokens`）和 `ThemeSkin` 枚举（`appleLiquidGlass` / `hyperOs`）。`ThemeProps.applySkin()` 切换皮肤时一并写入该皮肤的默认主色、色板、`ColorStyle` 与 `LiquidGlassMode`，`themeMode`、`pureBlack`、`fontFamily` 等其他主题设置不动 |
 | 主题页 | `lib/views/theme.dart` 新增「皮肤」选择组（`PreviewChoiceGroup<ThemeSkin>`），带 Apple Liquid Glass / HyperOS 两套实时小预览；`lib/views/theme_color.dart` 的「是否为默认色」判断和重置逻辑按当前皮肤的 token 计算，删除主色时也回退到当前皮肤主色而不是全局默认色；`lib/views/theme_summary.dart` 增加皮肤标签；`lib/common/l10n_labels.dart` 增加皮肤名称本地化 |
 | 圆角 token | `AppThemeTokens` 定义了 `cornerScale`（Apple 为 `1`，HyperOS 为 `0.75`）和 `cornerSmoothing`（两者均为 `0.6`）。**当前版本这两个值只存在于 token 与测试中，尚未接入实际圆角渲染**；界面圆角仍完全由内置 `prism_ui` 的超椭圆 `AppShape` / `AppCorner` 绘制，没有引入第三方 UI 库 |
-| 老配置迁移 | `lib/database/migration.dart` 的 `_followDefaultColor` 适配了新默认色：仍停留在历史 iOS 蓝默认值及其配套色板的用户，升级后跟随新的 `defaultPrimaryColors`；自定义过主色的用户保留原主色，只把新默认主色补进色板。旧配置缺少 `skin` 时按 `appleLiquidGlass` 读取，缺少 `liquidGlass` 时按 `standard` 读取，显式保存了 `none` 的继续关闭玻璃 |
+| 老配置迁移 | `lib/database/migration.dart` 的 `_followDefaultColor` 适配了新默认色：仍停留在历史 iOS 蓝默认值及其配套色板的用户，升级后跟随新的 `defaultPrimaryColors`；自定义过主色的用户保留原主色，只把新默认主色补进色板。升级步骤 10（`_adoptUltraGlass`）把仍保存为 `standard` 的配置一次性提升为 `ultra`，让老用户升级后也能直接获得满血液态玻璃；显式保存了 `none` 的继续关闭玻璃，老配置缺少 `skin` 时按 `appleLiquidGlass` 读取，缺少 `liquidGlass` 时按 `ultra` 读取，旧布尔 `true` 也读作 `ultra` |
 | 已有安装的旧红色 | 如果设备里已经保存了上游旧默认红 `0xFFF44847`，不会被强制改色。想要新的默认蓝，在「主题 → 皮肤」切换一次皮肤，或在主题颜色页点一次重置 |
 | 实时活动通知（Android 16） | `NotificationModule.kt` 沿用 `NotificationCompat` 常驻通知（`setOngoing(true)`），在 `Build.VERSION.SDK_INT >= 36` 且 `NotificationManagerCompat.canPostPromotedNotifications()` 返回 true 时，使用标准提升接口：`setRequestPromotedOngoing(true)`、`setShortCriticalText(...)`、`NotificationCompat.ProgressStyle()`（不确定进度、由进度样式装饰）、`setUsesChronometer(true)` 与启动时间戳。未接小米 / OPPO 私有接口，未引入 Shizuku |
 | 实时活动展示 | 小岛（`shortCriticalText`）显示出口国家/地区对应的国旗 emoji 与两位代码（如 `🇯🇵 JP`），拿不到有效代码时回退到速率文本；大岛显示「地区 · 速率」，副标题为「嘉豪Clash · 出口 IP」，计时从 VPN 通知模块启动时算起。出口代码或 IP 为空时相应部分省略 |
@@ -36,7 +36,7 @@
 | 关于页 | `lib/views/about.dart` 移除「其他贡献者」（June2、Arue）和 Telegram 入口；保留更新检查、更新通道，以及「项目 / 内核 / 界面」三个来源链接（「项目」现在指向本仓库 `xiejiahao111227/JiaHaoClash`） |
 | 项目地址与更新 | `lib/common/constant.dart` 的 `repository` 从 `concord-net/FlClash` 改为 `xiejiahao111227/JiaHaoClash`：关于页「项目」链接、更新检查、发布页和下载地址全部走本仓库。Android 更新检查改为查找 `JiaHaoClash-<版本>-arm64-release.apk` 与 `JiaHaoClash-<版本>-SHA256SUMS.txt`（`lib/common/release_asset.dart` 的 `updateAssetName` / `updateChecksumsName`）；下载后必须通过校验文件里的 SHA-256 校验才会进入安装。更新弹窗的发布说明回退解析 `parseReleaseBody` 增加了编号列表支持：Release 中「本次更新」用 `flclash:changelog:begin` / `flclash:changelog:end` 注释包住即可显示。安装权限与重启提示的 7 种语言文案也从 FlClash 改为嘉豪Clash / JiahaoClash |
 | 更新实时活动（岛） | 新增 `android/app/src/main/kotlin/com/follow/clash/plugins/UpdateLiveUpdate.kt`（通知 id `2`，频道 `FlClashUpdate`，独立于 VPN 通知 id `1`），`AppPlugin` 增加 `updateLiveUpdate` 方法，Dart `App.updateLiveUpdate` / `sendUpdateLiveUpdate` 传递状态。`UpdateAction` 在检查到新版本时推 `available`；开始下载及进度变化时推 `downloading`（真实已下载字节数与百分比）；下载校验通过后推 `ready`；关闭更新提示、取消下载、校验失败、丢弃安装包或开始安装时推 `clear`；`AndroidManager` 在「实时活动通知」开关关闭时清除。全部复用 Android 16 标准 `NotificationCompat` 提升通知接口（`setRequestPromotedOngoing`、`ProgressStyle` 确定/不确定进度、`setShortCriticalText`、`setOngoing`），点通知打开 APP；`liveUpdates` 开关与 `POST_PROMOTED_NOTIFICATIONS` 权限沿用。Android 16 以下或系统不允许提升时静默跳过；APP 内进度、横幅和系统 DownloadManager 通知仍照常工作 |
-| 版本、安装包与文档 | `pubspec.yaml` 当前版本 `1.0.1+2026122705`；仓库根目录放 `JiaHaoClash-1.0.1-arm64-release.apk` 与 `JiaHaoClash-1.0.1-SHA256SUMS.txt`；预览版 `v1.0.1-pre.1`、上一稳定版 `v1.0.0` 与旧的 `v1.0.0-pre.2`、`v1.0.0-pre.1` 安装包保留在各自的 Release 附件中；`README.md` 为唯一中文主文档（重复的 `README_zh_CN.md` 已删除） |
+| 版本、安装包与文档 | `pubspec.yaml` 当前版本 `1.0.6+2026122706`；仓库根目录放 `JiaHaoClash-1.0.6-arm64-release.apk` 与 `JiaHaoClash-1.0.6-SHA256SUMS.txt`；之前的 `v1.0.1`、`v1.0.1-pre.1`、`v1.0.0`、`v1.0.0-pre.2`、`v1.0.0-pre.1` 安装包保留在各自的 Release 附件中；`README.md` 为唯一中文主文档（重复的 `README_zh_CN.md` 已删除） |
 | 测试 | 新增 `test/common/theme_tokens_test.dart`、`test/models/theme_props_test.dart`、`test/views/theme_skin_test.dart`；更新 `dialog_test`、`app_title_test`、`launch_test`、`migration_test`、`config_test`、`state_derived_test`、`theme_test`；更新测试 `app_update_test`、`release_asset_test`、`helpers_test`、`request_test`、`update_dialog_test` 覆盖 JiaHaoClash 资产命名、仓库 URL、编号列表发布说明、下载校验以及上岛状态 `available → downloading → ready → clear`；Android 侧更新 `ServiceStateMachineTest`、`SharedStateTest`、`ServiceConfigTest`；新增 `android/app/build.gradle.kts` 对 `libs.androidx.core` 的直接依赖，确保 app 模块能用 Android 16 通知提升 API |
 
 代理核心 `concord/`、界面组件 `plugins/prism_ui/` 保持上游固定版本（分别为 `75f4014f32e149732979cf167485820199263400` 与 `c661c8040033daac613f12e8bedae0f4d061e69f`）。所有改动集中在 `lib/` 的界面、配置模型、状态投影与本地化，`android/` 的通知展示和参数传递，`arb/`、测试、文档与仓库内安装包；没有修改代理核心、路由规则、订阅与节点解析逻辑，没有引入新的第三方 UI 依赖，也没有修改 Riverpod 架构——`SharedState` 只增加了三个字段透传。
@@ -48,7 +48,7 @@
 | 主色 | `0xFF007AFF` | `0xFF3482FF` |
 | 可选色板 | `defaultPrimaryColors`（首色 `0xFF007AFF`，第二色 `0xFF5AC8FA`） | `0xFF3482FF`、`0xFF00A8E8`、`0xFF12B886`、`0xFFFF8A00`、`0xFFFFC300`、`0xFFE5484D`、`0xFF8E8E93` |
 | `ColorStyle` | `vivid` | `tinted` |
-| 液态玻璃 | `standard` | `none` |
+| 液态玻璃 | `ultra`（默认满血档） | `none` |
 | `cornerScale` / `cornerSmoothing` | `1` / `0.6` | `0.75` / `0.6`（当前未接入渲染） |
 
 ## 功能范围
@@ -65,35 +65,35 @@
 
 ## 下载与安装
 
-**当前正式版：`v1.0.1`**
+**当前正式版：`v1.0.6`**
 
-- 仓库根目录 APK：[`JiaHaoClash-1.0.1-arm64-release.apk`](JiaHaoClash-1.0.1-arm64-release.apk)（54,031,883 字节）
-- 仓库根目录校验文件：[`JiaHaoClash-1.0.1-SHA256SUMS.txt`](JiaHaoClash-1.0.1-SHA256SUMS.txt)
-- GitHub Release（附件与仓库内为同一个 APK）：<https://github.com/xiejiahao111227/JiaHaoClash/releases/tag/v1.0.1>（正式版，Latest）
-- 历史版本：预览版 <https://github.com/xiejiahao111227/JiaHaoClash/releases/tag/v1.0.1-pre.1>、上一稳定版 <https://github.com/xiejiahao111227/JiaHaoClash/releases/tag/v1.0.0>，以及更早的 `v1.0.0-pre.2`、`v1.0.0-pre.1` 均保留在各自 Release 附件中
+- 仓库根目录 APK：[`JiaHaoClash-1.0.6-arm64-release.apk`](JiaHaoClash-1.0.6-arm64-release.apk)（54,032,191 字节）
+- 仓库根目录校验文件：[`JiaHaoClash-1.0.6-SHA256SUMS.txt`](JiaHaoClash-1.0.6-SHA256SUMS.txt)
+- GitHub Release（附件与仓库内为同一个 APK）：<https://github.com/xiejiahao111227/JiaHaoClash/releases/tag/v1.0.6>（正式版，Latest）
+- 历史版本：<https://github.com/xiejiahao111227/JiaHaoClash/releases/tag/v1.0.1>、<https://github.com/xiejiahao111227/JiaHaoClash/releases/tag/v1.0.1-pre.1>、<https://github.com/xiejiahao111227/JiaHaoClash/releases/tag/v1.0.0>，以及更早的 `v1.0.0-pre.2`、`v1.0.0-pre.1` 均保留在各自 Release 附件中
 
 | 项目 | 实测值 |
 | --- | --- |
-| 版本名 `versionName` | `1.0.1` |
-| 版本号 `versionCode` | `2026122705` |
+| 版本名 `versionName` | `1.0.6` |
+| 版本号 `versionCode` | `2026122706` |
 | 应用包名 | `com.follow.clash.dev` |
 | 签名 | Android Debug 证书（仅测试用） |
 | 最低系统 | Android 7.0（API 24） |
 | `targetSdk` / `compileSdk` | 37 / 37 |
 | APK 内 ABI | `arm64-v8a`（12 个 `.so`）、`armeabi-v7a`（5 个）、`x86_64`（5 个），共 22 个 |
-| APK 大小 | 54,031,883 字节（约 51.52 MB） |
+| APK 大小 | 54,032,191 字节（约 51.52 MB） |
 
 > **关于文件名里的 `arm64`**：文件名沿用构建脚本的 `JiaHaoClash-…-arm64-release.apk` 命名，但用 `aapt2 dump badging` 和压缩包内容实测，APK 里仍有 `arm64-v8a`、`armeabi-v7a`、`x86_64` 三套 native 库，并不是只含 arm64。上一版 README 写「仅 arm64-v8a」是错的，这里更正。
 
 APK 的 SHA-256：
 
 ```text
-28a14153fa725ccba00ad8f52cc2a0a62a21e188db640236af17c66c7df7305d
+f800d7e6498faa8480bc61681c7683a67fe165aa4c963969e515decdb139a2f1
 ```
 
-这是 **1.0.1 正式版**（包含 `1.0.1-pre.1` 的全部更新上岛改动，GitHub Release 为 Latest，默认稳定通道和预发布通道都会收到），使用 Android Debug 证书签名并采用 `.dev` 包名：可以直接覆盖设备上旧的嘉豪Clash / FlClash Debug 包（包括 `1.0.0`、`1.0.1-pre.1`、`pre.2`、`pre.1`），不能覆盖正式签名的 `com.follow.clash`，也不适合作为正式上架分发包。安装时如果系统拦截，请在文件管理器或浏览器里允许「安装未知应用」。
+这是 **1.0.6 正式版**：首次打开默认就是 Apple Liquid Glass 极致（`ultra`）档位，老配置里仍为 `standard` 的用户升级后由迁移步骤 10 自动切到 `ultra`；之前所有更新上岛、下载进度、SHA-256 校验与 1.0.1 的改动全部包含。GitHub Release 为 Latest，默认稳定通道和预发布通道都会收到。使用 Android Debug 证书签名并采用 `.dev` 包名：可以直接覆盖设备上旧的嘉豪Clash / FlClash Debug 包（包括 `1.0.1`、`1.0.1-pre.1`、`1.0.0`、`pre.2`、`pre.1`），不能覆盖正式签名的 `com.follow.clash`，也不适合作为正式上架分发包。安装时如果系统拦截，请在文件管理器或浏览器里允许「安装未知应用」。
 
-仓库内 APK 为 54,031,883 字节，上传到 GitHub 时会被提示超过其建议的 50 MB 单文件大小（GitHub 的硬限制为 100 MB），但已成功入库；Release 附件与仓库内文件的 SHA-256 一致。
+仓库内 APK 为 54,032,191 字节，上传到 GitHub 时会被提示超过其建议的 50 MB 单文件大小（GitHub 的硬限制为 100 MB），但已成功入库；Release 附件与仓库内文件的 SHA-256 一致。
 
 ## 网络请求与依赖上游服务器的功能
 
@@ -121,7 +121,7 @@ flutter pub get
 flutter build apk --release --target-platform android-arm64
 ```
 
-产物输出到 `build/app/outputs/flutter-apk/app-release.apk`。当前仓库根目录的 APK 是用这条命令构建后复制为 `JiaHaoClash-1.0.1-arm64-release.apk` 的；实测产物包含 `arm64-v8a`、`armeabi-v7a`、`x86_64` 三套 native 库，文件名里的 `arm64` 不代表单 ABI。
+产物输出到 `build/app/outputs/flutter-apk/app-release.apk`。当前仓库根目录的 APK 是用这条命令构建后复制为 `JiaHaoClash-1.0.6-arm64-release.apk` 的；实测产物包含 `arm64-v8a`、`armeabi-v7a`、`x86_64` 三套 native 库，文件名里的 `arm64` 不代表单 ABI。
 
 本 fork 只维护 Android 手机端。桌面端（Windows / macOS / Linux）虽然保留上游代码，本次没有构建和验证；上游的完整命令说明在 `.agents/commands.md`。
 
@@ -129,16 +129,16 @@ flutter build apk --release --target-platform android-arm64
 
 | 项 | 定义位置 | 当前值 |
 | --- | --- | --- |
-| 程序版本 | `pubspec.yaml` 的 `version` | `1.0.1+2026122705` |
-| 版本名 / 版本号 | Flutter 从 `version` 的 `+` 前后拆分，APK 实测 | `versionName = 1.0.1`；`versionCode = 2026122705` |
-| 版本命名 | `ReleaseVersion` 规则与 Release 标签 | 正式版 `X.Y.Z`、预发布 `X.Y.Z-pre.N` 均可识别；当前正式标签 `v1.0.1`（历史预览 `v1.0.1-pre.1`、上一稳定 `v1.0.0`） |
+| 程序版本 | `pubspec.yaml` 的 `version` | `1.0.6+2026122706` |
+| 版本名 / 版本号 | Flutter 从 `version` 的 `+` 前后拆分，APK 实测 | `versionName = 1.0.6`；`versionCode = 2026122706` |
+| 版本命名 | `ReleaseVersion` 规则与 Release 标签 | 正式版 `X.Y.Z`、预发布 `X.Y.Z-pre.N` 均可识别；当前正式标签 `v1.0.6`（历史 `v1.0.1`、`v1.0.1-pre.1`、`v1.0.0` 等） |
 | 上游基线 | fork 时的 `concord-net/FlClash` `main` | `3bd22c49e67c1ae805a6278d102bd317435ad844`（2026-12-23） |
 | 固定子模块 | 远端 fork 中保留的上游 gitlink | `concord` `75f4014f32e149732979cf167485820199263400`；`plugins/prism_ui` `c661c8040033daac613f12e8bedae0f4d061e69f` |
 | 构建环境固定值 | `.github/workflows/build.yaml` | Flutter `3.50.3`、Go `1.27.3`、NDK `r28c` |
 
-- 改版本时只需要改 `pubspec.yaml` 的 `version`，再重新构建；APK 内的 `versionName` / `versionCode` 跟着变。当前 `versionCode` 采用上游脚本的 `YYYYMMDDNN` 格式（`20261227` + 当日第 `05` 次构建）。
+- 改版本时只需要改 `pubspec.yaml` 的 `version`，再重新构建；APK 内的 `versionName` / `versionCode` 跟着变。当前 `versionCode` 采用上游脚本的 `YYYYMMDDNN` 格式（`20261227` + 当日第 `06` 次构建）。
 - **发版流程（应用内更新依赖以下约定，缺一项更新就会失败或找不到包）**：改 `pubspec.yaml` 的 `version` 并构建 → 把 `build/app/outputs/flutter-apk/app-release.apk` 复制为仓库根目录 `JiaHaoClash-<version>-arm64-release.apk` → 生成同名 `JiaHaoClash-<version>-SHA256SUMS.txt`（`<sha256>  <APK 文件名>`）→ 创建并推送 tag `v<version>` → 在 GitHub 创建同名 Release，上传 APK 和校验文件；正式版不勾 Pre-release 并设为 Latest，预览测试版勾 Pre-release（并放到 `pre` 分支）→ 在 Release 说明的「本次更新」编号列表外包一层 `<!-- flclash:changelog:begin -->` / `<!-- flclash:changelog:end -->`，这样新版本弹窗会显示这些条目 → 最后同步更新 README 的下载表、版本号与 SHA。
-- 仓库根目录的 APK 文件名、README 的下载表、`SHA256SUMS.txt` 和 GitHub Release 说明不会自动跟着改，发版时需要一起更新并重新上传 APK。当前 `v1.0.1` 正式版已按上述流程发布为 Latest，并已把 `pre` 分支同步到同一提交；`v1.0.1-pre.1` 预览版、`v1.0.0` 以及旧 `v1.0.0-pre.2`、`v1.0.0-pre.1` 的安装包保留在各自 Release。
+- 仓库根目录的 APK 文件名、README 的下载表、`SHA256SUMS.txt` 和 GitHub Release 说明不会自动跟着改，发版时需要一起更新并重新上传 APK。当前 `v1.0.6` 正式版已按上述流程发布为 Latest，并已把 `pre` 分支同步到同一提交；`v1.0.1`、`v1.0.1-pre.1`、`v1.0.0` 以及旧 `v1.0.0-pre.2`、`v1.0.0-pre.1` 的安装包保留在各自 Release。
 - 本 fork 的远端 `main` 在上游基线之上叠加：`4bc26bca`（`feat: 嘉豪Clash 1.0.0-pre.1`，63 个文件）以及后续的主题、更新、文档 / README 提交；上游后续的新提交不会自动合并进来。
 - 上游同步不是自动的：以后合并上游新版时，需要重新对照 `ThemeProps`、皮肤、通知和免责声明的改动，避免新上游字段覆盖这里的默认值。
 
@@ -148,22 +148,24 @@ flutter build apk --release --target-platform android-arm64
 
 - `flutter --no-version-check analyze --no-fatal-infos`：`No issues found!`
 - `dart format --output=none --set-exit-if-changed lib test tool`：1049 个文件，0 变更
+- `flutter test test/common/theme_tokens_test.dart test/models/theme_props_test.dart test/models/config_test.dart test/views/theme_skin_test.dart test/views/theme_test.dart test/database/migration_test.dart`：**183 项全部通过**（覆盖默认 ultra、皮肤切换、重开设置、旧配置迁移与迁移只执行一次）
 - `flutter test test/common/app_update_test.dart test/common/release_asset_test.dart test/common/helpers_test.dart test/common/request_test.dart test/widgets/update_dialog_test.dart`：157 项通过、1 项既有环境自检失败（`a test runner outside an app bundle has nothing to replace`，原因见下）
 - `flutter test test/common/release_version_test.dart`：16/16 通过
 - `flutter test test/tool/release_contract_test.dart`：9/9 通过
 - `flutter --no-version-check build apk --release --target-platform android-arm64`：成功（构建日志未入库）
-- 用 `aapt2 dump badging` 核对 APK：`versionName=1.0.1`、`versionCode=2026122705`、`application-label=嘉豪Clash`、`minSdk=24`、`targetSdk=37`、native-code 仍为三套 ABI
-- 本地 APK 大小 54,031,883 字节，SHA-256 为 `28a14153…305d`，与仓库根目录 APK、校验文件和 GitHub Release 资产一致
-- 用更新代码实际请求 GitHub API：`latestRelease()` 以及 `checkForUpdate(UpdateChannel.stable, installedVersion: '1.0.0')`、`checkForUpdate(UpdateChannel.stable, installedVersion: '1.0.1-pre.1')` 均返回 `v1.0.1`，返回的资产名与 `JiaHaoClash-1.0.1-arm64-release.apk`、`JiaHaoClash-1.0.1-SHA256SUMS.txt` 一致；`parseReleaseBody` 从实际 Release 说明中解析出 7 条本次更新；预发布通道也能找到 `v1.0.1`；已安装 `1.0.1` 时返回空（视为最新）；历史 `v1.0.1-pre.1` 仍保留在 Release 列表
+- 用 `aapt2 dump badging` 核对 APK：`versionName=1.0.6`、`versionCode=2026122706`、`application-label=嘉豪Clash`、`minSdk=24`、`targetSdk=37`、native-code 仍为三套 ABI
+- 本地 APK 大小 54,032,191 字节，SHA-256 为 `f800d7e6…a2f1`，与仓库根目录 APK、校验文件和 GitHub Release 资产一致
+- 用更新代码实际请求 GitHub API：`latestRelease()` 以及 `checkForUpdate(UpdateChannel.stable, installedVersion: '1.0.1')`、`checkForUpdate(UpdateChannel.stable, installedVersion: '1.0.1-pre.1')`、`checkForUpdate(UpdateChannel.stable, installedVersion: '1.0.0')` 均返回 `v1.0.6`，返回的资产名与 `JiaHaoClash-1.0.6-arm64-release.apk`、`JiaHaoClash-1.0.6-SHA256SUMS.txt` 一致；`parseReleaseBody` 从实际 Release 说明中解析出 6 条本次更新；预发布通道也能找到 `v1.0.6`；已安装 `1.0.6` 时返回空（视为最新）；历史版本仍保留在 Release 列表
 
 已知限制与未验证项：
 
 - **实时活动通知（VPN 与更新）未真机验证**：当前环境没有 Android 16 真机或模拟器，只确认了 Kotlin 编译通过、通知参数字段与更新上岛状态有测试覆盖、权限与 API 调用受 `SDK_INT >= 36` 和 `canPostPromotedNotifications()` 保护。系统或 ROM 是否真的把 VPN 通知、更新提示与下载进度提升为超级岛 / 流体云，以及各厂商 SystemUI 的展示细节，需要在 Android 16 设备上实测。
 - **完整测试套件没有整体跑完**：`test/common/app_update_test.dart` 单独运行会因缺少应用初始化环境报 `Binding has not yet been initialized`（`a test runner outside an app bundle has nothing to replace`），应通过上游的 `dart run tool/test.dart` 在完整环境运行。Android Kotlin 单元测试和桌面端构建未在本机运行。
-- **更新通道与历史预览版**：当前最新稳定版是 `v1.0.1`，已包含 `v1.0.1-pre.1` 的全部更新上岛改动；`main` 与 `pre` 分支同步到正式版提交，默认稳定通道和预发布通道都会选到它。`v1.0.0` 和 `v1.0.1-pre.1` 的安装版本检查更新都能收到 `v1.0.1`。`v1.0.1-pre.1` 仅作为历史 Pre-release 保留。旧 `v1.0.0-pre.1` 的更新检查仍指向上游，需要手动安装一次较新的包。
+- **更新通道与历史版本**：当前最新稳定版是 `v1.0.6`（包含 1.0.1 的更新上岛与 1.0.6 的默认极致液态玻璃），`main` 与 `pre` 分支同步到正式版提交，默认稳定通道和预发布通道都会选到它。`v1.0.1`、`v1.0.1-pre.1`、`v1.0.0` 的安装版本检查更新都能收到 `v1.0.6`。`v1.0.1-pre.1` 仅作为历史 Pre-release 保留。旧 `v1.0.0-pre.1` 的更新检查仍指向上游，需要手动安装一次较新的包。
+- **液态玻璃默认档的适用范围**：1.0.6 起新安装和仍保存为 `standard` 的旧配置都会使用 `ultra` 极致档（升级步骤 10 一次性迁移）；显式选择了 `none` 或使用 HyperOS 皮肤的配置保持原样，不会被强制开启液态玻璃。
 - **更新上岛的条件与限制**：需要 Android 16（API 36）及以上、系统允许通知且 `canPostPromotedNotifications()` 返回 true，同时「实时活动通知」开关为开；系统低于 16 或不允许提升时不会显示上岛通知，只在 APP 内与系统 DownloadManager 通知里显示进度。进度由 APP 进程每 500 ms 轮询一次，APP 进程被杀后通知不再刷新；本 fork 没有为更新单独建立前台服务，也没有在 Android 16 真机验证实际超级岛 / 流体云展示。
 - **自更新目前只在 Android 上打通**：更新检查走 GitHub API，下载和校验要求 Release 里的 APK 与 `.txt` 校验文件严格按 JiaHaoClash 命名；本机网络无法访问 `github.com` 下载 54 MB 附件，下载校验逻辑由 Widget 测试覆盖（包括校验通过、校验失败、文件缺失、权限弹窗、上岛状态等 150 余项），真机上的系统下载、安装权限弹窗和替换旧 Debug 包仍需在 Android 手机上实测。桌面端没有发布和支持。
-- **1.0.1 正式版仍是 Debug 签名包**：版本名已是不带 pre 后缀的 `1.0.1`，APK 仍使用 `.dev` 包名和 Debug 证书（`1.0.1-pre.1`、`1.0.0` 相同），不能覆盖正式签名包，也不适合直接对外分发。
+- **1.0.6 正式版仍是 Debug 签名包**：版本名已是不带 pre 后缀的 `1.0.6`，APK 仍使用 `.dev` 包名和 Debug 证书（历史版本相同），不能覆盖正式签名包，也不适合直接对外分发。
 - **旧主题不会自动从上游红变蓝**：已在旧版里保存 `0xFFF44847` 的设备需要手动切皮肤或重置，原因见上表。
 - **`cornerScale` / `cornerSmoothing` 尚未接入渲染**：目前只是 token 与测试值，不要把它当成已经生效的圆角调节。
 
