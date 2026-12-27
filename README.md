@@ -1,145 +1,72 @@
 <div align="center">
 
-<img src="assets/images/icon.png" alt="FlClash" width="88">
+<img src="assets/images/icon.png" alt="嘉豪Clash" width="88">
 
-# FlClash
+# 嘉豪Clash
 
-A multi-platform proxy client based on the Concord core. Simple to use, open source and ad-free.
+Unofficial Android fork of [FlClash](https://github.com/concord-net/FlClash), with an Apple Liquid Glass theme, a HyperOS skin, Android 16 Live Updates and a rewritten disclaimer.
 
 **English** · [简体中文](README_zh_CN.md)
 
-[![Release](https://img.shields.io/github/v/release/concord-net/FlClash?style=flat-square&label=release)](https://github.com/concord-net/FlClash/releases/latest)
-[![Downloads](https://img.shields.io/github/downloads/concord-net/FlClash/total?style=flat-square&logo=github)](https://github.com/concord-net/FlClash/releases)
-[![License](https://img.shields.io/github/license/concord-net/FlClash?style=flat-square)](LICENSE)
-[![Telegram](https://img.shields.io/badge/Telegram-channel-26A5E4?style=flat-square&logo=telegram&logoColor=white)](https://t.me/FlClash)
-
-[Website](https://concord-net.github.io/FlClash) · [Download](#download) · [Changelog](CHANGELOG.md) · [Build from source](#build-from-source)
+[License](LICENSE) · [Download](#download) · [Changes](#what-is-different-from-upstream) · [Build from source](#build-from-source)
 
 </div>
 
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="snapshots/preview-dark.png">
-    <img alt="FlClash dashboard on a MacBook and a phone" src="snapshots/preview.png" width="92%">
-  </picture>
-</p>
+> **Unofficial modified build.** This repository is a fork of `concord-net/FlClash` and is not affiliated with, endorsed by, or supported by the FlClash, Concord or prism_ui authors. The app itself does not provide any proxy server, node or subscription service. GPL-3.0 applies; see [License and credits](#license-and-credits).
 
-## Features
+## What is different from upstream
 
-- **One app for Android, Windows, macOS and Linux**, with x64 and ARM64 builds on the desktop.
-- **Concord core** with rule routing, proxy groups, latency tests, system proxy and TUN mode.
-- **Profiles** from a subscription link or a file, with a built-in editor, override scripts, and custom rules,
-  proxies and proxy groups.
-- **Live views** of connections, requests, DNS queries and logs.
-- **Material You design with Apple-style interaction**: dynamic color, light and dark themes, continuous corners,
-  sheets that snap between heights, and layouts that adapt from phones to desktops, built on the
-  [prism_ui](https://github.com/chen08209/prism_ui) component library.
-- **Backup and restore** through WebDAV or a local file.
-- **Platform touches**: a Quick Settings tile, per-app proxy and Android TV support on Android; a tray menu and
-  global hotkeys on the desktop.
-- **Open source and ad-free**, licensed under GPL-3.0.
+This fork is maintained for Android phones and is based on FlClash upstream `main`.
+
+- **Apple Liquid Glass is the default skin.** The default primary colour is iOS blue; an optional HyperOS skin uses a separate blue palette and switches glass off. Both are defined in `lib/common/theme_tokens.dart` and reuse the built-in `prism_ui` components rather than adding a third-party UI library.
+- **Continuous corners.** Rounded shapes continue to use the built-in `RoundedSuperellipseBorder` and superellipse `AppShape`/`AppCorner` tokens; the skin tokens carry corner scale and smoothing (`0.6`) for later tuning.
+- **Android 16 Live Updates.** With Android 16's standard `NotificationCompat` promoted-notification API, the ongoing VPN notification can be promoted to a Super Island / Fluid Cloud card — no Xiaomi or OPPO private APIs and no Shizuku. The small island shows the exit country/region; the expanded island adds the exit IP, live speed and a connection timer. A **Live updates** setting can turn promotion off and falls back to the normal notification.
+- **Simpler consent.** The launch disclaimer uses a checkbox acknowledgement instead of typing the statement again.
+- **JiahaoClash identity.** The launcher, notification and title labels read 嘉豪Clash / 嘉豪Clash Debug. The debug `PRE` corner banner is removed. The About page no longer lists Other contributors or the Telegram entry.
+- **Own disclaimer and version.** The in-app disclaimer describes this as an unofficial modified build of FlClash and explains its GPL-3.0 relationship. The version is `1.0.0-pre.1`.
+
+The proxy core, routing, profiles, subscriptions and VPN service logic are unchanged from the upstream FlClash source this fork is based on. Changes live in `lib/`, `android/`, `arb/` and tests; see `git diff` against upstream `main`.
 
 ## Download
 
-Get the latest build from [GitHub Releases](https://github.com/concord-net/FlClash/releases/latest), or open the
-[website](https://concord-net.github.io/FlClash#download), which picks the right file for your device.
+**Latest test build: `v1.0.0-pre.1`**
 
-| Platform | Packages | Notes |
-| --- | --- | --- |
-| Android | APK for `arm64` (arm64-v8a), `armv7` (armeabi-v7a) and `amd64` (x86_64) | Most phones use `arm64`. Also on the F-Droid repository below. |
-| Windows 10 and later | Installer (`.exe`) or portable `.zip`, for x64 and ARM64 | Pick ARM64 on Snapdragon and other ARM laptops. |
-| macOS 12 and later | DMG for Apple Silicon and Intel | Also on Homebrew. |
-| Linux | `.deb`, `.rpm` and AppImage, for x64 and ARM64 | See the tray note below. |
+- APK in this repository: [`artifacts/android/JiaHaoClash-1.0.0-pre.1-arm64-release.apk`](artifacts/android/JiaHaoClash-1.0.0-pre.1-arm64-release.apk)
+- SHA-256: [`artifacts/android/JiaHaoClash-1.0.0-pre.1-SHA256SUMS.txt`](artifacts/android/JiaHaoClash-1.0.0-pre.1-SHA256SUMS.txt)
+- GitHub release: <https://github.com/xiejiahao111227/JiaHaoClash/releases/tag/v1.0.0-pre.1>
 
-<p>
-  <a href="https://chen08209.github.io/FlClash-fdroid-repo/repo?fingerprint=789D6D32668712EF7672F9E58DEEB15FBD6DCEEC5AE7A4371EA72F2AAE8A12FD"><img alt="Get it on F-Droid" src="snapshots/get-it-on-fdroid.svg" height="56"></a>
-  <a href="https://github.com/concord-net/FlClash/releases/latest"><img alt="Get it on GitHub" src="snapshots/get-it-on-github.svg" height="56"></a>
-</p>
+| Item | Value |
+| --- | --- |
+| Version name | `1.0.0-pre.1` |
+| Version code | `2026122701` |
+| Architecture | `arm64-v8a` only |
+| Minimum Android | 7.0 (API 24) |
+| Application ID | `com.follow.clash.dev` |
+| Signing | Android Debug certificate (test builds only) |
 
-**Homebrew**
-
-```bash
-brew tap chen08209/tap
-brew install --cask flclash
-```
-
-**macOS first launch**
-
-The app is not notarized, so macOS refuses to open it the first time. After dragging it to Applications, run
-`xattr -dr com.apple.quarantine /Applications/FlClash*.app`, or choose Open Anyway under System Settings > Privacy &
-Security. Later updates install from inside the app.
-
-**Linux tray icon**
-
-The tray icon is a StatusNotifierItem. KDE Plasma, XFCE and most panels show it as is; GNOME needs the
-AppIndicator and KStatusNotifierItem Support extension.
-
-**Unattended desktop**
-
-FlClash starts the core only after the disclaimer is accepted. Where nobody can click it, such as a container, set
-`FLCLASH_ACCEPT_DISCLAIMER=1` in the app's environment to accept it on first launch.
-
-## Usage
-
-**Import a profile from a link.** Opening a link in this form imports the subscription into FlClash. The `clashmeta://`
-and `flclash://` schemes work the same way.
+SHA-256 of the APK:
 
 ```text
-clash://install-config?url=<URL-encoded subscription link>
+9e31e6359fb25a57f5d3cd289647108a3af835a94e7dd408f69638596e99ea0a
 ```
 
-**Automate on Android.** Tasker, MacroDroid and similar apps can start, stop or toggle the proxy by starting an
-activity with one of these actions:
-
-```text
-com.follow.clash.action.START
-com.follow.clash.action.STOP
-com.follow.clash.action.TOGGLE
-```
-
-From a computer, the same works over adb:
-
-```bash
-adb shell am start -a com.follow.clash.action.TOGGLE
-```
+This is a **test build** signed with the Android Debug certificate and it uses the `.dev` application ID. It can overwrite earlier JiahaoClash/FlClash debug builds on the same device, but it is not suitable for a production listing and it will not replace an officially signed `com.follow.clash` installation. Enable installation from unknown sources for your file manager or browser if Android asks.
 
 ## Build from source
 
-You need [Flutter](https://docs.flutter.dev/get-started/install) 3.50 (release builds use 3.50.3),
-[Go](https://go.dev/dl/) 1.27 and [Rust](https://rustup.rs/) installed through rustup. Each platform builds on its own
-host, except Android, which builds anywhere.
+Requirements follow upstream FlClash: Flutter 3.50.3, a working Rust toolchain for the pinned Rust code, Go 1.27 and an Android SDK with NDK r28c. This fork targets Android only.
 
 ```bash
-git clone --recursive https://github.com/concord-net/FlClash.git
-cd FlClash
+git clone --recursive https://github.com/xiejiahao111227/JiaHaoClash.git
+cd JiaHaoClash
 flutter pub get
-dart run tool/package.dart android   # or windows, macos, linux
+flutter build apk --release --target-platform android-arm64
 ```
 
-Packages land in `dist/`. The Go core and the Rust libraries are compiled as part of the Flutter build.
+The APK lands in `build/app/outputs/flutter-apk/app-release.apk`. Upstream build documentation lives in `.agents/`.
 
-| Platform | Also needed |
-| --- | --- |
-| Android | Android SDK with the NDK. Add `--arch arm64` to build a single ABI. |
-| Windows | GCC (MinGW-w64) for the core and [Inno Setup](https://jrsoftware.org/isinfo.php) 6 for the installer. |
-| macOS | Xcode and Node.js. The script installs `appdmg` through npm. |
-| Linux | Debian or Ubuntu. The script installs the build packages with apt and downloads `appimagetool`. |
+## License and credits
 
-Run `dart run tool/package.dart --help` for the remaining options, such as `--targets` to build only some package formats or `--dry-run` to list the files a run would write.
-
-## Support
-
-Starring the repository is the easiest way to support the project. Questions and announcements go to the
-[Telegram channel](https://t.me/FlClash); bugs and feature requests go to
-[GitHub Issues](https://github.com/concord-net/FlClash/issues).
-
-<a href="https://star-history.com/#concord-net/FlClash&Date">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=concord-net/FlClash&type=Date&theme=dark">
-    <img alt="Star history" src="https://api.star-history.com/svg?repos=concord-net/FlClash&type=Date" width="640">
-  </picture>
-</a>
-
-## License
-
-FlClash is released under the [GPL-3.0 license](LICENSE).
+- **JiahaoClash** is a modified fork of [FlClash](https://github.com/concord-net/FlClash), licensed under [GPL-3.0](LICENSE).
+- [Concord](https://github.com/concord-net/concord) is the proxy engine; [prism_ui](https://github.com/chen08209/prism_ui) supplies the interface components. Each component keeps its own license.
+- The FlClash, Concord and prism_ui authors are not responsible for this fork or for any modified build. Source for this fork is in this repository; when redistributing it or a modified version, keep the GPL-3.0 terms and copyright notices.
