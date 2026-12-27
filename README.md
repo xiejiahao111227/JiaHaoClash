@@ -4,7 +4,11 @@
 
 **本项目是基于开源项目 [FlClash](https://github.com/concord-net/FlClash)（GPL-3.0，原作者及贡献者）修改而来的非官方衍生版本。** 本仓库与 FlClash、Concord、prism_ui 原作者无从属、背书或支持关系；本项目自身不提供任何代理服务器、节点或订阅服务。
 
-当前测试版：`v1.0.0-pre.1`，仓库内 APK 见[下载与安装](#下载与安装)。
+**下载 1.0 测试版（v1.0.0-pre.1）：**
+
+- [JiaHaoClash-1.0.0-pre.1-arm64-release.apk](JiaHaoClash-1.0.0-pre.1-arm64-release.apk)（仓库根目录，54,021,087 字节）
+- [直接下载 APK（GitHub Release）](https://github.com/xiejiahao111227/JiaHaoClash/releases/download/v1.0.0-pre.1/JiaHaoClash-1.0.0-pre.1-arm64-release.apk)
+- [SHA-256 校验文件](JiaHaoClash-1.0.0-pre.1-SHA256SUMS.txt) · [Release 页面](https://github.com/xiejiahao111227/JiaHaoClash/releases/tag/v1.0.0-pre.1)
 
 ## 与上游的差异
 
@@ -29,7 +33,7 @@
 | 免责声明确认 | `lib/views/disclaimer.dart` 删除 `_Restatement` 枚举、复述输入框和远程焦点适配分支：点击「同意」后统一弹出 `_ConsentDialog`，阅读声明并勾选确认框后才算同意，任何其他关闭方式都按拒绝处理 |
 | 免责声明文本 | 7 种语言（`arb/intl_{en,es,fr,ja,ko,ru,zh}.arb`）的声明重写为「基于 FlClash 的非官方修改版」：软件性质、使用说明、责任限制、开源协议等段落明确嘉豪Clash维护者、FlClash 上游作者、Concord / prism_ui 的关系；不提供代理/节点/订阅服务的声明保留 |
 | 关于页 | `lib/views/about.dart` 移除「其他贡献者」（June2、Arue）和 Telegram 入口；保留更新检查、更新通道，以及「项目 / 内核 / 界面」三个来源链接（其中「项目」链接仍是上游 `concord-net/FlClash`，见下文） |
-| 版本、安装包与文档 | `pubspec.yaml` 版本改为 `1.0.0-pre.1+2026122701`；新增 `artifacts/android/`，仓库内直接存放 `JiaHaoClash-1.0.0-pre.1-arm64-release.apk` 与 `SHA256SUMS.txt`；`README.md` 重写为中文主文档（原重复的 `README_zh_CN.md` 删除） |
+| 版本、安装包与文档 | `pubspec.yaml` 版本改为 `1.0.0-pre.1+2026122701`；安装包与校验文件放在仓库根目录：`JiaHaoClash-1.0.0-pre.1-arm64-release.apk`、`JiaHaoClash-1.0.0-pre.1-SHA256SUMS.txt`；`README.md` 重写为中文主文档（原重复的 `README_zh_CN.md` 删除） |
 | 测试 | 新增 `test/common/theme_tokens_test.dart`、`test/models/theme_props_test.dart`、`test/views/theme_skin_test.dart`；更新 `dialog_test`、`app_title_test`、`launch_test`、`migration_test`、`config_test`、`state_derived_test`、`theme_test`；Android 侧更新 `ServiceStateMachineTest`、`SharedStateTest`、`ServiceConfigTest` |
 
 代理核心 `concord/`、界面组件 `plugins/prism_ui/` 保持上游固定版本（分别为 `75f4014f32e149732979cf167485820199263400` 与 `c661c8040033daac613f12e8bedae0f4d061e69f`）。所有改动集中在 `lib/` 的界面、配置模型、状态投影与本地化，`android/` 的通知展示和参数传递，`arb/`、测试、文档与仓库内安装包；没有修改代理核心、路由规则、订阅与节点解析逻辑，没有引入新的第三方 UI 依赖，也没有修改 Riverpod 架构——`SharedState` 只增加了三个字段透传。
@@ -60,8 +64,8 @@
 
 **当前测试版：`v1.0.0-pre.1`**
 
-- 仓库内 APK：[`artifacts/android/JiaHaoClash-1.0.0-pre.1-arm64-release.apk`](artifacts/android/JiaHaoClash-1.0.0-pre.1-arm64-release.apk)（54,021,087 字节）
-- 仓库内校验文件：[`artifacts/android/JiaHaoClash-1.0.0-pre.1-SHA256SUMS.txt`](artifacts/android/JiaHaoClash-1.0.0-pre.1-SHA256SUMS.txt)
+- 仓库根目录 APK：[`JiaHaoClash-1.0.0-pre.1-arm64-release.apk`](JiaHaoClash-1.0.0-pre.1-arm64-release.apk)（54,021,087 字节）
+- 仓库根目录校验文件：[`JiaHaoClash-1.0.0-pre.1-SHA256SUMS.txt`](JiaHaoClash-1.0.0-pre.1-SHA256SUMS.txt)
 - GitHub Release（附件与仓库内为同一个 APK）：<https://github.com/xiejiahao111227/JiaHaoClash/releases/tag/v1.0.0-pre.1>
 
 | 项目 | 实测值 |
@@ -110,7 +114,7 @@ flutter pub get
 flutter build apk --release --target-platform android-arm64
 ```
 
-产物输出到 `build/app/outputs/flutter-apk/app-release.apk`。当前仓库内 APK 是用这条命令构建后复制到 `artifacts/android/JiaHaoClash-1.0.0-pre.1-arm64-release.apk` 的；实测产物包含 `arm64-v8a`、`armeabi-v7a`、`x86_64` 三套 native 库，文件名里的 `arm64` 不代表单 ABI。
+产物输出到 `build/app/outputs/flutter-apk/app-release.apk`。当前仓库根目录的 APK 是用这条命令构建后复制为 `JiaHaoClash-1.0.0-pre.1-arm64-release.apk` 的；实测产物包含 `arm64-v8a`、`armeabi-v7a`、`x86_64` 三套 native 库，文件名里的 `arm64` 不代表单 ABI。
 
 本 fork 只维护 Android 手机端。桌面端（Windows / macOS / Linux）虽然保留上游代码，本次没有构建和验证；上游的完整命令说明在 `.agents/commands.md`。
 
@@ -126,7 +130,7 @@ flutter build apk --release --target-platform android-arm64
 | 构建环境固定值 | `.github/workflows/build.yaml` | Flutter `3.50.3`、Go `1.27.3`、NDK `r28c` |
 
 - 改版本时只需要改 `pubspec.yaml` 的 `version`，再重新构建；APK 内的 `versionName` / `versionCode` 跟着变。当前 `versionCode` 采用上游脚本的 `YYYYMMDDNN` 格式（`20261227` + 当日第 `01` 次构建）。
-- `artifacts/android/` 下的文件名、README 的下载表、`SHA256SUMS.txt` 和 GitHub Release 说明不会自动跟着改，发版时需要一起更新并重新上传 APK。
+- 仓库根目录的 APK 文件名、README 的下载表、`SHA256SUMS.txt` 和 GitHub Release 说明不会自动跟着改，发版时需要一起更新并重新上传 APK。
 - 本 fork 的远端 `main` 在上游基线之上叠加：`4bc26bca`（`feat: 嘉豪Clash 1.0.0-pre.1`，63 个文件）与后续的文档 / README 提交；上游后续的新提交不会自动合并进来。
 - 上游同步不是自动的：以后合并上游新版时，需要重新对照 `ThemeProps`、皮肤、通知和免责声明的改动，避免新上游字段覆盖这里的默认值。
 
