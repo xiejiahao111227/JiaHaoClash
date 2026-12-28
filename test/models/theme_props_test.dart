@@ -15,7 +15,7 @@ void main() {
     expect(props.primaryColors, defaultPrimaryColors);
     expect(props.themeMode, ThemeMode.system);
     expect(props.colorStyle, ColorStyle.vivid);
-    expect(props.liquidGlass, LiquidGlassMode.standard);
+    expect(props.liquidGlass, LiquidGlassMode.ultra);
   });
 
   test('round-trips the selected skin and its visual properties', () {
@@ -49,7 +49,7 @@ void main() {
     expect(old.skin, ThemeSkin.appleLiquidGlass);
     expect(old.liquidGlass, LiquidGlassMode.none);
     expect(missingGlass.skin, ThemeSkin.appleLiquidGlass);
-    expect(missingGlass.liquidGlass, LiquidGlassMode.standard);
+    expect(missingGlass.liquidGlass, LiquidGlassMode.ultra);
     expect(ThemeProps.fromJson({'skin': 'hyperOs'}).skin, ThemeSkin.hyperOs);
   });
 }

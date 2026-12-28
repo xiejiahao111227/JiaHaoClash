@@ -590,7 +590,7 @@ Object? _readColorStyle(Map<dynamic, dynamic> json, String key) {
 // Older configs say whether glass is on.
 Object? _readLiquidGlass(Map<dynamic, dynamic> json, String key) {
   return switch (json[key]) {
-    true => LiquidGlassMode.standard.name,
+    true => LiquidGlassMode.ultra.name,
     false => LiquidGlassMode.none.name,
     final value => value,
   };
@@ -609,7 +609,7 @@ abstract class ThemeProps with _$ThemeProps {
     @Default(false) bool pureBlack,
     @Default(false) bool sidebarBlur,
     @Default(false) bool filledPrefixIcons,
-    @Default(LiquidGlassMode.standard)
+    @Default(LiquidGlassMode.ultra)
     @JsonKey(readValue: _readLiquidGlass)
     LiquidGlassMode liquidGlass,
     @Default(TextScale()) TextScale textScale,

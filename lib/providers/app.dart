@@ -55,6 +55,13 @@ class AppUpdateState extends _$AppUpdateState with AutoDisposeNotifierMixin {
 }
 
 @Riverpod(keepAlive: true)
+class AppUpdateRelease extends _$AppUpdateRelease
+    with AutoDisposeNotifierMixin {
+  @override
+  Map<String, dynamic>? build() => null;
+}
+
+@Riverpod(keepAlive: true)
 class CoreCapabilitiesState extends _$CoreCapabilitiesState
     with AutoDisposeNotifierMixin {
   @override

@@ -4808,6 +4808,9 @@ class AppLocalizationsEn extends AppLocalizations {
   }
 
   @override
+  String get newVersionAvailable => 'Update available';
+
+  @override
   String get updateDownloading => 'Downloading update';
 
   @override

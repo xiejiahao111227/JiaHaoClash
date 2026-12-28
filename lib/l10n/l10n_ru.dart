@@ -4808,6 +4808,9 @@ class AppLocalizationsRu extends AppLocalizations {
   }
 
   @override
+  String get newVersionAvailable => 'Новая версия';
+
+  @override
   String get updateDownloading => 'Загрузка обновления';
 
   @override

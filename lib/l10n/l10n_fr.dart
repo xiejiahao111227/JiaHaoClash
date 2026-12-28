@@ -4858,6 +4858,9 @@ class AppLocalizationsFr extends AppLocalizations {
   }
 
   @override
+  String get newVersionAvailable => 'Nouvelle version';
+
+  @override
   String get updateDownloading => 'Téléchargement de la mise à jour';
 
   @override

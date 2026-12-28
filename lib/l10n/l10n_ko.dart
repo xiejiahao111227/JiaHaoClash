@@ -4683,6 +4683,9 @@ class AppLocalizationsKo extends AppLocalizations {
   }
 
   @override
+  String get newVersionAvailable => '새 버전';
+
+  @override
   String get updateDownloading => '업데이트 다운로드 중';
 
   @override

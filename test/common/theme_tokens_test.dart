@@ -7,16 +7,19 @@ import 'package:prism_ui/prism_ui.dart';
 
 void main() {
   group('AppThemeTokens', () {
-    test('the Apple preset keeps the existing palette and enables glass', () {
-      final tokens = AppThemeTokens.of(ThemeSkin.appleLiquidGlass);
+    test(
+      'the Apple preset keeps the existing palette and enables ultra glass',
+      () {
+        final tokens = AppThemeTokens.of(ThemeSkin.appleLiquidGlass);
 
-      expect(tokens.primaryColor, defaultPrimaryColor);
-      expect(tokens.primaryColors, defaultPrimaryColors);
-      expect(tokens.colorStyle, ColorStyle.vivid);
-      expect(tokens.liquidGlass, LiquidGlassMode.standard);
-      expect(tokens.cornerScale, 1);
-      expect(tokens.cornerSmoothing, 0.6);
-    });
+        expect(tokens.primaryColor, defaultPrimaryColor);
+        expect(tokens.primaryColors, defaultPrimaryColors);
+        expect(tokens.colorStyle, ColorStyle.vivid);
+        expect(tokens.liquidGlass, LiquidGlassMode.ultra);
+        expect(tokens.cornerScale, 1);
+        expect(tokens.cornerSmoothing, 0.6);
+      },
+    );
 
     test('the HyperOS preset has its own palette and restrained effects', () {
       final tokens = AppThemeTokens.of(ThemeSkin.hyperOs);

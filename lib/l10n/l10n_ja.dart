@@ -4600,6 +4600,9 @@ class AppLocalizationsJa extends AppLocalizations {
   }
 
   @override
+  String get newVersionAvailable => '新しいバージョン';
+
+  @override
   String get updateDownloading => 'アップデートをダウンロード中';
 
   @override

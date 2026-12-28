@@ -299,6 +299,58 @@ abstract class _$AppUpdateState extends $Notifier<UpdateState> {
   }
 }
 
+@ProviderFor(AppUpdateRelease)
+final appUpdateReleaseProvider = AppUpdateReleaseProvider._();
+
+final class AppUpdateReleaseProvider
+    extends $NotifierProvider<AppUpdateRelease, Map<String, dynamic>?> {
+  AppUpdateReleaseProvider._()
+    : super(
+        from: null,
+        argument: null,
+        retry: null,
+        name: r'appUpdateReleaseProvider',
+        isAutoDispose: false,
+        dependencies: null,
+        $allTransitiveDependencies: null,
+      );
+
+  @override
+  String debugGetCreateSourceHash() => _$appUpdateReleaseHash();
+
+  @$internal
+  @override
+  AppUpdateRelease create() => AppUpdateRelease();
+
+  /// {@macro riverpod.override_with_value}
+  Override overrideWithValue(Map<String, dynamic>? value) {
+    return $ProviderOverride(
+      origin: this,
+      providerOverride: $SyncValueProvider<Map<String, dynamic>?>(value),
+    );
+  }
+}
+
+String _$appUpdateReleaseHash() => r'8dbc5026e03f768828106479f8c9b8449c08b964';
+
+abstract class _$AppUpdateRelease extends $Notifier<Map<String, dynamic>?> {
+  Map<String, dynamic>? build();
+  @$mustCallSuper
+  @override
+  WhenComplete runBuild() {
+    final ref = this.ref as $Ref<Map<String, dynamic>?, Map<String, dynamic>?>;
+    final element =
+        ref.element
+            as $ClassProviderElement<
+              AnyNotifier<Map<String, dynamic>?, Map<String, dynamic>?>,
+              Map<String, dynamic>?,
+              Object?,
+              Object?
+            >;
+    return element.handleCreate(ref, build);
+  }
+}
+
 @ProviderFor(CoreCapabilitiesState)
 final coreCapabilitiesStateProvider = CoreCapabilitiesStateProvider._();
 

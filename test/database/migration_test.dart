@@ -239,7 +239,7 @@ void main() {
         expect(later.events, ['getConfigMap', 'getVersion']);
       });
 
-      test('keeps standard glass on the ultra tier it became, once', () async {
+      test('keeps the old standard glass on the ultra tier, once', () async {
         Future<LiquidGlassMode> upgrade(String mode, int from) async {
           final configMap = _createConfigMap();
           (configMap['themeProps']! as Map<String, Object?>)['liquidGlass'] =
@@ -254,7 +254,8 @@ void main() {
 
         expect(await upgrade('standard', 1), LiquidGlassMode.ultra);
         expect(await upgrade('none', 1), LiquidGlassMode.none);
-        expect(await upgrade('standard', 2), LiquidGlassMode.standard);
+        expect(await upgrade('standard', 9), LiquidGlassMode.ultra);
+        expect(await upgrade('none', 9), LiquidGlassMode.none);
       });
 
       test('moves presets picked before to the current system colors, '

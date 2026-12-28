@@ -1401,6 +1401,7 @@
   "liveStatusTest": "Test des cartes d’état en direct",
   "updateDownloadStarted": "Téléchargement de la mise à jour lancé. Suivez la progression sur le tableau de bord.",
   "updateAvailable": "La version {version} est disponible. Touchez pour ouvrir l’application.",
+  "newVersionAvailable": "Nouvelle version",
   "updateDownloading": "Téléchargement de la mise à jour",
   "updateReady": "Mise à jour prête",
   "updateReadyTip": "La mise à jour est téléchargée. Touchez pour l’installer.",

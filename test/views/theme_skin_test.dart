@@ -53,10 +53,7 @@ void main() {
       tester,
     ) async {
       await pumpThemeView(tester);
-      final group = find.ancestor(
-        of: find.text('Appearance style'),
-        matching: find.byType(PreviewChoiceGroup<ThemeSkin>),
-      );
+      final group = find.byType(PreviewChoiceGroup<ThemeSkin>);
       Finder choice(String label) =>
           find.descendant(of: group, matching: find.text(label)).last;
       final appleScheme = container.read(
@@ -64,7 +61,7 @@ void main() {
       );
 
       expect(readTheme().skin, ThemeSkin.appleLiquidGlass);
-      expect(readTheme().liquidGlass, LiquidGlassMode.standard);
+      expect(readTheme().liquidGlass, LiquidGlassMode.ultra);
 
       await tester.tap(choice('HyperOS'));
       await tester.pumpAndSettle();
@@ -85,7 +82,7 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(readTheme().skin, ThemeSkin.appleLiquidGlass);
-      expect(readTheme().liquidGlass, LiquidGlassMode.standard);
+      expect(readTheme().liquidGlass, LiquidGlassMode.ultra);
       expect(readTheme().primaryColor, defaultPrimaryColor);
       expect(
         container.read(genColorSchemeProvider(Brightness.light)),

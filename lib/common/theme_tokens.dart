@@ -28,7 +28,7 @@ class AppThemeTokens {
     primaryColor: defaultPrimaryColor,
     primaryColors: defaultPrimaryColors,
     colorStyle: ColorStyle.vivid,
-    liquidGlass: LiquidGlassMode.standard,
+    liquidGlass: LiquidGlassMode.ultra,
     cornerScale: 1,
     cornerSmoothing: 0.6,
   );

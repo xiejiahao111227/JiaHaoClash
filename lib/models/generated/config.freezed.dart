@@ -4114,7 +4114,7 @@ return $default(_that.skin,_that.primaryColor,_that.primaryColors,_that.themeMod
 @JsonSerializable()
 
 class _ThemeProps extends ThemeProps {
-  const _ThemeProps({this.skin = ThemeSkin.appleLiquidGlass, this.primaryColor,  List<int> primaryColors = defaultPrimaryColors, this.themeMode = ThemeMode.system, @JsonKey(readValue: _readColorStyle) this.colorStyle = ColorStyle.vivid, this.pureBlack = false, this.sidebarBlur = false, this.filledPrefixIcons = false, @JsonKey(readValue: _readLiquidGlass) this.liquidGlass = LiquidGlassMode.standard, this.textScale = const TextScale(), @JsonKey(name: 'systemFontFamily') this.fontFamily}): _primaryColors = primaryColors,super._();
+  const _ThemeProps({this.skin = ThemeSkin.appleLiquidGlass, this.primaryColor,  List<int> primaryColors = defaultPrimaryColors, this.themeMode = ThemeMode.system, @JsonKey(readValue: _readColorStyle) this.colorStyle = ColorStyle.vivid, this.pureBlack = false, this.sidebarBlur = false, this.filledPrefixIcons = false, @JsonKey(readValue: _readLiquidGlass) this.liquidGlass = LiquidGlassMode.ultra, this.textScale = const TextScale(), @JsonKey(name: 'systemFontFamily') this.fontFamily}): _primaryColors = primaryColors,super._();
   factory _ThemeProps.fromJson(Map<String, dynamic> json) => _$ThemePropsFromJson(json);
 
 @override@JsonKey() final  ThemeSkin skin;

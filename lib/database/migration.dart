@@ -59,7 +59,7 @@ class Migration {
 
   /// One-off setting changes for upgrades, apart from [currentVersion], which
   /// backups carry and an older app refuses when it is newer than its own.
-  static const upgradeVersion = 9;
+  static const upgradeVersion = 10;
 
   static const Map<int, Config Function(Config config)> _upgrades = {
     1: _resetThemeColors,
@@ -71,6 +71,7 @@ class Migration {
     7: _adoptBloomStatusCard,
     8: _followIconColor,
     9: _dropSystemRed,
+    10: _adoptUltraGlass,
   };
 
   Future<Config> run() async {
@@ -176,6 +177,16 @@ Config _resetThemeColors(Config config) => config.copyWith(
 
 // The standard glass became the ultra tier when a lighter standard joined it.
 Config _keepGlassLook(Config config) =>
+    config.themeProps.liquidGlass == LiquidGlassMode.standard
+    ? config.copyWith(
+        themeProps: config.themeProps.copyWith(
+          liquidGlass: LiquidGlassMode.ultra,
+        ),
+      )
+    : config;
+
+// Ultra is the default tier now, so configs still on standard follow it.
+Config _adoptUltraGlass(Config config) =>
     config.themeProps.liquidGlass == LiquidGlassMode.standard
     ? config.copyWith(
         themeProps: config.themeProps.copyWith(

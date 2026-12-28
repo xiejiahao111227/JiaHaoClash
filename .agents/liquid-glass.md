@@ -2,7 +2,7 @@
 
 Read this only when changing the glass: the panes, their capture, the shader or which surfaces wear it.
 
-`ThemeProps.liquidGlass` picks a `LiquidGlassMode`, `standard` by default for new configs and `none` when chosen, and reaches widgets as `LiquidGlassScope`, on for
+`ThemeProps.liquidGlass` picks a `LiquidGlassMode`, `ultra` by default for new configs and `none` when chosen, and reaches widgets as `LiquidGlassScope`, on for
 `standard` and `ultra` with that `LiquidGlassQuality`, from `PrismApp`'s `liquidGlass`. With it on, `Scaffold`
 passes `glass` to the bar's `TonalButtonTheme`,
 which puts a `LiquidGlass` pane behind each button through `ButtonStyle.backgroundBuilder` and one behind a

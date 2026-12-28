@@ -4558,6 +4558,9 @@ class AppLocalizationsZh extends AppLocalizations {
   }
 
   @override
+  String get newVersionAvailable => '有新版本';
+
+  @override
   String get updateDownloading => '正在下载更新';
 
   @override

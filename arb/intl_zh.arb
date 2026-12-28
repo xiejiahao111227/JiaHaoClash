@@ -1401,6 +1401,7 @@
   "liveStatusTest": "实时状态卡片测试",
   "updateDownloadStarted": "已开始下载更新，可在首页查看进度",
   "updateAvailable": "发现新版本 {version}，点按打开应用查看",
+  "newVersionAvailable": "有新版本",
   "updateDownloading": "正在下载更新",
   "updateReady": "更新已就绪",
   "updateReadyTip": "更新已下载，点击安装",

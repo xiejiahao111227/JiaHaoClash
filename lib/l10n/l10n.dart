@@ -8517,6 +8517,12 @@ abstract class AppLocalizations {
   /// **'Version {version} is available. Tap to open the app.'**
   String updateAvailable(Object version);
 
+  /// No description provided for @newVersionAvailable.
+  ///
+  /// In en, this message translates to:
+  /// **'Update available'**
+  String get newVersionAvailable;
+
   /// No description provided for @updateDownloading.
   ///
   /// In en, this message translates to:

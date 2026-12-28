@@ -66,10 +66,12 @@ class UpdateAction extends _$UpdateAction {
           ),
         );
       }
+      ref.read(appUpdateReleaseProvider.notifier).value = null;
       _clearUpdateLive();
       _state = const UpdateIdle();
       return UpdateCheckOutcome.settled;
     }
+    ref.read(appUpdateReleaseProvider.notifier).value = release;
     return _prompt(release);
   }
 
@@ -119,6 +121,28 @@ class UpdateAction extends _$UpdateAction {
       }
     }
     return UpdateCheckOutcome.settled;
+  }
+
+  Future<UpdateCheckOutcome> openAvailableUpdate() async {
+    final release = ref.read(appUpdateReleaseProvider);
+    if (release == null) {
+      return checkUpdate(user: true);
+    }
+    switch (_state) {
+      case UpdateChecking(user: final asked):
+        if (!asked) {
+          _state = const UpdateChecking(user: true);
+        }
+        return UpdateCheckOutcome.settled;
+      case UpdatePrompted():
+        return UpdateCheckOutcome.settled;
+      case UpdateDownload():
+        return UpdateCheckOutcome.downloading;
+      case UpdateIdle():
+        break;
+    }
+    _state = const UpdateChecking(user: true);
+    return _prompt(release);
   }
 
   void _report(String title, Object error) {
