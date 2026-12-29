@@ -59,7 +59,7 @@ class Migration {
 
   /// One-off setting changes for upgrades, apart from [currentVersion], which
   /// backups carry and an older app refuses when it is newer than its own.
-  static const upgradeVersion = 10;
+  static const upgradeVersion = 11;
 
   static const Map<int, Config Function(Config config)> _upgrades = {
     1: _resetThemeColors,
@@ -72,6 +72,7 @@ class Migration {
     8: _followIconColor,
     9: _dropSystemRed,
     10: _adoptUltraGlass,
+    11: _reEnableAutoCheckUpdate,
   };
 
   Future<Config> run() async {
@@ -194,6 +195,14 @@ Config _adoptUltraGlass(Config config) =>
         ),
       )
     : config;
+
+// Dismissing the automatic prompt used to turn checks off; restore the default once.
+Config _reEnableAutoCheckUpdate(Config config) =>
+    config.appSettingProps.autoCheckUpdate
+    ? config
+    : config.copyWith(
+        appSettingProps: config.appSettingProps.copyWith(autoCheckUpdate: true),
+      );
 
 const _formerSystemColors = {
   0xFFAF52DE: 0xFFCB30E0,

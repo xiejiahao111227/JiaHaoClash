@@ -19,6 +19,7 @@ import 'package:package_info_plus/package_info_plus.dart';
 import 'package:prism_ui/common_button.dart';
 
 import '../helpers/app_paths.dart';
+import '../helpers/preferences.dart';
 import '../helpers/test_app.dart';
 import '../helpers/host_scaffold.dart';
 
@@ -172,6 +173,12 @@ Future<void> tapCancel(WidgetTester tester) async {
 }
 
 void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+
+  setUp(() async {
+    await mockPreferences();
+  });
+
   setUpAll(() {
     globalState.packageInfo = PackageInfo(
       appName: 'FlClash',
@@ -230,19 +237,35 @@ void main() {
     await shown;
   });
 
-  testWidgets('stops reminding when an automatic check is dismissed', (
-    tester,
-  ) async {
-    final container = await pumpApp(tester);
+  testWidgets(
+    'dismissing an automatic prompt keeps auto checks on but stops its popup',
+    (tester) async {
+      final container = await pumpApp(tester);
 
-    _serveRelease(_bodyWith(_payload));
-    final shown = checkUpdate(container);
-    await tester.pumpAndSettle();
-    await tapCancel(tester);
-    await shown;
+      final feed = _serveRelease(_bodyWith(_payload));
+      final shown = checkUpdate(container);
+      await tester.pumpAndSettle();
+      await tapCancel(tester);
+      await shown;
 
-    expect(container.read(appSettingProvider).autoCheckUpdate, isFalse);
-  });
+      expect(container.read(appSettingProvider).autoCheckUpdate, isTrue);
+      expect(container.read(appUpdateReleaseProvider)?['tag_name'], 'v0.8.96');
+
+      final again = checkUpdate(container);
+      await tester.pumpAndSettle();
+      await again;
+
+      expect(find.text('New version found'), findsNothing);
+      expect(container.read(appUpdateReleaseProvider)?['tag_name'], 'v0.8.96');
+      expect(feed.requests, 2);
+
+      final manual = checkUpdate(container, user: true);
+      await tester.pumpAndSettle();
+      expect(find.text('New version found'), findsOneWidget);
+      await tapCancel(tester);
+      await manual;
+    },
+  );
 
   testWidgets('on a remote, the automatic prompt opens on its confirm action', (
     tester,

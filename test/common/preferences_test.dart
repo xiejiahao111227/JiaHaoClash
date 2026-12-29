@@ -172,6 +172,18 @@ void main() {
     );
   });
 
+  test('dismissed update prompt keeps only its release tag', () async {
+    expect(await preferences.getDismissedUpdateTag(), isNull);
+
+    await preferences.setDismissedUpdateTag('v1.0.9');
+
+    expect(await preferences.getDismissedUpdateTag(), 'v1.0.9');
+    expect(store.getString(dismissedUpdateTagKey), 'v1.0.9');
+
+    await store.setString(dismissedUpdateTagKey, '');
+    expect(await preferences.getDismissedUpdateTag(), isNull);
+  });
+
   test('clearPreferences empties every stored key', () async {
     await preferences.setVersion(9);
     await preferences.saveConfig(const Config(themeProps: defaultThemeProps));

@@ -187,6 +187,17 @@ class Preferences {
     await sharedPreferencesIns?.setString(bootRecordKey, json.encode(record));
   }
 
+  Future<String?> getDismissedUpdateTag() async {
+    final sharedPreferencesIns = await _store.value;
+    final tag = sharedPreferencesIns?.getString(dismissedUpdateTagKey);
+    return tag == null || tag.isEmpty ? null : tag;
+  }
+
+  Future<void> setDismissedUpdateTag(String tag) async {
+    final sharedPreferencesIns = await _store.value;
+    await sharedPreferencesIns?.setString(dismissedUpdateTagKey, tag);
+  }
+
   Future<void> clearPreferences() async {
     final sharedPreferencesIns = await _store.value;
     await sharedPreferencesIns?.clear();

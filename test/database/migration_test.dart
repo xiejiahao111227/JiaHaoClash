@@ -258,6 +258,30 @@ void main() {
         expect(await upgrade('none', 9), LiquidGlassMode.none);
       });
 
+      test(
+        'turns automatic update checks back on once after opting out of the prompt',
+        () async {
+          Future<bool> upgrade(bool autoCheckUpdate, int from) async {
+            final configMap = _createConfigMap();
+            (configMap['appSettingProps']!
+                    as Map<String, Object?>)['autoCheckUpdate'] =
+                autoCheckUpdate;
+            final store = _FakeMigrationStore(
+              configMap: configMap,
+              version: Migration.currentVersion,
+              upgradeVersion: from,
+            );
+            return (await Migration(
+              store: store,
+            ).run()).appSettingProps.autoCheckUpdate;
+          }
+
+          expect(await upgrade(false, 10), isTrue);
+          expect(await upgrade(true, 10), isTrue);
+          expect(await upgrade(false, Migration.upgradeVersion), isFalse);
+        },
+      );
+
       test('moves presets picked before to the current system colors, '
           'once', () async {
         Future<ThemeProps> upgrade(int from) async {

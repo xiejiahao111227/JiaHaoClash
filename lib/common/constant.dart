@@ -149,6 +149,7 @@ const systemDnsRecordKey = 'system_dns_record';
 const bootRecordKey = 'boot_record';
 const sharedStateKey = 'sharedState';
 const hostCredentialKey = 'host_credential';
+const dismissedUpdateTagKey = 'dismissedUpdateTag';
 const repository = 'xiejiahao111227/JiaHaoClash';
 const maxMobileWidth = 600;
 const maxLaptopWidth = 840;

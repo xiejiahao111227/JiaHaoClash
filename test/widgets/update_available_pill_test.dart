@@ -13,6 +13,7 @@ import 'package:package_info_plus/package_info_plus.dart';
 import 'package:prism_ui/common_button.dart';
 
 import '../helpers/host_scaffold.dart';
+import '../helpers/preferences.dart';
 import '../helpers/test_app.dart';
 
 class _FeedAdapter implements HttpClientAdapter {
@@ -67,6 +68,8 @@ Future<void> _dismiss(WidgetTester tester) async {
 }
 
 void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+
   setUpAll(() {
     globalState.packageInfo = PackageInfo(
       appName: 'FlClash',
@@ -74,6 +77,10 @@ void main() {
       version: '1.0.6',
       buildNumber: '1',
     );
+  });
+
+  setUp(() async {
+    await mockPreferences();
   });
 
   testWidgets(
@@ -156,4 +163,48 @@ void main() {
     expect(container.read(appUpdateReleaseProvider), isNull);
     expect(find.text('Update available'), findsNothing);
   });
+
+  testWidgets(
+    'silent auto check after restart keeps the pill without the popup',
+    (tester) async {
+      const release = {
+        'tag_name': 'v1.0.7',
+        'body': '- Test update\n',
+        'assets': <Object>[],
+      };
+      final adapter = request.dio.httpClientAdapter;
+      request.dio.httpClientAdapter = _FeedAdapter(release);
+      addTearDown(() => request.dio.httpClientAdapter = adapter);
+      const label = UpdateAwareSourceLabel(text: '自定义', style: TextStyle());
+
+      final first = await _pumpApp(tester, child: label);
+      final auto = first.read(updateActionProvider.notifier).checkUpdate();
+      await tester.pumpAndSettle();
+      expect(find.text('New version found'), findsOneWidget);
+      expect(find.byType(UpdateAvailablePill), findsOneWidget);
+      await _dismiss(tester);
+      await auto;
+
+      expect(first.read(appSettingProvider).autoCheckUpdate, isTrue);
+      expect(await preferences.getDismissedUpdateTag(), 'v1.0.7');
+      expect(find.byType(UpdateAvailablePill), findsOneWidget);
+
+      final second = await _pumpApp(tester, child: label);
+      expect(second, isNot(same(first)));
+      expect(find.byType(UpdateAvailablePill), findsNothing);
+
+      final resumed = second.read(updateActionProvider.notifier).checkUpdate();
+      await tester.pumpAndSettle();
+      await resumed;
+
+      expect(find.text('New version found'), findsNothing);
+      expect(second.read(appUpdateReleaseProvider)?['tag_name'], 'v1.0.7');
+      expect(find.byType(UpdateAvailablePill), findsOneWidget);
+
+      await tester.tap(find.byType(UpdateAvailablePill));
+      await tester.pumpAndSettle();
+      expect(find.text('New version found'), findsOneWidget);
+      await _dismiss(tester);
+    },
+  );
 }

@@ -4,6 +4,8 @@ part of '../action.dart';
 class UpdateAction extends _$UpdateAction {
   CancelToken? _cancelToken;
   Future<void> _liveUpdateQueue = Future.value();
+  String? _dismissedTag;
+  bool _dismissedTagLoaded = false;
 
   @override
   void build() {}
@@ -72,6 +74,15 @@ class UpdateAction extends _$UpdateAction {
       return UpdateCheckOutcome.settled;
     }
     ref.read(appUpdateReleaseProvider.notifier).value = release;
+    await _loadDismissedTag();
+    final tag = release['tag_name'];
+    if (!_askedByUser &&
+        tag is String &&
+        tag.isNotEmpty &&
+        tag == _dismissedTag) {
+      _state = const UpdateIdle();
+      return UpdateCheckOutcome.settled;
+    }
     return _prompt(release);
   }
 
@@ -115,12 +126,30 @@ class UpdateAction extends _$UpdateAction {
     } else {
       _clearUpdateLive();
       if (!user && accepted == false) {
-        ref
-            .read(appSettingProvider.notifier)
-            .update((state) => state.copyWith(autoCheckUpdate: false));
+        await _rememberDismissedTag(tag);
       }
     }
     return UpdateCheckOutcome.settled;
+  }
+
+  Future<void> _loadDismissedTag() async {
+    if (_dismissedTagLoaded) {
+      return;
+    }
+    _dismissedTagLoaded = true;
+    try {
+      _dismissedTag = await preferences.getDismissedUpdateTag();
+    } catch (_) {
+      _dismissedTag = null;
+    }
+  }
+
+  Future<void> _rememberDismissedTag(String tag) async {
+    _dismissedTag = tag;
+    _dismissedTagLoaded = true;
+    try {
+      await preferences.setDismissedUpdateTag(tag);
+    } catch (_) {}
   }
 
   Future<UpdateCheckOutcome> openAvailableUpdate() async {
