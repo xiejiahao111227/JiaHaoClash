@@ -56,6 +56,7 @@ class SharedStateTest {
               "liveUpdates": false,
               "exitCountryCode": "JP",
               "exitIp": "203.0.113.1",
+              "exitNodeName": "Tokyo 01",
               "vpnOptions": {
                 "enable": true,
                 "port": 7890,
@@ -85,6 +86,7 @@ class SharedStateTest {
         assertEquals(false, state.liveUpdates)
         assertEquals("JP", state.exitCountryCode)
         assertEquals("203.0.113.1", state.exitIp)
+        assertEquals("Tokyo 01", state.exitNodeName)
         assertEquals(7890, state.vpnOptions?.port)
         assertEquals(
             AccessControlMode.REJECT_SELECTED,
@@ -104,6 +106,7 @@ class SharedStateTest {
         assertEquals(true, defaults.liveUpdates)
         assertEquals("", defaults.exitCountryCode)
         assertEquals("", defaults.exitIp)
+        assertEquals("", defaults.exitNodeName)
         assertNull(defaults.vpnOptions)
     }
 

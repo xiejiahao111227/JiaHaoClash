@@ -275,7 +275,11 @@ SharedState sharedState(Ref ref) {
   final exit = ref.watch(
     outboundIpProbeProvider.select((state) {
       final info = state.valueOf(routedOutbound);
-      return (countryCode: info?.countryCode ?? '', ip: info?.ip ?? '');
+      return (
+        countryCode: info?.countryCode ?? '',
+        ip: info?.ip ?? '',
+        node: info?.node ?? '',
+      );
     }),
   );
   return SharedState(
@@ -285,6 +289,7 @@ SharedState sharedState(Ref ref) {
     liveUpdates: appSetting.liveUpdates,
     exitCountryCode: exit.countryCode,
     exitIp: exit.ip,
+    exitNodeName: exit.node,
     stopText: currentAppLocalizations.stop,
     stopTip: currentAppLocalizations.stopVpn,
     startTip: currentAppLocalizations.startVpn,

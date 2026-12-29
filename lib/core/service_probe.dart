@@ -181,7 +181,8 @@ final Map<String, IpInfo Function(String)> ipInfoSources = {
   'https://ident.me/json': _json(IpInfo.fromIdentMeJson),
 };
 
-/// Raw so the route stamp survives; [parseOutboundIp] reads the address.
+/// Raw so the route stamp survives; [parseOutboundIp] reads the address and
+/// the exit node the probe left through.
 Future<OutboundIpResult> lookupOutboundIp(
   CoreController core,
   String proxyName, {
@@ -205,7 +206,7 @@ IpInfo? parseOutboundIp(OutboundIpResult result) {
   final parse = ipInfoSources[result.url];
   if (parse == null) return null;
   try {
-    return parse(result.body);
+    return parse(result.body).copyWith(node: result.chains.firstOrNull ?? '');
   } on FormatException {
     return null;
   } on TypeError {

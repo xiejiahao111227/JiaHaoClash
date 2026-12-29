@@ -8,4 +8,5 @@ data class NotificationParams(
     val liveUpdates: Boolean = true,
     val exitCountryCode: String = "",
     val exitIp: String = "",
+    val exitNodeName: String = "",
 )

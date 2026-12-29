@@ -7,12 +7,15 @@ import 'package:fl_clash/common/constant.dart';
 import 'package:fl_clash/common/mitm_network.dart';
 import 'package:fl_clash/common/system.dart';
 import 'package:fl_clash/common/tray.dart';
+import 'package:fl_clash/core/service_probe.dart';
 import 'package:fl_clash/enum/enum.dart';
 import 'package:fl_clash/models/models.dart';
 import 'package:fl_clash/providers/app.dart';
 import 'package:fl_clash/providers/config.dart';
 import 'package:fl_clash/providers/database.dart';
 import 'package:fl_clash/providers/mitm.dart';
+import 'package:fl_clash/providers/outbound_ip.dart';
+import 'package:fl_clash/providers/routed_probe.dart';
 import 'package:fl_clash/providers/state.dart';
 import 'package:fl_clash/views/navigation.dart';
 import 'package:flutter/widgets.dart';
@@ -1020,6 +1023,38 @@ void main() {
     expect(scoped.read(sharedStateProvider).mitm, isTrue);
     expect(scoped.read(sharedStateProvider).toJson()['mitm'], isTrue);
   });
+
+  test(
+    'shared state tells the notification which node the exit probe used',
+    () {
+      loadAppLocalizations(const Locale('en'));
+      final scoped = ProviderContainer(
+        overrides: [
+          profilesProvider.overrideWith(TestProfiles.new),
+          outboundIpProbeProvider.overrideWithValue(
+            const RoutedProbeState<String, IpInfo>({
+              routedOutbound: ProbeEntry(
+                phase: ProbePhase.fresh,
+                value: IpInfo(
+                  ip: '203.0.113.1',
+                  countryCode: 'JP',
+                  node: 'Tokyo 01',
+                ),
+              ),
+            }),
+          ),
+        ],
+      );
+      addTearDown(scoped.dispose);
+      scoped.listen(sharedStateProvider, (_, _) {});
+
+      final state = scoped.read(sharedStateProvider);
+      expect(state.exitCountryCode, 'JP');
+      expect(state.exitIp, '203.0.113.1');
+      expect(state.exitNodeName, 'Tokyo 01');
+      expect(state.toJson()['exitNodeName'], 'Tokyo 01');
+    },
+  );
 
   test('selection and delay providers resolve groups and profile state', () {
     final profile = Profile.normal().copyWith(

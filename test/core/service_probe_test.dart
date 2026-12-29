@@ -189,6 +189,26 @@ void main() {
       expect(ipInfo, const IpInfo(ip: '203.0.113.7', countryCode: 'US'));
     });
 
+    test('keeps the exit node the probe left through', () async {
+      stubOutboundIp(
+        mocks.api,
+        (_) async => outboundIpOf(
+          url: 'https://api.country.is',
+          body: jsonEncode({'ip': '198.51.100.4', 'country': 'DE'}),
+          chains: const ['Tokyo 01', 'Selector', 'Proxy'],
+        ),
+      );
+
+      final ipInfo = parseOutboundIp(
+        await lookupOutboundIp(controller, routedOutbound),
+      );
+
+      expect(
+        ipInfo,
+        const IpInfo(ip: '198.51.100.4', countryCode: 'DE', node: 'Tokyo 01'),
+      );
+    });
+
     test('parses whichever source answered, not just the first', () async {
       stubOutboundIp(
         mocks.api,

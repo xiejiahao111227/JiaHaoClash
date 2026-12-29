@@ -40,6 +40,7 @@ private data class ExtendedNotificationParams(
     val liveUpdates: Boolean,
     val exitCountryCode: String,
     val exitIp: String,
+    val exitNodeName: String,
     val contentText: String,
 )
 
@@ -50,6 +51,7 @@ private fun NotificationParams.extended(speedText: String) = ExtendedNotificatio
     liveUpdates,
     exitCountryCode,
     exitIp,
+    exitNodeName,
     speedText,
 )
 
@@ -61,6 +63,19 @@ private fun ExtendedNotificationParams.regionLabel(): String {
     val code = exitCountryCode.trim().uppercase(Locale.ROOT)
     if (code.length != 2 || code.any { it !in 'A'..'Z' }) return ""
     return "${countryFlag(code)} $code"
+}
+
+internal data class IslandTexts(val content: String, val critical: String)
+
+internal fun islandTexts(node: String, region: String, speed: String): IslandTexts {
+    val nodeLabel = node.trim()
+    val content = listOfNotNull(
+        nodeLabel.takeIf { it.isNotEmpty() },
+        region.takeIf { it.isNotEmpty() },
+        speed,
+    ).joinToString(" · ")
+    val critical = nodeLabel.ifEmpty { region }.ifEmpty { speed }
+    return IslandTexts(content = content, critical = critical)
 }
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -132,12 +147,12 @@ internal class NotificationModule(
     private fun update(params: ExtendedNotificationParams) {
         val promoted = params.liveUpdates && canPostPromotedNotifications()
         val region = params.regionLabel()
+        val island = islandTexts(
+            node = params.exitNodeName,
+            region = region,
+            speed = params.contentText,
+        )
         val appName = service.getString(com.follow.clash.common.R.string.app_name)
-        val content = if (region.isEmpty()) {
-            params.contentText
-        } else {
-            "$region · ${params.contentText}"
-        }
         val detail = listOfNotNull(
             appName,
             params.exitIp.trim().takeIf { it.isNotEmpty() },
@@ -153,9 +168,9 @@ internal class NotificationModule(
                 if (promoted) {
                     setWhen(liveUpdateStartedAt)
                     setUsesChronometer(true)
-                    setContentText(content)
+                    setContentText(island.content)
                     setSubText(detail)
-                    setShortCriticalText(region.ifEmpty { params.contentText })
+                    setShortCriticalText(island.critical)
                     setStyle(
                         NotificationCompat.ProgressStyle()
                             .setProgressIndeterminate(true)

@@ -115,6 +115,7 @@ void main() {
           .entryOf(routedOutbound);
       expect(entry.phase, ProbePhase.fresh);
       expect(entry.value?.ip, '2.2.2.2');
+      expect(entry.value?.node, 'HK-01');
       expect(entry.stamp?.routeVersion, 3);
     });
 
@@ -297,6 +298,10 @@ void main() {
       container.read(outboundIpProbeProvider).valueOf('HK-01')?.countryCode,
       'US',
     );
+    expect(
+      container.read(outboundIpProbeProvider).valueOf('HK-01')?.node,
+      'HK-01',
+    );
   });
 
   test('the routed answer fills in the node it left through', () async {
@@ -319,6 +324,7 @@ void main() {
     final entry = container.read(outboundIpProbeProvider).entryOf('HK-01');
     expect(entry.phase, ProbePhase.fresh);
     expect(entry.value?.ip, '2.2.2.2');
+    expect(entry.value?.node, 'HK-01');
   });
 
   test('a Core error is a failure until it is refreshed', () async {

@@ -556,13 +556,18 @@ class ServiceStateMachineTest {
     }
 
     @Test
-    fun `notification params carry the exit region and address`() {
+    fun `notification params carry the exit region address and node`() {
         val params = ServiceStateMachine.notificationParams(
-            SharedState(exitCountryCode = "JP", exitIp = "203.0.113.1"),
+            SharedState(
+                exitCountryCode = "JP",
+                exitIp = "203.0.113.1",
+                exitNodeName = "Tokyo 01",
+            ),
         )
 
         assertEquals("JP", params.exitCountryCode)
         assertEquals("203.0.113.1", params.exitIp)
+        assertEquals("Tokyo 01", params.exitNodeName)
     }
 
     @Test

@@ -178,6 +178,7 @@ abstract class SharedState with _$SharedState {
     @Default(true) bool liveUpdates,
     @Default('') String exitCountryCode,
     @Default('') String exitIp,
+    @Default('') String exitNodeName,
     @Default(false) bool mitm,
 
     /// Where the controller listens, empty when it is closed, for Android's replay.

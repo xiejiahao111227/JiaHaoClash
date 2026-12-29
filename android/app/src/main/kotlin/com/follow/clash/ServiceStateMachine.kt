@@ -766,6 +766,7 @@ internal class ServiceStateMachine(private val host: ServiceStateHost) {
             liveUpdates = state.liveUpdates,
             exitCountryCode = state.exitCountryCode,
             exitIp = state.exitIp,
+            exitNodeName = state.exitNodeName,
         )
     }
 }

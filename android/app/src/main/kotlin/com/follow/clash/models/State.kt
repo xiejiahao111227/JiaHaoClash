@@ -13,6 +13,7 @@ data class SharedState(
     val liveUpdates: Boolean = true,
     val exitCountryCode: String = "",
     val exitIp: String = "",
+    val exitNodeName: String = "",
     val mitm: Boolean = false,
     val vpnOptions: VpnOptions? = null,
     /** Where the controller listens, empty when it is closed. */
