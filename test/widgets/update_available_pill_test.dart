@@ -97,9 +97,8 @@ void main() {
 
       final container = await _pumpApp(
         tester,
-        child: const UpdateAwareSourceLabel(text: '自定义', style: TextStyle()),
+        child: const UpdateAvailablePill(),
       );
-      expect(find.text('自定义'), findsOneWidget);
       expect(find.text('Update available'), findsNothing);
 
       final shown = container
@@ -114,13 +113,10 @@ void main() {
       expect(container.read(appUpdateReleaseProvider)?['tag_name'], 'v1.0.7');
       expect(find.text('Update available'), findsOneWidget);
 
-      final reopened = container
-          .read(updateActionProvider.notifier)
-          .openAvailableUpdate();
+      await tester.tap(find.text('Update available'));
       await tester.pumpAndSettle();
       expect(find.textContaining('v1.0.7'), findsOneWidget);
       await _dismiss(tester);
-      await reopened;
       expect(container.read(appUpdateReleaseProvider)?['tag_name'], 'v1.0.7');
     },
   );
@@ -132,7 +128,7 @@ void main() {
     addTearDown(() => request.dio.httpClientAdapter = adapter);
     final container = await _pumpApp(
       tester,
-      child: const UpdateAwareSourceLabel(text: '自定义', style: TextStyle()),
+      child: const UpdateAvailablePill(),
     );
     request.dio.httpClientAdapter = _FeedAdapter({
       'tag_name': 'v1.0.7',
@@ -175,23 +171,23 @@ void main() {
       final adapter = request.dio.httpClientAdapter;
       request.dio.httpClientAdapter = _FeedAdapter(release);
       addTearDown(() => request.dio.httpClientAdapter = adapter);
-      const label = UpdateAwareSourceLabel(text: '自定义', style: TextStyle());
+      const label = UpdateAvailablePill();
 
       final first = await _pumpApp(tester, child: label);
       final auto = first.read(updateActionProvider.notifier).checkUpdate();
       await tester.pumpAndSettle();
       expect(find.text('New version found'), findsOneWidget);
-      expect(find.byType(UpdateAvailablePill), findsOneWidget);
+      expect(find.text('Update available'), findsOneWidget);
       await _dismiss(tester);
       await auto;
 
       expect(first.read(appSettingProvider).autoCheckUpdate, isTrue);
       expect(await preferences.getDismissedUpdateTag(), 'v1.0.7');
-      expect(find.byType(UpdateAvailablePill), findsOneWidget);
+      expect(find.text('Update available'), findsOneWidget);
 
       final second = await _pumpApp(tester, child: label);
       expect(second, isNot(same(first)));
-      expect(find.byType(UpdateAvailablePill), findsNothing);
+      expect(find.text('Update available'), findsNothing);
 
       final resumed = second.read(updateActionProvider.notifier).checkUpdate();
       await tester.pumpAndSettle();
@@ -199,9 +195,9 @@ void main() {
 
       expect(find.text('New version found'), findsNothing);
       expect(second.read(appUpdateReleaseProvider)?['tag_name'], 'v1.0.7');
-      expect(find.byType(UpdateAvailablePill), findsOneWidget);
+      expect(find.text('Update available'), findsOneWidget);
 
-      await tester.tap(find.byType(UpdateAvailablePill));
+      await tester.tap(find.text('Update available'));
       await tester.pumpAndSettle();
       expect(find.text('New version found'), findsOneWidget);
       await _dismiss(tester);

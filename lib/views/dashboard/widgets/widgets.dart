@@ -12,3 +12,4 @@ export 'status_card.dart';
 export 'traffic.dart';
 export 'usage_today.dart';
 export 'live_status.dart';
+export 'update_available_pill.dart';

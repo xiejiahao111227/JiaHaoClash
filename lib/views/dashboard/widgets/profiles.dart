@@ -16,7 +16,6 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'card.dart';
 import 'profile_detail.dart';
-import 'update_available_pill.dart';
 import 'package:prism_ui/prism_ui.dart';
 
 typedef _Usage = ({int used, int total, double share});
@@ -105,7 +104,7 @@ class ProfilesCard extends ConsumerWidget {
               : label,
         ),
       ),
-      (final text?, null) => UpdateAwareSourceLabel(text: text, style: label),
+      (final text?, null) => Text(text, maxLines: 1, style: label),
       _ => null,
     };
     final sync = profile != null && profile.type == ProfileType.url
@@ -173,10 +172,33 @@ class ProfilesCard extends ConsumerWidget {
           else
             nameRow,
           if (profile != null && !compact)
-            _ProfileUpdatedRow(
-              updatedAt: updatedAt,
-              endText: endText,
-              end: end,
+            LayoutBuilder(
+              builder: (context, constraints) {
+                final time = updatedAt?.getLastUpdateTimeDesc(context);
+                final updated = time == null
+                    ? null
+                    : appLocalizations.profileUpdatedAt(time);
+                final fits =
+                    updated == null ||
+                    _widthOf(updated, label) +
+                            _rowGap +
+                            _widthOf(endText ?? '', label) <=
+                        constraints.maxWidth;
+                return Row(
+                  spacing: _rowGap,
+                  children: [
+                    Expanded(
+                      child: Text(
+                        (fits ? updated : time) ?? '',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: label,
+                      ),
+                    ),
+                    ?end,
+                  ],
+                );
+              },
             ),
           if (profile != null) ...[
             if (mobile) const SizedBox(height: 14) else const Spacer(),
@@ -195,84 +217,6 @@ const _rowGap = 12.0;
 
 double _widthOf(String text, TextStyle style) =>
     globalState.measure.computeTextSize(Text(text, style: style)).width;
-
-class _ProfileUpdatedRow extends ConsumerWidget {
-  const _ProfileUpdatedRow({
-    required this.updatedAt,
-    required this.endText,
-    required this.end,
-  });
-
-  final DateTime? updatedAt;
-  final String? endText;
-  final Widget? end;
-
-  @override
-  Widget build(BuildContext context, WidgetRef ref) {
-    final appLocalizations = context.appLocalizations;
-    final label = DashboardText.label(context);
-    final hasUpdate =
-        ref.watch(appUpdateReleaseProvider) != null && endText != null;
-    return LayoutBuilder(
-      builder: (context, constraints) {
-        final time = updatedAt?.getLastUpdateTimeDesc(context);
-        final updated = time == null
-            ? null
-            : appLocalizations.profileUpdatedAt(time);
-        final fits =
-            updated == null ||
-            _widthOf(updated, label) +
-                    _rowGap +
-                    _widthOf(endText ?? '', label) +
-                    (hasUpdate
-                        ? updatePillLabelSpacing +
-                              updateAvailablePillWidth(context)
-                        : 0) <=
-                constraints.maxWidth;
-        final display = (fits ? updated : time) ?? '';
-        if (hasUpdate && end != null) {
-          final reserve = math.min(_widthOf(display, label), 40.0);
-          return Row(
-            spacing: _rowGap,
-            children: [
-              Expanded(
-                child: Text(
-                  display,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: label,
-                ),
-              ),
-              ConstrainedBox(
-                constraints: BoxConstraints(
-                  maxWidth: math.max(
-                    0,
-                    constraints.maxWidth - _rowGap - reserve,
-                  ),
-                ),
-                child: end!,
-              ),
-            ],
-          );
-        }
-        return Row(
-          spacing: _rowGap,
-          children: [
-            Expanded(
-              child: Text(
-                display,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: label,
-              ),
-            ),
-            ?end,
-          ],
-        );
-      },
-    );
-  }
-}
 
 class _SyncButton extends ConsumerWidget {
   const _SyncButton({required this.profile});
