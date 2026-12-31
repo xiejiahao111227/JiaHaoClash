@@ -129,7 +129,7 @@ void DynamicColorPlugin::HandleMethodCall(
     if (successful) {
       result->Success(flutter::EncodableValue(argb));
     } else {
-      result->Success(nullptr);
+      result->Success();
     }
   } else {
     result->NotImplemented();
