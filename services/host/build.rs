@@ -66,8 +66,11 @@ fn name_program() {
   resource.set_icon(&icon).set_manifest_file(&manifest);
   // An environment without a Windows SDK points this at a directory holding
   // an rc-compatible compiler, e.g. LLVM's; a normal SDK keeps the default.
+  let local = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.dart_tool/rcsdk");
   if let Ok(dir) = env::var("RC_TOOLKIT_PATH") {
     resource.set_toolkit_path(&dir);
+  } else if local.join("rc.exe").is_file() {
+    resource.set_toolkit_path(local.to_str().expect("a UTF-8 checkout path"));
   }
   let named = resource.compile_for("FlClashHost");
     named.expect("the resource compiler of the Windows SDK");
