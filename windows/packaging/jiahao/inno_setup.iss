@@ -75,7 +75,7 @@ begin
   AppDir := AddBackslash(ExpandConstant('{app}'));
   StringChangeEx(AppDir, '''', '''''', True);
   Exec('powershell.exe',
-    '-NoProfile -NonInteractive -Command "Get-Process -Name JiaHaoClash,FlClashCore,FlClashHelperService -ErrorAction SilentlyContinue | ' +
+    '-NoProfile -NonInteractive -Command "Get-Process -Name JiaHaoClash,FlClash,FlClashCore,FlClashHelperService,flc -ErrorAction SilentlyContinue | ' +
     'Where-Object { $_.Path -and $_.Path.StartsWith(''' + AppDir + ''', [StringComparison]::OrdinalIgnoreCase) } | Stop-Process -Force"',
     '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
 end;
@@ -89,6 +89,22 @@ begin
   if FileExists(HelperPath) then
   begin
     Exec(HelperPath, 'uninstall', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  end;
+end;
+
+// Runs the host that owns the Core, the proxy and the autostart entries.
+procedure RunHost(Argument: String);
+var
+  HostPath: String;
+  ResultCode: Integer;
+begin
+  HostPath := ExpandConstant('{app}\host\FlClash.exe');
+  if FileExists(HostPath) then
+  begin
+    if IsUninstaller then
+      Exec(HostPath, Argument, '', SW_HIDE, ewWaitUntilTerminated, ResultCode)
+    else
+      ExecAsOriginalUser(HostPath, Argument, '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   end;
 end;
 
@@ -129,7 +145,7 @@ begin
   AppPath := ExpandConstant('{app}\JiaHaoClash.exe');
   if RegQueryStringValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'FlClash', Value) and PointsIntoApp(Value) then
   begin
-    RegWriteStringValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'FlClash', AppPath);
+    RegWriteStringValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'FlClash', '"' + AppPath + '" --login');
   end;
 
   Schemes := ProtocolSchemes;
@@ -167,6 +183,7 @@ end;
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
   WaitForUpdatingApp;
+  RunHost('--quit');
   UnregisterHelperService;
   KillProcesses;
   Result := '';
@@ -183,6 +200,7 @@ end;
 
 function InitializeUninstall(): Boolean;
 begin
+  RunHost('--quit');
   UnregisterHelperService;
   KillProcesses;
   ClearStaleProxy;

@@ -6,10 +6,10 @@ import 'dart:ui' as ui;
 
 import 'package:fl_clash/ui/icons/icons.dart';
 import 'package:file_picker/file_picker.dart';
-import 'package:flutter/widgets.dart';
-import 'package:native/native.dart' show RustLib;
-import 'package:native/window.dart'
+import 'package:bridge/bridge.dart' show RustLib;
+import 'package:bridge/window.dart'
     show TitleBarStyle, WindowListener, desktopWindow;
+import 'package:flutter/widgets.dart';
 import 'package:path/path.dart' as p;
 import 'package:prism_ui/prism_ui.dart';
 
@@ -45,8 +45,12 @@ Future<void> main(List<String> args) async {
   const size = Size(1000, 680);
   await desktopWindow.setMinimumSize(size);
   try {
-    final display = await desktopWindow.getPrimaryDisplay();
-    if (display != null) {
+    final displays = await desktopWindow.getDisplays();
+    if (displays.isNotEmpty) {
+      final display = displays.firstWhere(
+        (display) => display.isPrimary,
+        orElse: () => displays.first,
+      );
       final area = display.workArea;
       await desktopWindow.setBounds(
         position: Offset(
@@ -56,10 +60,10 @@ Future<void> main(List<String> args) async {
         size: size,
       );
     } else {
-      await desktopWindow.setSize(size);
+      await desktopWindow.setBounds(size: size);
     }
   } catch (_) {
-    await desktopWindow.setSize(size);
+    await desktopWindow.setBounds(size: size);
   }
   runApp(const _InstallerApp());
   await desktopWindow.show();
@@ -280,6 +284,7 @@ ThemeData _buildTheme(Brightness brightness) {
     colorScheme: seededColorScheme(
       seedColor: const Color(0xFF007AFF),
       brightness: brightness,
+      style: ColorStyle.vivid,
     ),
     fontFamilyFallback: appFontFamilyFallback(
       platform: TargetPlatform.windows,
@@ -1114,7 +1119,7 @@ class _HeroPanel extends StatelessWidget {
           spacing: 8,
           runSpacing: 8,
           children: const [
-            _FeaturePill(glyph: AppGlyphs.verified, label: 'Concord 内核'),
+            _FeaturePill(glyph: AppGlyphs.checkCircle, label: 'Concord 内核'),
             _FeaturePill(glyph: AppGlyphs.profiles, label: '订阅配置'),
             _FeaturePill(glyph: AppGlyphs.computer, label: '系统代理'),
           ],
