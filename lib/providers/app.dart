@@ -62,8 +62,14 @@ AppUpdateState appUpdateState(Ref ref) =>
 class AppUpdateRelease extends _$AppUpdateRelease
     with AutoDisposeNotifierMixin {
   @override
-  Map<String, dynamic>? build() => null;
+  FoundRelease? build() => null;
+
+  /// Written by [UpdateAction] alone; the pill reads it to offer reopening.
+  set found(FoundRelease? value) => state = value;
 }
+
+/// The release the last check found, kept for the dashboard's update pill.
+typedef FoundRelease = ({String tag, String? notes});
 
 @Riverpod(keepAlive: true)
 class CoreCapabilitiesState extends _$CoreCapabilitiesState

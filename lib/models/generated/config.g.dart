@@ -531,6 +531,9 @@ Map<String, dynamic> _$TextScaleToJson(_TextScale instance) =>
     <String, dynamic>{'enable': instance.enable, 'scale': instance.scale};
 
 _ThemeProps _$ThemePropsFromJson(Map<String, dynamic> json) => _ThemeProps(
+  skin:
+      $enumDecodeNullable(_$ThemeSkinEnumMap, json['skin']) ??
+      ThemeSkin.appleLiquidGlass,
   primaryColor: (json['primaryColor'] as num?)?.toInt(),
   primaryColors:
       (json['primaryColors'] as List<dynamic>?)
@@ -551,7 +554,7 @@ _ThemeProps _$ThemePropsFromJson(Map<String, dynamic> json) => _ThemeProps(
       ListStyle.divided,
   liquidGlass:
       $enumDecodeNullable(_$LiquidGlassModeEnumMap, json['liquidGlass']) ??
-      LiquidGlassMode.none,
+      LiquidGlassMode.ultra,
   textScale: json['textScale'] == null
       ? const TextScale()
       : TextScale.fromJson(json['textScale'] as Map<String, dynamic>),
@@ -562,6 +565,7 @@ _ThemeProps _$ThemePropsFromJson(Map<String, dynamic> json) => _ThemeProps(
 
 Map<String, dynamic> _$ThemePropsToJson(_ThemeProps instance) =>
     <String, dynamic>{
+      'skin': _$ThemeSkinEnumMap[instance.skin]!,
       'primaryColor': instance.primaryColor,
       'primaryColors': instance.primaryColors,
       'themeMode': _$ThemeModeEnumMap[instance.themeMode]!,
@@ -576,6 +580,11 @@ Map<String, dynamic> _$ThemePropsToJson(_ThemeProps instance) =>
       'pageLight': instance.pageLight,
       'pageDark': instance.pageDark,
     };
+
+const _$ThemeSkinEnumMap = {
+  ThemeSkin.appleLiquidGlass: 'appleLiquidGlass',
+  ThemeSkin.hyperOs: 'hyperOs',
+};
 
 const _$ThemeModeEnumMap = {
   ThemeMode.system: 'system',

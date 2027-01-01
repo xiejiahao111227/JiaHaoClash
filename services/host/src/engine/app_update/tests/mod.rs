@@ -270,7 +270,7 @@ async fn the_feed_stands_in_for_the_list() {
 
 #[tokio::test]
 async fn a_sum_is_only_that_of_the_file() {
-    const PATH: &str = "web/releases/download/v1.2.3/FlClash-1.2.3-SHA256SUMS";
+    const PATH: &str = "web/releases/download/v1.2.3/JiaHaoClash-1.2.3-SHA256SUMS";
     let (a, b) = ("a".repeat(64), "B".repeat(64));
     let sums = format!("{a}  other.apk\r\n{b} *one.apk\r\nshort  two.apk\n{a}  x one.apk\n");
     let github = GitHub::with(vec![at(PATH, 200, sums)]);

@@ -12,6 +12,8 @@ class UpdateAction extends _$UpdateAction {
   /// Whether the person asked for the check under way; null without one.
   bool? _askedByUser;
   bool _isAsking = false;
+  String? _dismissedTag;
+  bool _dismissedTagLoaded = false;
 
   @protected
   PermissionsApi? get permissions => systemPermissions;
@@ -70,8 +72,19 @@ class UpdateAction extends _$UpdateAction {
     );
     switch (found) {
       case (UpdateFoundRelease(:final tag, :final notes), :final user):
+        ref.read(appUpdateReleaseProvider.notifier).found = (
+          tag: tag,
+          notes: notes,
+        );
+        await _loadDismissedTag();
+        if (!user && tag == _dismissedTag) {
+          return UpdateCheckOutcome.settled;
+        }
         await _prompt(tag, notes, user: user);
+      case (UpdateFoundNothing(), user: false):
+        ref.read(appUpdateReleaseProvider.notifier).found = null;
       case (UpdateFoundNothing(), user: true):
+        ref.read(appUpdateReleaseProvider.notifier).found = null;
         unawaited(
           dialogs.showAlert(
             title: currentAppLocalizations.checkUpdate,
@@ -140,10 +153,44 @@ class UpdateAction extends _$UpdateAction {
         unawaited(openReleasePage(tag));
       }
     } else if (!user && accepted == false) {
-      ref
-          .read(appSettingProvider.notifier)
-          .update((state) => state.copyWith(autoCheckUpdate: false));
+      await _rememberDismissedTag(tag);
     }
+  }
+
+  Future<void> _loadDismissedTag() async {
+    if (_dismissedTagLoaded) {
+      return;
+    }
+    _dismissedTagLoaded = true;
+    try {
+      _dismissedTag = await preferences.getDismissedUpdateTag();
+    } catch (_) {
+      _dismissedTag = null;
+    }
+  }
+
+  Future<void> _rememberDismissedTag(String tag) async {
+    _dismissedTag = tag;
+    _dismissedTagLoaded = true;
+    try {
+      await preferences.setDismissedUpdateTag(tag);
+    } catch (_) {}
+  }
+
+  /// Reopens the found release's prompt, or checks again without one.
+  Future<UpdateCheckOutcome> openAvailableUpdate() async {
+    final found = ref.read(appUpdateReleaseProvider);
+    if (found == null) {
+      return checkUpdate(user: true);
+    }
+    if (isBusy) {
+      return UpdateCheckOutcome.settled;
+    }
+    if (_state case AppUpdateStateDownloading() || AppUpdateStateReady()) {
+      return UpdateCheckOutcome.downloading;
+    }
+    await _prompt(found.tag, found.notes, user: true);
+    return UpdateCheckOutcome.settled;
   }
 
   Future<T> _hold<T>(Future<T> Function() ask) async {

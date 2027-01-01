@@ -1,4 +1,5 @@
 import 'package:fl_clash/common/common.dart';
+import 'package:fl_clash/common/theme_tokens.dart';
 import 'package:fl_clash/enum/enum.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
@@ -428,6 +429,7 @@ abstract class TextScale with _$TextScale {
 @freezed
 abstract class ThemeProps with _$ThemeProps {
   const factory ThemeProps({
+    @Default(ThemeSkin.appleLiquidGlass) ThemeSkin skin,
     int? primaryColor,
     @Default(defaultPrimaryColors) List<int> primaryColors,
     @Default(ThemeMode.system) ThemeMode themeMode,
@@ -436,7 +438,7 @@ abstract class ThemeProps with _$ThemeProps {
     @Default(false) bool sidebarBlur,
     @Default(false) bool filledPrefixIcons,
     @Default(ListStyle.divided) ListStyle listStyle,
-    @Default(LiquidGlassMode.none) LiquidGlassMode liquidGlass,
+    @Default(LiquidGlassMode.ultra) LiquidGlassMode liquidGlass,
     @Default(TextScale()) TextScale textScale,
     // `fontFamily` held the names of a removed enum, which old configs may
     // still carry.
@@ -448,6 +450,19 @@ abstract class ThemeProps with _$ThemeProps {
 
   factory ThemeProps.fromJson(Map<String, Object?> json) =>
       _$ThemePropsFromJson(json);
+
+  const ThemeProps._();
+
+  ThemeProps applySkin(ThemeSkin skin) {
+    final tokens = AppThemeTokens.of(skin);
+    return copyWith(
+      skin: skin,
+      primaryColor: tokens.primaryColor,
+      primaryColors: tokens.primaryColors,
+      colorStyle: tokens.colorStyle,
+      liquidGlass: tokens.liquidGlass,
+    );
+  }
 }
 
 @freezed

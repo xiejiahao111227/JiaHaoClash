@@ -268,6 +268,58 @@ final class AppUpdateStateProvider
 
 String _$appUpdateStateHash() => r'035f6ca0fd9eedc9d24c1dce1bc4bde51570c2c7';
 
+@ProviderFor(AppUpdateRelease)
+final appUpdateReleaseProvider = AppUpdateReleaseProvider._();
+
+final class AppUpdateReleaseProvider
+    extends $NotifierProvider<AppUpdateRelease, FoundRelease?> {
+  AppUpdateReleaseProvider._()
+    : super(
+        from: null,
+        argument: null,
+        retry: null,
+        name: r'appUpdateReleaseProvider',
+        isAutoDispose: false,
+        dependencies: null,
+        $allTransitiveDependencies: null,
+      );
+
+  @override
+  String debugGetCreateSourceHash() => _$appUpdateReleaseHash();
+
+  @$internal
+  @override
+  AppUpdateRelease create() => AppUpdateRelease();
+
+  /// {@macro riverpod.override_with_value}
+  Override overrideWithValue(FoundRelease? value) {
+    return $ProviderOverride(
+      origin: this,
+      providerOverride: $SyncValueProvider<FoundRelease?>(value),
+    );
+  }
+}
+
+String _$appUpdateReleaseHash() => r'f14dbab188f1fd34bb51d80142e169c867e781a7';
+
+abstract class _$AppUpdateRelease extends $Notifier<FoundRelease?> {
+  FoundRelease? build();
+  @$mustCallSuper
+  @override
+  WhenComplete runBuild() {
+    final ref = this.ref as $Ref<FoundRelease?, FoundRelease?>;
+    final element =
+        ref.element
+            as $ClassProviderElement<
+              AnyNotifier<FoundRelease?, FoundRelease?>,
+              FoundRelease?,
+              Object?,
+              Object?
+            >;
+    return element.handleCreate(ref, build);
+  }
+}
+
 @ProviderFor(CoreCapabilitiesState)
 final coreCapabilitiesStateProvider = CoreCapabilitiesStateProvider._();
 

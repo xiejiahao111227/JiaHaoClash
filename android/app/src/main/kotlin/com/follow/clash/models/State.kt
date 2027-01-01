@@ -9,10 +9,6 @@ data class SharedState(
     val stopText: String = "Stop",
     val onlyStatisticsProxy: Boolean = false,
     val showStopAction: Boolean = true,
-    val liveUpdates: Boolean = true,
-    val exitCountryCode: String = "",
-    val exitIp: String = "",
-    val exitNodeName: String = "",
     val mitm: Boolean = false,
     /** With `{network}` where its name goes. */
     val pausedOn: String = "Paused on {network}",

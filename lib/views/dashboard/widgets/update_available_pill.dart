@@ -1,4 +1,5 @@
 import 'package:fl_clash/common/common.dart';
+import 'package:fl_clash/host/app_update.dart';
 import 'package:fl_clash/providers/providers.dart';
 import 'package:fl_clash/ui/icons/icons.dart';
 import 'package:fl_clash/views/dashboard/widgets/live_status.dart';
@@ -15,7 +16,10 @@ class UpdateAvailablePill extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final available = ref.watch(appUpdateReleaseProvider) != null;
     final downloading = ref.watch(
-      appUpdateStateProvider.select((state) => state is UpdateDownload),
+      appUpdateStateProvider.select(
+        (state) =>
+            state is AppUpdateStateDownloading || state is AppUpdateStateReady,
+      ),
     );
     if (!available || downloading) {
       return const SizedBox.shrink();

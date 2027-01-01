@@ -83,6 +83,25 @@ class Preferences {
     await sharedPreferencesIns?.setString(bootRecordKey, json.encode(record));
   }
 
+  Future<String?> getDismissedUpdateTag() async {
+    try {
+      final sharedPreferencesIns = await _store.value;
+      final tag = sharedPreferencesIns?.getString(dismissedUpdateTagKey);
+      return tag == null || tag.isEmpty ? null : tag;
+    } catch (e) {
+      commonPrint.log(
+        'getDismissedUpdateTag error ${e.toString()}',
+        logLevel: LogLevel.warning,
+      );
+      return null;
+    }
+  }
+
+  Future<void> setDismissedUpdateTag(String tag) async {
+    final sharedPreferencesIns = await _store.value;
+    await sharedPreferencesIns?.setString(dismissedUpdateTagKey, tag);
+  }
+
   /// Also clears a store that cannot be read.
   Future<void> clearPreferences() async {
     final opened = await _store.value;

@@ -231,11 +231,11 @@ void main() {
 
     test('extracts numbered items from scoped fork notes', () {
       const body =
-          '$releaseNotesBeginMarker\n'
+          '$releaseBeginMarker\n'
           '本次更新（1.0.0-pre.1）\n'
           '1. First item\n'
           '2. Second item\n'
-          '$releaseNotesEndMarker\n'
+          '$releaseEndMarker\n'
           '- 下载安装包\n';
 
       expect(parseReleaseBody(body), ['First item', 'Second item']);

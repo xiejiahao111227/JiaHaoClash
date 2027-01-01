@@ -2,12 +2,12 @@
   "files": [
     {
       "tag": "v0.9.5",
-      "sums": "FlClash-0.9.5-SHA256SUMS",
+      "sums": "JiaHaoClash-0.9.5-SHA256SUMS",
       "assets": [
-        ["android", "arm", "FlClash-0.9.5-android-armv7.apk"],
-        ["android", "aarch64", "FlClash-0.9.5-android-arm64.apk"],
-        ["android", "x86_64", "FlClash-0.9.5-android-amd64.apk"],
-        ["windows", "aarch64", "FlClash-0.9.5-windows-arm64-setup.exe"],
+        ["android", "arm", "JiaHaoClash-0.9.5-arm64-release.apk"],
+        ["android", "aarch64", "JiaHaoClash-0.9.5-arm64-release.apk"],
+        ["android", "x86_64", "JiaHaoClash-0.9.5-arm64-release.apk"],
+        ["windows", "aarch64", "JiaHaoClash-0.9.5-windows-arm64-setup.exe"],
         ["macos", "aarch64", "FlClash-0.9.5-macos-arm64.dmg"],
         ["windows", "x86_64", "FlClash-0.9.5-windows-amd64-setup.exe"],
         ["macos", "x86_64", "FlClash-0.9.5-macos-amd64.dmg"]
@@ -15,12 +15,12 @@
     },
     {
       "tag": "v0.9.6-pre.3+2",
-      "sums": "FlClash-0.9.6-pre.3.2-SHA256SUMS",
+      "sums": "JiaHaoClash-0.9.6-pre.3.2-SHA256SUMS",
       "assets": [
-        ["android", "arm", "FlClash-0.9.6-pre.3.2-android-armv7.apk"],
-        ["android", "aarch64", "FlClash-0.9.6-pre.3.2-android-arm64.apk"],
-        ["android", "x86_64", "FlClash-0.9.6-pre.3.2-android-amd64.apk"],
-        ["windows", "aarch64", "FlClash-0.9.6-pre.3.2-windows-arm64-setup.exe"],
+        ["android", "arm", "JiaHaoClash-0.9.6-pre.3.2-arm64-release.apk"],
+        ["android", "aarch64", "JiaHaoClash-0.9.6-pre.3.2-arm64-release.apk"],
+        ["android", "x86_64", "JiaHaoClash-0.9.6-pre.3.2-arm64-release.apk"],
+        ["windows", "aarch64", "JiaHaoClash-0.9.6-pre.3.2-windows-arm64-setup.exe"],
         ["macos", "aarch64", "FlClash-0.9.6-pre.3.2-macos-arm64.dmg"],
         ["windows", "x86_64", "FlClash-0.9.6-pre.3.2-windows-amd64-setup.exe"],
         ["macos", "x86_64", "FlClash-0.9.6-pre.3.2-macos-amd64.dmg"]

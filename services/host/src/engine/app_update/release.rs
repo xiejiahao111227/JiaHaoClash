@@ -17,7 +17,7 @@ use url::Url;
 
 use crate::net::{Net, Reply, Request, Timeout};
 
-const REPOSITORY: &str = "concord-net/FlClash";
+const REPOSITORY: &str = "xiejiahao111227/JiaHaoClash";
 const PER_PAGE: usize = 100;
 const PAGES: usize = 5;
 const WITHIN: Duration = Duration::from_secs(30);
@@ -314,7 +314,7 @@ fn file_version(tag: &str) -> Option<String> {
 }
 
 pub(super) fn sums_name(tag: &str) -> Option<String> {
-    Some(format!("FlClash-{}-SHA256SUMS", file_version(tag)?))
+    Some(format!("JiaHaoClash-{}-SHA256SUMS", file_version(tag)?))
 }
 
 /// The file an app replaces itself with, `arch` being as Rust names it.
@@ -332,7 +332,12 @@ pub(super) fn asset_name(tag: &str, os: &str, arch: &str) -> Option<String> {
         "arm" if os == "android" => "armv7",
         _ => return None,
     };
-    Some(format!("FlClash-{version}-{os}-{arch}{end}"))
+    // The fork publishes one universal Android APK and Inno Setup installers
+    // under the JiaHaoClash prefix; `JiaHaoClash-<v>-SHA256SUMS` lists them.
+    match os {
+        "android" => Some(format!("JiaHaoClash-{version}-arm64-release.apk")),
+        _ => Some(format!("JiaHaoClash-{version}-{os}-{arch}{end}")),
+    }
 }
 
 fn sum_in(sums: &str, name: &str) -> Option<String> {

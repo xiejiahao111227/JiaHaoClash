@@ -93,7 +93,9 @@ class _DashboardViewState extends ConsumerState<DashboardView> {
     Widget page(Widget status) => Scaffold(
       backgroundColor: DashboardColors.of(context).page,
       title: appLocalizations.dashboard,
-      statusActions: [if (!editing) status],
+      statusActions: [
+        if (!editing) ...[const UpdateAvailablePill(), status],
+      ],
       confirmationAction: editing
           ? IconButtonData(
               glyph: AppGlyphs.check,

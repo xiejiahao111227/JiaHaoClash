@@ -48,8 +48,8 @@ fn asset(os: &str) -> String {
         _ => "amd64",
     };
     match os {
-        "android" => format!("FlClash-1.2.3-android-{arch}.apk"),
-        _ => format!("FlClash-1.2.3-{os}-{arch}.dmg"),
+        "android" => "JiaHaoClash-1.2.3-arm64-release.apk".to_owned(),
+        _ => format!("JiaHaoClash-1.2.3-{os}-{arch}.dmg"),
     }
 }
 
@@ -57,7 +57,7 @@ fn file(name: &str) -> String {
     format!("releases/download/{TAG}/{name}")
 }
 
-const SUMS: &str = "releases/download/v1.2.3/FlClash-1.2.3-SHA256SUMS";
+const SUMS: &str = "releases/download/v1.2.3/JiaHaoClash-1.2.3-SHA256SUMS";
 const LATEST: &str = "releases/latest";
 
 impl Site {

@@ -11,6 +11,9 @@ import 'system.dart';
 /// Subscription servers match it in the User-Agent.
 const appName = 'FlClash';
 
+/// The name the app shows; identifiers, sockets and file names stay [appName].
+const displayName = '嘉豪Clash';
+
 /// The status card's glow while su is granted stays off until the card shows
 /// something that needs root again.
 const suAccessGlowShown = false;
@@ -77,7 +80,8 @@ const mitmModuleUserAgents = {
 
 const localhost = '127.0.0.1';
 const bootRecordKey = 'boot_record';
-const repository = 'concord-net/FlClash';
+const repository = 'xiejiahao111227/JiaHaoClash';
+const dismissedUpdateTagKey = 'dismissedUpdateTag';
 const maxMobileWidth = 600;
 const maxLaptopWidth = 840;
 const defaultTestUrl = 'https://www.gstatic.com/generate_204';
@@ -117,7 +121,7 @@ const profilesStoreKey = PageStorageKey<String>('profiles');
 const resourcesStoreKey = PageStorageKey<String>('resources');
 const usageStoreKey = PageStorageKey<String>('usage');
 
-const defaultPrimaryColor = 0xFFF44847;
+const defaultPrimaryColor = 0xFF007AFF;
 
 const maxLogsLength = 1024;
 const maxRequestsLength = 2000;
@@ -131,12 +135,11 @@ const pausedMaxDnsQueriesLength = maxDnsQueriesLength * 2;
 
 const trafficSampleLength = 30;
 
-// The app's own red, then iOS 27's system colors but the deeper blue of
-// earlier iOS, in the order of the macOS accent colors, without the system red
-// that looks the same as the app's.
+// The app's own blue, then iOS 27's system colors, in the order of the macOS
+// accent colors, without the system red that looks the same as the app's.
 const defaultPrimaryColors = [
   defaultPrimaryColor,
-  0xFF007AFF,
+  0xFF5AC8FA,
   0xFFCB30E0,
   0xFFFF2D55,
   0xFFFF8D28,

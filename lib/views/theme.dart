@@ -68,7 +68,7 @@ class _ThemeSkinItem extends ConsumerWidget {
     final appLocalizations = context.appLocalizations;
     final skin = ref.watch(themeSettingProvider.select((state) => state.skin));
     final brightness = Theme.of(context).brightness;
-    final floatingBar = ref.watch(themeFloatingBarProvider);
+    final floatingBar = ref.watch(floatingBarProvider);
     Widget preview(ThemeSkin candidate) {
       final tokens = AppThemeTokens.of(candidate);
       final colorScheme = seededColorScheme(

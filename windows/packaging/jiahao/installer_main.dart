@@ -16,7 +16,7 @@ import 'package:prism_ui/prism_ui.dart';
 const _appName = '嘉豪Clash';
 const _appVersion = String.fromEnvironment(
   'APP_VERSION',
-  defaultValue: '1.1.0',
+  defaultValue: '1.2.0',
 );
 const _isTestBuild = bool.fromEnvironment('APP_TEST_BUILD');
 const _installerTitle = '$_appName 安装程序';
