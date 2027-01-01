@@ -1,2 +1,1 @@
 4d36ec4534c8a762028e1a627c95778475ae53d83bac4acfe5b5a09834258263  JiaHaoClash-1.0.10-arm64-release.apk
-59fa8acb1e18f44c124a6573f9ab974d19a319b16bc963e4a04afacc79e5be11  JiaHaoClash-1.0.10-windows-amd64-setup.exe

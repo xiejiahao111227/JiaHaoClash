@@ -256,6 +256,10 @@ void main() {
         'assets': [
           if (uploaded) {'name': updateChecksumsName(tag)},
           {'name': 'JiaHaoClash-${releaseVersionOfTag(tag)}-arm64-release.apk'},
+          {
+            'name':
+                'JiaHaoClash-${releaseVersionOfTag(tag)}-windows-amd64-setup.exe',
+          },
         ],
       };
     }
@@ -351,8 +355,45 @@ void main() {
       );
     });
 
+    test('pre skips a release without this platform\'s installer', () async {
+      final previous = resolveSelfUpdateAsset;
+      addTearDown(() => resolveSelfUpdateAsset = previous);
+      resolveSelfUpdateAsset = () => (
+        os: ReleaseOs.windows,
+        arch: ReleaseArch.amd64,
+        form: ReleaseForm.setup,
+        extension: 'exe',
+      );
+      final request = requestAnswering({
+        api: () => json([
+          {
+            'tag_name': 'v1.3.0-pre.3',
+            'draft': false,
+            'assets': [
+              {'name': updateChecksumsName('v1.3.0-pre.3')},
+              {'name': 'JiaHaoClash-1.3.0-pre.3-arm64-release.apk'},
+            ],
+          },
+          listed('v1.3.0-pre.2'),
+        ]),
+      });
+
+      expect(
+        (await request.newestRelease(UpdateChannel.pre))['tag_name'],
+        'v1.3.0-pre.2',
+      );
+    });
+
     String published(String tag) {
       final uri = releaseAssetUri(tag, updateChecksumsName(tag));
+      return '${uri.host}${uri.path}';
+    }
+
+    String setupPublished(String tag) {
+      final uri = releaseAssetUri(
+        tag,
+        'JiaHaoClash-${releaseVersionOfTag(tag)}-windows-amd64-setup.exe',
+      );
       return '${uri.host}${uri.path}';
     }
 
@@ -413,6 +454,31 @@ void main() {
       ...tags.map(entryOf),
       '</feed>',
     ].join('\n');
+
+    test('pre skips a feed tag without this platform\'s installer', () async {
+      final previous = resolveSelfUpdateAsset;
+      addTearDown(() => resolveSelfUpdateAsset = previous);
+      resolveSelfUpdateAsset = () => (
+        os: ReleaseOs.windows,
+        arch: ReleaseArch.amd64,
+        form: ReleaseForm.setup,
+        extension: 'exe',
+      );
+      final request = requestAnswering({
+        api: () => json({'message': 'rate limited'}, 403),
+        feed: () => ResponseBody.fromString(
+          feedOf(['v1.3.0-pre.2', 'v1.3.0-pre.1']),
+          200,
+        ),
+        published('v1.3.0-pre.2'): redirect,
+        published('v1.3.0-pre.1'): redirect,
+        setupPublished('v1.3.0-pre.1'): redirect,
+      });
+
+      expect(await request.newestRelease(UpdateChannel.pre), {
+        'tag_name': 'v1.3.0-pre.1',
+      });
+    });
 
     test(
       'pre passes over a feed tag no release files are named after',

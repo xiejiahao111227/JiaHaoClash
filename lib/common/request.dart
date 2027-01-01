@@ -145,7 +145,7 @@ class Request {
         for (final tag in _candidates(releases.keys)) {
           if (releases[tag] case {
             'assets': final List<dynamic> assets,
-          } when _namesChecksums(assets, tag)) {
+          } when _namesReleaseFiles(assets, tag)) {
             return releases[tag]!;
           }
         }
@@ -165,7 +165,7 @@ class Request {
       options: Options(responseType: ResponseType.plain),
     );
     for (final tag in _candidates(releaseTagsOfFeed(response.data ?? ''))) {
-      if (await _hasChecksums(tag)) return {'tag_name': tag};
+      if (await _hasReleaseFiles(tag)) return {'tag_name': tag};
     }
     throw const FormatException('No release in the feed');
   }
@@ -173,16 +173,27 @@ class Request {
   Iterable<String> _candidates(Iterable<String> tags) =>
       releaseTagsNewestFirst(tags).where(namesReleaseFiles);
 
-  bool _namesChecksums(List<dynamic> assets, String tag) {
-    final name = updateChecksumsName(tag);
-    return assets.any((asset) => asset is Map && asset['name'] == name);
+  bool _namesReleaseFiles(List<dynamic> assets, String tag) {
+    final checksum = updateChecksumsName(tag);
+    final asset = selfUpdateAsset;
+    final installer = asset == null ? null : updateAssetName(tag, asset);
+    return assets.any((item) => item is Map && item['name'] == checksum) &&
+        (installer == null ||
+            assets.any((item) => item is Map && item['name'] == installer));
   }
 
   /// The feed lists bare tags too, such as one whose release is still building.
-  Future<bool> _hasChecksums(String tag) async {
+  Future<bool> _hasReleaseFiles(String tag) async {
+    if (!await _hasAsset(tag, updateChecksumsName(tag))) return false;
+    final asset = selfUpdateAsset;
+    if (asset == null) return true;
+    return _hasAsset(tag, updateAssetName(tag, asset));
+  }
+
+  Future<bool> _hasAsset(String tag, String name) async {
     try {
       await dio.headUri<void>(
-        releaseAssetUri(tag, updateChecksumsName(tag)),
+        releaseAssetUri(tag, name),
         options: Options(
           followRedirects: false,
           validateStatus: (status) => status != null && status < 400,

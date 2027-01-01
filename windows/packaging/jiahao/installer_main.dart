@@ -1,10 +1,11 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 
 import 'package:fl_clash/ui/icons/icons.dart';
-import 'package:flutter/foundation.dart' show TargetPlatform;
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/widgets.dart';
 import 'package:native/native.dart' show RustLib;
 import 'package:native/window.dart'
@@ -13,12 +14,23 @@ import 'package:path/path.dart' as p;
 import 'package:prism_ui/prism_ui.dart';
 
 const _appName = '嘉豪Clash';
-const _appVersion = '1.0.10';
+const _appVersion = String.fromEnvironment(
+  'APP_VERSION',
+  defaultValue: '1.0.10',
+);
+const _isTestBuild = bool.fromEnvironment('APP_TEST_BUILD');
 const _installerTitle = '$_appName 安装程序';
 const _payloadMagic = 'JHCINNER';
 const _payloadTrailerSize = 16;
 const _installLogName = 'JiaHaoClash-installer.log';
 const _success = Color(0xFF34C759);
+
+class _ExistingInstall {
+  const _ExistingInstall({required this.path, required this.version});
+
+  final String path;
+  final String version;
+}
 
 Future<void> main(List<String> args) async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -101,7 +113,7 @@ Future<({String path, Directory directory})> _extractCore() async {
       throw const FormatException('安装程序数据不完整');
     }
     final directory = Directory(
-      p.join(Directory.systemTemp.path, 'JiaHaoClash-installer-${pid}'),
+      p.join(Directory.systemTemp.path, 'JiaHaoClash-installer-$pid'),
     );
     if (await directory.exists()) {
       await directory.delete(recursive: true);
@@ -226,6 +238,43 @@ bool _isValidInstallDir(String value) {
   return rest.isNotEmpty && value.length > 3;
 }
 
+bool _sameInstallDir(String a, String b) {
+  return _normalizeInstallDir(a).toLowerCase() ==
+      _normalizeInstallDir(b).toLowerCase();
+}
+
+String? _validateInstallDir(String value) {
+  if (!_isValidInstallDir(value)) {
+    return '请输入完整的安装路径，例如 D:\\Programs\\JiaHaoClash';
+  }
+  if (RegExp(r'[<>"|?*]').hasMatch(value.substring(2)) ||
+      value.indexOf(':', 2) >= 0) {
+    return '路径中包含 Windows 不允许的字符，请重新选择文件夹。';
+  }
+  final lower = value.toLowerCase();
+  final roots = <String>{
+    Platform.environment['WINDIR'] ?? r'C:\Windows',
+    Platform.environment['ProgramFiles'] ?? r'C:\Program Files',
+    Platform.environment['ProgramFiles(x86)'] ?? r'C:\Program Files (x86)',
+    Platform.environment['ProgramData'] ?? r'C:\ProgramData',
+    r'C:\Windows',
+    r'C:\Program Files',
+    r'C:\Program Files (x86)',
+    r'C:\ProgramData',
+  };
+  for (final root in roots) {
+    final normalized = _normalizeInstallDir(root).toLowerCase();
+    if (normalized.isNotEmpty &&
+        (lower == normalized || lower.startsWith('$normalized\\'))) {
+      return '不能安装到系统目录。请选择当前用户可写的文件夹，例如 D:\\Programs\\JiaHaoClash。';
+    }
+  }
+  if (File(value).existsSync()) {
+    return '该路径是一个文件，请选择文件夹。';
+  }
+  return null;
+}
+
 ThemeData _buildTheme(Brightness brightness) {
   return ThemeData(
     colorScheme: seededColorScheme(
@@ -279,6 +328,9 @@ class _InstallerShellState extends State<_InstallerShell> with WindowListener {
   var _desktopShortcut = true;
   var _launchAfterInstall = true;
   var _installedDir = '';
+  _ExistingInstall? _existingInstall;
+  bool _pickingDirectory = false;
+  bool _pathEdited = false;
   String? _pathError;
   String? _error;
 
@@ -288,6 +340,7 @@ class _InstallerShellState extends State<_InstallerShell> with WindowListener {
   void initState() {
     super.initState();
     desktopWindow.addListener(this);
+    unawaited(_loadExistingInstall());
   }
 
   @override
@@ -313,15 +366,146 @@ class _InstallerShellState extends State<_InstallerShell> with WindowListener {
     await desktopWindow.close();
   }
 
+  Future<_ExistingInstall?> _readExistingInstall() async {
+    const script = r'''
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{36CC288B-4EB6-4D78-9059-61425A3CF7D4}_is1'
+$p = Get-ItemProperty -Path $key -ErrorAction SilentlyContinue
+if ($p -and $p.InstallLocation) {
+  Write-Output $p.InstallLocation
+  Write-Output $p.DisplayVersion
+}
+''';
+    try {
+      final result = await Process.run(
+        'powershell.exe',
+        ['-NoProfile', '-NonInteractive', '-Command', script],
+        stdoutEncoding: utf8,
+        stderrEncoding: utf8,
+      );
+      final lines = (result.stdout as String)
+          .split(RegExp(r'\r?\n'))
+          .map((line) => line.trim())
+          .where((line) => line.isNotEmpty)
+          .toList();
+      if (lines.isNotEmpty) {
+        final path = _normalizeInstallDir(lines.first);
+        if (_isValidInstallDir(path) &&
+            File(p.join(path, 'unins000.exe')).existsSync()) {
+          return _ExistingInstall(
+            path: path,
+            version: lines.length > 1 ? lines[1] : '',
+          );
+        }
+      }
+    } catch (error) {
+      _writeLog('existing install lookup failed: $error');
+    }
+    final fallback = _defaultInstallDir();
+    if (File(p.join(fallback, 'unins000.exe')).existsSync()) {
+      return _ExistingInstall(path: fallback, version: '');
+    }
+    return null;
+  }
+
+  Future<void> _loadExistingInstall() async {
+    final existing = await _readExistingInstall();
+    if (!mounted || existing == null) {
+      return;
+    }
+    if (_pathEdited) {
+      setState(() => _existingInstall = existing);
+      return;
+    }
+    _pathController.text = existing.path;
+    setState(() => _existingInstall = existing);
+  }
+
+  String? _initialPickerDirectory() {
+    final current = _normalizeInstallDir(_pathController.text);
+    if (_isValidInstallDir(current)) {
+      var directory = Directory(current);
+      while (!directory.existsSync()) {
+        final parent = directory.parent;
+        if (parent.path == directory.path) {
+          break;
+        }
+        directory = parent;
+      }
+      if (directory.existsSync()) {
+        return directory.path;
+      }
+    }
+    final existing = _existingInstall;
+    if (existing != null && Directory(existing.path).existsSync()) {
+      return existing.path;
+    }
+    final local = Platform.environment['LOCALAPPDATA'];
+    if (local != null && Directory(local).existsSync()) {
+      return local;
+    }
+    return null;
+  }
+
+  Future<void> _pickDirectory() async {
+    if (_pickingDirectory || _busy) {
+      return;
+    }
+    setState(() => _pickingDirectory = true);
+    try {
+      final uri = await FilePicker.pickDirectory(
+        dialogTitle: '选择嘉豪Clash 的安装位置',
+        initialDirectory: _initialPickerDirectory(),
+        windowsOptions: const WindowsOptions(
+          acceptLabel: '选择此文件夹',
+          lockParentWindow: true,
+        ),
+      );
+      if (!mounted) {
+        return;
+      }
+      if (uri != null) {
+        _pathEdited = true;
+        _pathController.text = _normalizeInstallDir(
+          uri.toFilePath(windows: true),
+        );
+        setState(() => _pathError = null);
+      }
+    } catch (error) {
+      _writeLog('directory picker failed: $error');
+      if (mounted) {
+        setState(() {
+          _pathError = '无法打开文件夹选择窗口，请直接输入安装路径。';
+        });
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _pickingDirectory = false);
+      }
+    }
+  }
+
+  Future<void> _openLog() async {
+    final logPath = p.join(Directory.systemTemp.path, _installLogName);
+    try {
+      await Process.start('notepad.exe', [
+        logPath,
+      ], mode: ProcessStartMode.detached);
+    } catch (error) {
+      _writeLog('open log failed: $error');
+    }
+  }
+
   Future<void> _startInstall() async {
     if (_busy) {
       return;
     }
     final dir = _normalizeInstallDir(_pathController.text);
     _pathController.text = dir;
-    if (!_isValidInstallDir(dir)) {
+    final validationError = _validateInstallDir(dir);
+    if (validationError != null) {
       setState(() {
-        _pathError = '请输入完整的安装路径，例如 D:\\Programs\\JiaHaoClash';
+        _pathError = validationError;
       });
       return;
     }
@@ -372,7 +556,7 @@ class _InstallerShellState extends State<_InstallerShell> with WindowListener {
       } else {
         _statusTimer?.cancel();
         setState(() {
-          _error = '安装程序返回错误代码 ${result.exitCode}。请确认安装位置可写，然后重试。';
+          _error = '安装程序返回错误代码 ${result.exitCode}。请确认安装位置可写、路径未被占用，或打开日志查看详情。';
           _stage = _Stage.error;
         });
       }
@@ -381,7 +565,7 @@ class _InstallerShellState extends State<_InstallerShell> with WindowListener {
       if (mounted) {
         _statusTimer?.cancel();
         setState(() {
-          _error = '$error';
+          _error = error is FormatException ? error.message : '安装失败：$error';
           _stage = _Stage.error;
         });
       }
@@ -407,12 +591,16 @@ class _InstallerShellState extends State<_InstallerShell> with WindowListener {
     if (_launchAfterInstall) {
       final exe = p.join(_installedDir, 'JiaHaoClash.exe');
       if (await File(exe).exists()) {
-        await Process.start(
-          exe,
-          const [],
-          workingDirectory: _installedDir,
-          mode: ProcessStartMode.detached,
-        );
+        try {
+          await Process.start(
+            exe,
+            const [],
+            workingDirectory: _installedDir,
+            mode: ProcessStartMode.detached,
+          );
+        } catch (error) {
+          _writeLog('launch after install failed: $error');
+        }
       }
     }
     exit(0);
@@ -453,11 +641,19 @@ class _InstallerShellState extends State<_InstallerShell> with WindowListener {
                       key: const ValueKey('setup'),
                       pathController: _pathController,
                       pathError: _pathError,
+                      existingInstall: _existingInstall,
+                      pickingDirectory: _pickingDirectory,
                       desktopShortcut: _desktopShortcut,
                       onDesktopShortcutChanged: (value) {
                         setState(() => _desktopShortcut = value);
                       },
+                      onBrowse: () => unawaited(_pickDirectory()),
+                      onPathChanged: (_) {
+                        _pathEdited = true;
+                        setState(() => _pathError = null);
+                      },
                       onResetPath: () {
+                        _pathEdited = true;
                         _pathController.text = _defaultInstallDir();
                         setState(() => _pathError = null);
                       },
@@ -483,6 +679,7 @@ class _InstallerShellState extends State<_InstallerShell> with WindowListener {
                       message: _error ?? '安装过程中出现未知错误。',
                       onRetry: _retry,
                       onClose: () => unawaited(_closeWindow()),
+                      onOpenLog: () => unawaited(_openLog()),
                     ),
                   },
                 ),
@@ -597,7 +794,11 @@ class _TitleBar extends StatelessWidget {
                 style: AppTextStyle.callout.of(context, emphasized: true),
               ),
               const SizedBox(width: 8),
-              _Tag(label: 'v$_appVersion'),
+              const _Tag(label: 'v$_appVersion'),
+              if (_isTestBuild) ...[
+                const SizedBox(width: 6),
+                const _Tag(label: '测试版'),
+              ],
               const Spacer(),
               IconButton(
                 onPressed: busy ? null : onMinimize,
@@ -671,8 +872,12 @@ class _SetupView extends StatelessWidget {
     super.key,
     required this.pathController,
     required this.pathError,
+    required this.existingInstall,
+    required this.pickingDirectory,
     required this.desktopShortcut,
     required this.onDesktopShortcutChanged,
+    required this.onBrowse,
+    required this.onPathChanged,
     required this.onResetPath,
     required this.onInstall,
     required this.onCancel,
@@ -680,8 +885,12 @@ class _SetupView extends StatelessWidget {
 
   final TextEditingController pathController;
   final String? pathError;
+  final _ExistingInstall? existingInstall;
+  final bool pickingDirectory;
   final bool desktopShortcut;
   final ValueChanged<bool> onDesktopShortcutChanged;
+  final VoidCallback onBrowse;
+  final ValueChanged<String> onPathChanged;
   final VoidCallback onResetPath;
   final VoidCallback onInstall;
   final VoidCallback onCancel;
@@ -689,6 +898,18 @@ class _SetupView extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final scheme = context.colorScheme;
+    final existing = existingInstall;
+    final currentDir = _normalizeInstallDir(pathController.text);
+    final upgrading =
+        existing != null && _sameInstallDir(existing.path, currentDir);
+    final existingVersion = upgrading ? existing.version : '';
+    final sameVersion = upgrading && existingVersion == _appVersion;
+    final actionLabel = upgrading ? (sameVersion ? '重新安装' : '升级安装') : '开始安装';
+    final locationSubtitle = upgrading
+        ? (existingVersion.isEmpty
+              ? '检测到已安装的嘉豪Clash，继续安装将覆盖原文件并保留配置。'
+              : '检测到已安装版本 v$existingVersion，继续安装将覆盖原文件并保留配置。')
+        : '默认安装到当前用户目录，无需管理员权限。';
     return Padding(
       padding: const EdgeInsets.fromLTRB(38, 8, 38, 28),
       child: Row(
@@ -715,39 +936,67 @@ class _SetupView extends StatelessWidget {
                 const SizedBox(height: 22),
                 _SectionCard(
                   title: '安装位置',
-                  subtitle: '默认安装到当前用户目录，无需管理员权限。',
+                  subtitle: locationSubtitle,
+                  trailing: upgrading
+                      ? _Tag(label: sameVersion ? '重新安装' : '覆盖升级')
+                      : null,
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
-                      DecoratedBox(
-                        decoration: ShapeDecoration(
-                          color: scheme.surfaceContainerLowest.withValues(
-                            alpha: 0.72,
+                      Row(
+                        children: [
+                          Expanded(
+                            child: DecoratedBox(
+                              decoration: ShapeDecoration(
+                                color: scheme.surfaceContainerLowest.withValues(
+                                  alpha: 0.72,
+                                ),
+                                shape: AppShape.lg.copyWith(
+                                  side: BorderSide(
+                                    color: pathError == null
+                                        ? scheme.outlineVariant.withValues(
+                                            alpha: 0.65,
+                                          )
+                                        : scheme.error,
+                                  ),
+                                ),
+                              ),
+                              child: Padding(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 14,
+                                  vertical: 14,
+                                ),
+                                child: TextField(
+                                  controller: pathController,
+                                  style: AppTextStyle.callout.of(context),
+                                  decoration: const InputDecoration.collapsed(
+                                    hintText: '输入安装路径',
+                                  ),
+                                  onChanged: onPathChanged,
+                                  onSubmitted: (_) => onInstall(),
+                                ),
+                              ),
+                            ),
                           ),
-                          shape: AppShape.lg.copyWith(
-                            side: BorderSide(
-                              color: pathError == null
-                                  ? scheme.outlineVariant.withValues(
-                                      alpha: 0.65,
+                          const SizedBox(width: 10),
+                          SizedBox(
+                            height: 50,
+                            child: OutlinedButton.icon(
+                              onPressed: pickingDirectory ? null : onBrowse,
+                              style: const ButtonStyle(
+                                minimumSize: Size(0, 50),
+                                padding: EdgeInsets.symmetric(horizontal: 14),
+                              ),
+                              icon: pickingDirectory
+                                  ? ActivityIndicator(
+                                      size: 16,
+                                      color: scheme.primary,
                                     )
-                                  : scheme.error,
+                                  : const GlyphIcon(AppGlyphs.picker, size: 18),
+                              label: Text(pickingDirectory ? '选择中…' : '浏览…'),
                             ),
                           ),
-                        ),
-                        child: Padding(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 14,
-                            vertical: 14,
-                          ),
-                          child: TextField(
-                            controller: pathController,
-                            style: AppTextStyle.callout.of(context),
-                            decoration: const InputDecoration.collapsed(
-                              hintText: '输入安装路径',
-                            ),
-                            onSubmitted: (_) => onInstall(),
-                          ),
-                        ),
+                        ],
                       ),
                       if (pathError != null) ...[
                         const SizedBox(height: 8),
@@ -763,7 +1012,7 @@ class _SetupView extends StatelessWidget {
                         children: [
                           Expanded(
                             child: Text(
-                              '可输入任意可写文件夹路径。',
+                              '点击「浏览…」选择文件夹，也可以直接输入路径。',
                               style: AppTextStyle.caption1
                                   .of(context)
                                   .copyWith(color: scheme.onSurfaceVariant),
@@ -808,7 +1057,7 @@ class _SetupView extends StatelessWidget {
                     FilledButton.icon(
                       onPressed: onInstall,
                       icon: const GlyphIcon(AppGlyphs.cloudDownload, size: 20),
-                      label: const Text('开始安装'),
+                      label: Text(actionLabel),
                     ),
                   ],
                 ),
@@ -842,7 +1091,7 @@ class _HeroPanel extends StatelessWidget {
           spacing: 8,
           runSpacing: 8,
           children: const [
-            _Pill(label: 'Windows 桌面版'),
+            _Pill(label: _isTestBuild ? 'Windows 测试版' : 'Windows 桌面版'),
             _Tag(label: 'v$_appVersion'),
           ],
         ),
@@ -951,11 +1200,13 @@ class _SectionCard extends StatelessWidget {
     required this.title,
     required this.subtitle,
     required this.child,
+    this.trailing,
   });
 
   final String title;
   final String subtitle;
   final Widget child;
+  final Widget? trailing;
 
   @override
   Widget build(BuildContext context) {
@@ -968,9 +1219,16 @@ class _SectionCard extends StatelessWidget {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            Text(
-              title,
-              style: AppTextStyle.headline.of(context, emphasized: true),
+            Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    title,
+                    style: AppTextStyle.headline.of(context, emphasized: true),
+                  ),
+                ),
+                ?trailing,
+              ],
             ),
             const SizedBox(height: 4),
             Text(
@@ -1276,11 +1534,13 @@ class _ErrorView extends StatelessWidget {
     required this.message,
     required this.onRetry,
     required this.onClose,
+    required this.onOpenLog,
   });
 
   final String message;
   final VoidCallback onRetry;
   final VoidCallback onClose;
+  final VoidCallback onOpenLog;
 
   @override
   Widget build(BuildContext context) {
@@ -1320,12 +1580,22 @@ class _ErrorView extends StatelessWidget {
                   .of(context)
                   .copyWith(color: scheme.onSurfaceVariant, height: 1.5),
             ),
+            const SizedBox(height: 12),
+            Text(
+              '日志：${p.join(Directory.systemTemp.path, _installLogName)}',
+              textAlign: TextAlign.center,
+              style: AppTextStyle.caption1
+                  .of(context)
+                  .copyWith(color: scheme.onSurfaceVariant),
+            ),
             const SizedBox(height: 24),
             Row(
               mainAxisAlignment: MainAxisAlignment.center,
               children: [
+                OutlinedButton(onPressed: onOpenLog, child: const Text('打开日志')),
+                const SizedBox(width: 10),
                 OutlinedButton(onPressed: onClose, child: const Text('关闭')),
-                const SizedBox(width: 12),
+                const SizedBox(width: 10),
                 FilledButton(onPressed: onRetry, child: const Text('重试')),
               ],
             ),
