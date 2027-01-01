@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:fl_clash/common/common.dart';
+import 'package:fl_clash/common/preferences.dart';
 import 'package:fl_clash/core/api/dto.dart';
 import 'package:fl_clash/core/api/errors.dart';
 import 'package:fl_clash/host/app_update.dart';
@@ -18,6 +19,7 @@ import 'package:prism_ui/common_button.dart';
 
 import '../helpers/host.dart';
 import '../helpers/host_scaffold.dart';
+import '../helpers/preferences.dart';
 import '../helpers/test_app.dart';
 
 const _runningVersion = '0.8.95';
@@ -121,7 +123,8 @@ void main() {
   late Future<bool> Function(Uri) launch;
   late List<Uri> launched;
 
-  setUp(() {
+  setUp(() async {
+    await mockPreferences();
     launch = launchReleasePage;
     launched = [];
     launchReleasePage = (uri) async {
@@ -188,7 +191,8 @@ void main() {
     await tapCancel(tester);
     await shown;
 
-    expect(container.read(appSettingProvider).autoCheckUpdate, isFalse);
+    expect(container.read(appSettingProvider).autoCheckUpdate, isTrue);
+    expect(preferences.dismissedUpdateTag, 'v0.8.96');
   });
 
   hostWidgets('on a remote, the automatic prompt opens on its confirm action', (

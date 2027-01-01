@@ -13,12 +13,18 @@ import 'package:shared_preferences_platform_interface/shared_preferences_platfor
 class Preferences {
   static Preferences? _instance;
   var _store = ResolveOnce(_open);
+  String? _dismissedUpdateTag;
 
   Preferences._internal();
 
   static Future<SharedPreferences?> _open() async {
     try {
-      return await SharedPreferences.getInstance();
+      final opened = await SharedPreferences.getInstance();
+      final tag = opened.getString(dismissedUpdateTagKey);
+      Preferences._instance?._dismissedUpdateTag = tag == null || tag.isEmpty
+          ? null
+          : tag;
+      return opened;
     } catch (_) {
       return null;
     }
@@ -26,9 +32,13 @@ class Preferences {
 
   @visibleForTesting
   Future<void> rebind() async {
+    _dismissedUpdateTag = null;
     _store = ResolveOnce(_open);
     await _store.value;
   }
+
+  /// The release the person asked not to be reminded of again.
+  String? get dismissedUpdateTag => _dismissedUpdateTag;
 
   factory Preferences() {
     _instance ??= Preferences._internal();
@@ -87,7 +97,7 @@ class Preferences {
     try {
       final sharedPreferencesIns = await _store.value;
       final tag = sharedPreferencesIns?.getString(dismissedUpdateTagKey);
-      return tag == null || tag.isEmpty ? null : tag;
+      return _dismissedUpdateTag = tag == null || tag.isEmpty ? null : tag;
     } catch (e) {
       commonPrint.log(
         'getDismissedUpdateTag error ${e.toString()}',
@@ -98,12 +108,14 @@ class Preferences {
   }
 
   Future<void> setDismissedUpdateTag(String tag) async {
+    _dismissedUpdateTag = tag;
     final sharedPreferencesIns = await _store.value;
     await sharedPreferencesIns?.setString(dismissedUpdateTagKey, tag);
   }
 
   /// Also clears a store that cannot be read.
   Future<void> clearPreferences() async {
+    _dismissedUpdateTag = null;
     final opened = await _store.value;
     final clear =
         opened?.clear ?? SharedPreferencesStorePlatform.instance.clear;

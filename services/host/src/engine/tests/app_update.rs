@@ -57,7 +57,7 @@ fn file(name: &str) -> String {
     format!("releases/download/{TAG}/{name}")
 }
 
-const SUMS: &str = "releases/download/v1.2.3/JiaHaoClash-1.2.3-SHA256SUMS";
+const SUMS: &str = "releases/download/v1.2.3/JiaHaoClash-1.2.3-SHA256SUMS.txt";
 const LATEST: &str = "releases/latest";
 
 impl Site {

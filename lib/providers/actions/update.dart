@@ -12,8 +12,6 @@ class UpdateAction extends _$UpdateAction {
   /// Whether the person asked for the check under way; null without one.
   bool? _askedByUser;
   bool _isAsking = false;
-  String? _dismissedTag;
-  bool _dismissedTagLoaded = false;
 
   @protected
   PermissionsApi? get permissions => systemPermissions;
@@ -76,8 +74,7 @@ class UpdateAction extends _$UpdateAction {
           tag: tag,
           notes: notes,
         );
-        await _loadDismissedTag();
-        if (!user && tag == _dismissedTag) {
+        if (!user && tag == preferences.dismissedUpdateTag) {
           return UpdateCheckOutcome.settled;
         }
         await _prompt(tag, notes, user: user);
@@ -157,21 +154,7 @@ class UpdateAction extends _$UpdateAction {
     }
   }
 
-  Future<void> _loadDismissedTag() async {
-    if (_dismissedTagLoaded) {
-      return;
-    }
-    _dismissedTagLoaded = true;
-    try {
-      _dismissedTag = await preferences.getDismissedUpdateTag();
-    } catch (_) {
-      _dismissedTag = null;
-    }
-  }
-
   Future<void> _rememberDismissedTag(String tag) async {
-    _dismissedTag = tag;
-    _dismissedTagLoaded = true;
     try {
       await preferences.setDismissedUpdateTag(tag);
     } catch (_) {}

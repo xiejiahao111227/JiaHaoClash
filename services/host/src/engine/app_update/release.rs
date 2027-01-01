@@ -314,7 +314,7 @@ fn file_version(tag: &str) -> Option<String> {
 }
 
 pub(super) fn sums_name(tag: &str) -> Option<String> {
-    Some(format!("JiaHaoClash-{}-SHA256SUMS", file_version(tag)?))
+    Some(format!("JiaHaoClash-{}-SHA256SUMS.txt", file_version(tag)?))
 }
 
 /// The file an app replaces itself with, `arch` being as Rust names it.
