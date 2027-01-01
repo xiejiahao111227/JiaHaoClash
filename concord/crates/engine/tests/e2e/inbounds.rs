@@ -192,6 +192,44 @@ async fn a_listener_routes_by_its_proxy_and_by_its_name() {
     rig.engine.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_client_from_before_a_listener_changed_its_route_opens_no_more_flows_by_the_old_one() {
+    let (first, second) = (http_tiny_origin().await, http_tiny_origin().await);
+    let (upstream, seen) = upstream_socks().await;
+    let get = |to: SocketAddr| {
+        format!("GET http://{to}/ HTTP/1.1\r\nHost: {to}\r\nProxy-Connection: keep-alive\r\n\r\n")
+    };
+    for (old, new) in [
+        ("proxy: up", "proxy: DIRECT"),
+        ("rule: by-up", "rule: by-none"),
+    ] {
+        let side = port_to_bind_later();
+        let profile = |route: &str| {
+            format!(
+                "proxies:\n  - {{name: up, type: socks5, server: 127.0.0.1, port: {upstream}}}\nlisteners:\n  - {{name: side, type: http, listen: 127.0.0.1, port: {side}, {route}}}\nsub-rules:\n  by-up:\n    - MATCH,up\n  by-none:\n    - MATCH,DIRECT\nrules:\n  - MATCH,DIRECT\n"
+            )
+        };
+        lock(&seen).clear();
+        let rig = Rig::new();
+        rig.apply(&profile(old)).await.unwrap();
+        rig.engine.start_listeners().await;
+        let mut client = TcpStream::connect((Ipv4Addr::LOCALHOST, side))
+            .await
+            .unwrap();
+        client.write_all(get(first).as_bytes()).await.unwrap();
+        read_http_head_and_body(&mut client).await;
+        assert_eq!(*lock(&seen), [first.to_string()]);
+
+        rig.apply(&profile(new)).await.unwrap();
+        let _ = client.write_all(get(second).as_bytes()).await;
+        let mut rest = Vec::new();
+        let ended = timeout(Duration::from_secs(2), client.read_to_end(&mut rest)).await;
+        assert_eq!(*lock(&seen), [first.to_string()], "{old} still routes");
+        assert!(ended.is_ok() && rest.is_empty(), "{old} is still served");
+        rig.engine.shutdown().await;
+    }
+}
+
 const UUID: &str = "b831381d-6324-4d53-ad4f-8cda48b30811";
 const VLESS_X25519_PRIVATE: &str = "dwdtCnMYpX08FsFyUbJmRd9ML4frwJkqsXf7pR25LCo";
 const VLESS_X25519_PUBLIC: &str = "hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo";
@@ -319,6 +357,33 @@ fn protocol_cases(port: u16) -> Vec<(String, String, Option<&'static str>)> {
         format!("{{name: out, type: vless, server: 127.0.0.1, port: {port}, uuid: {UUID}, flow: xtls-rprx-vision, tls: true, skip-cert-verify: true, udp: true}}"),
         Some("erin"),
     ));
+    for (version, network, quic) in [
+        (1, "tcp", false),
+        (2, "tcp", false),
+        (1, "udp", true),
+        (2, "tcp, udp", true),
+    ] {
+        cases.push((
+            format!(
+                "{{name: in, type: naive, listen: 127.0.0.1, port: {port}, network: [{network}], users: [{{username: alice, password: secret}}], certificate: {:?}, private-key: {:?}}}",
+                made.cert.pem(),
+                made.signing_key.serialize_pem()
+            ),
+            format!("{{name: out, type: naive, server: 127.0.0.1, port: {port}, username: alice, password: secret, sni: localhost, skip-cert-verify: true, udp-over-tcp: true, udp-over-tcp-version: {version}, quic: {quic}}}"),
+            Some("alice"),
+        ));
+    }
+    for (network, quic) in [("tcp", false), ("udp", true)] {
+        cases.push((
+            format!(
+                "{{name: in, type: trusttunnel, listen: 127.0.0.1, port: {port}, network: [{network}], users: [{{username: alice, password: secret}}], certificate: {:?}, private-key: {:?}}}",
+                made.cert.pem(),
+                made.signing_key.serialize_pem()
+            ),
+            format!("{{name: out, type: trusttunnel, server: 127.0.0.1, port: {port}, username: alice, password: secret, sni: localhost, skip-cert-verify: true, udp: true, quic: {quic}, health-check: true}}"),
+            Some("alice"),
+        ));
+    }
     for method in ["AEAD_AES_128_GCM", "AES-256-GCM", "CHACHA20"] {
         cases.push((
             format!(
@@ -392,10 +457,105 @@ async fn protocol_listeners_serve_concord_clients_over_tcp_and_udp() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_client_of_each_protocol_outlives_a_reload_and_ends_once_its_listener_changes() {
+    let (tcp, udp) = (tcp_echo().await, udp_echo().await);
+    let mut covered = std::collections::HashSet::new();
+    let port = port_to_bind_later();
+    let shadowquic = (
+        format!(
+            "{{name: in, type: shadowquic, listen: 127.0.0.1, port: {port}, users: [{{username: u, password: p}}], alpn: [h3], jls-upstream: {{addr: '127.0.0.1:1', sni: sq.test}}}}"
+        ),
+        format!(
+            "{{name: out, type: shadowquic, server: 127.0.0.1, port: {port}, username: u, password: p, sni: sq.test, alpn: [h3], udp: true}}"
+        ),
+        None,
+    );
+    for (listener, client, _) in protocol_cases(port).into_iter().chain([shadowquic]) {
+        let kind = listener.split(',').nth(1).unwrap().to_owned();
+        let over_udp = ["network: [udp]", "transport: UDP"].map(|udp| listener.contains(udp));
+        if covered.insert((kind, over_udp)) {
+            let case = ends_with_its_listener(&listener, &client, tcp, udp);
+            let limit = Duration::from_secs(30);
+            timeout(limit, case)
+                .await
+                .unwrap_or_else(|_| panic!("{listener}: timed out"));
+        }
+    }
+}
+
+async fn ends_with_its_listener(listener: &str, client: &str, tcp: SocketAddr, udp: SocketAddr) {
+    let (server, dialer) = (Rig::new(), Rig::new());
+    let served = |listener: &str| format!("listeners:\n  - {listener}\nrules:\n  - MATCH,DIRECT\n");
+    server.apply(&served(listener)).await.unwrap();
+    server.engine.start_listeners().await;
+    dialer
+        .apply(&format!("proxies:\n  - {client}\nrules:\n  - MATCH,out\n"))
+        .await
+        .unwrap();
+    dialer.engine.start_listeners().await;
+    let mut stream = socks_connect(dialer.mixed, tcp).await.unwrap();
+    round_trip(&mut stream).await;
+    let session = associate(dialer.mixed).await;
+    assert!(session.echoes(udp).await, "{listener}: no UDP echo");
+
+    server.apply(&served(listener)).await.unwrap();
+    round_trip(&mut stream).await;
+    assert!(session.echoes(udp).await, "{listener}: a reload cut it off");
+
+    let changed = listener.replacen("name: in,", "name: in, proxy: DIRECT,", 1);
+    server.apply(&served(&changed)).await.unwrap();
+    // An idle client over UDP hears that its session is gone only as it sends.
+    let _ = stream.write_all(b"ping").await;
+    let ended = timeout(PATIENCE, stream.read(&mut [0])).await;
+    assert!(matches!(ended, Ok(Ok(0) | Err(_))), "{listener}: {ended:?}");
+    // Shadowsocks' own UDP stays in the NAT until it idles out.
+    let plain_udp = listener.contains("type: shadowsocks");
+    let left = || {
+        let records = server.engine.connections();
+        let left = records.iter().filter(|record| {
+            &*record.meta.inbound.name == "in"
+                && !(plain_udp && record.meta.network == concord_common::Network::Udp)
+        });
+        left.count()
+    };
+    assert!(eventually(|| left() == 0).await, "{listener}: flows remain");
+    dialer.engine.shutdown().await;
+    server.engine.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_client_outlives_a_stop_until_the_users_it_came_in_by_change() {
+    const USERS: &str = "authentication: ['u:p']\nrules:\n  - MATCH,DIRECT\n";
+    let echo = tcp_echo().await;
+    for stopped_as_they_change in [false, true] {
+        let rig = Rig::new();
+        rig.apply("rules:\n  - MATCH,DIRECT\n").await.unwrap();
+        rig.engine.start_listeners().await;
+        let mut client = socks_connect(rig.mixed, echo).await.unwrap();
+        rig.engine.stop_listeners().await;
+        round_trip(&mut client).await;
+        rig.engine.start_listeners().await;
+        round_trip(&mut client).await;
+        if stopped_as_they_change {
+            rig.engine.stop_listeners().await;
+        }
+        rig.apply(USERS).await.unwrap();
+        if stopped_as_they_change {
+            rig.engine.start_listeners().await;
+        }
+        let ended = timeout(PATIENCE, client.read(&mut [0])).await;
+        assert!(matches!(ended, Ok(Ok(0) | Err(_))), "{ended:?}");
+        rig.engine.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn shadow_tls_listeners_serve_concord_clients_past_a_real_handshake() {
     let tcp = tcp_echo().await;
     let udp = udp_echo().await;
-    let (decoy, _, _) = tls13_echo().await;
+    let (decoy, _, _) = tls13_echo(2).await;
+    // A v2 client reads a ticket that comes after its handshake as data.
+    let (ticketless, _, _) = tls13_echo(0).await;
     let port = port_to_bind_later();
     let handshake = format!("handshake: {{dest: '{decoy}', proxy: DIRECT}}");
     let v3 = format!(
@@ -424,7 +584,7 @@ async fn shadow_tls_listeners_serve_concord_clients_past_a_real_handshake() {
         ),
         (
             format!(
-                "{{name: in, type: vmess, listen: 127.0.0.1, port: {port}, ws-path: /ws, users: [{{uuid: {UUID}, alterId: 0}}], shadow-tls: {{enable: true, version: 2, password: pw, {handshake}}}}}"
+                "{{name: in, type: vmess, listen: 127.0.0.1, port: {port}, ws-path: /ws, users: [{{uuid: {UUID}, alterId: 0}}], shadow-tls: {{enable: true, version: 2, password: pw, handshake: {{dest: '{ticketless}', proxy: DIRECT}}}}}}"
             ),
             format!(
                 "{{name: out, type: vmess, server: 127.0.0.1, port: {port}, uuid: {UUID}, alterId: 0, cipher: auto, udp: true, tls: true, {decoy_tls}, network: ws, ws-opts: {{path: /ws}}, shadow-tls-opts: {{password: pw, version: 2}}}}"
@@ -467,7 +627,7 @@ async fn a_shadow_tls_handshake_that_comes_back_to_its_listener_goes_no_further(
     rig.engine.shutdown().await;
 }
 
-fn client_hello(sni: &str) -> Vec<u8> {
+pub(super) fn client_hello(sni: &str) -> Vec<u8> {
     let name = sni.as_bytes();
     let u16_of = |n: usize| u16::try_from(n).unwrap().to_be_bytes();
     let mut extension = vec![0, 0];
@@ -517,8 +677,11 @@ async fn serves_in_a_profile(
     .await
     .unwrap_or_else(|err| panic!("{listener}: {err:?}"));
     rig.engine.start_listeners().await;
+    assert_eq!(rig.engine.faults(), [], "{listener}: did not start");
 
-    let mut stream = socks_connect(rig.mixed, tcp).await.unwrap();
+    let mut stream = socks_connect(rig.mixed, tcp)
+        .await
+        .unwrap_or_else(|err| panic!("{listener}: {err}\n{}", flows(&rig)));
     round_trip(&mut stream).await;
     let session = associate(rig.mixed).await;
     assert!(session.echoes(udp).await, "{listener}: no UDP echo");
@@ -540,6 +703,43 @@ async fn serves_in_a_profile(
         }),
         "{listener}: wrong user"
     );
+    rig.engine.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_served_udp_flow_ends_with_the_stream_that_carried_it_and_no_other_does() {
+    let udp = udp_echo().await;
+    let port = port_to_bind_later();
+    let rig = Rig::new();
+    rig.apply(&format!(
+        "proxies:\n  - {{name: out, type: vless, server: 127.0.0.1, port: {port}, uuid: {UUID}, udp: true}}\nlisteners:\n  - {{name: in, type: vless, listen: 127.0.0.1, port: {port}, allow-insecure: true, users: [{{username: u, uuid: {UUID}}}]}}\nrules:\n  - IN-NAME,in,DIRECT\n  - MATCH,out\n"
+    ))
+    .await
+    .unwrap();
+    rig.engine.start_listeners().await;
+    let served = || {
+        let records = rig.engine.connections();
+        let served = records
+            .iter()
+            .filter(|record| &*record.meta.inbound.name == "in");
+        served.count()
+    };
+    let (ending, staying) = (associate(rig.mixed).await, associate(rig.mixed).await);
+    for client in [&ending, &staying] {
+        assert!(client.echoes(udp).await, "no echo\n{}", flows(&rig));
+    }
+    assert_eq!(served(), 2);
+
+    drop(ending);
+    timeout(Duration::from_secs(5), async {
+        while served() != 1 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the ended stream's UDP flow stayed open");
+    assert!(staying.echoes(udp).await, "the other stream's flow ended");
+    assert_eq!(served(), 1);
     rig.engine.shutdown().await;
 }
 
@@ -630,20 +830,23 @@ fn flows(rig: &Rig) -> String {
 }
 
 /// A TLS 1.3 echo server, so that a Vision flow to it hands both directions to the socket,
-/// and the records it read and wrote.
-async fn tls13_echo() -> (
+/// and the records it read and wrote. It sends `tickets` once a client's handshake is done.
+async fn tls13_echo(
+    tickets: usize,
+) -> (
     SocketAddr,
     rustls_pki_types::CertificateDer<'static>,
     concord_test_support::tap::Seen,
 ) {
     let made = rcgen::generate_simple_self_signed(vec!["inner.test".to_owned()]).unwrap();
     let key = rustls_pki_types::PrivateKeyDer::try_from(made.signing_key.serialize_der()).unwrap();
-    let config = tokio_rustls::rustls::ServerConfig::builder_with_protocol_versions(&[
+    let mut config = tokio_rustls::rustls::ServerConfig::builder_with_protocol_versions(&[
         &tokio_rustls::rustls::version::TLS13,
     ])
     .with_no_client_auth()
     .with_single_cert(vec![made.cert.der().clone()], key)
     .unwrap();
+    config.send_tls13_tickets = tickets;
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -668,7 +871,7 @@ async fn tls13_echo() -> (
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_vision_listener_carries_an_inner_tls13_connection_both_ways() {
-    let (echo, inner, echoed) = tls13_echo().await;
+    let (echo, inner, echoed) = tls13_echo(2).await;
     let port = port_to_bind_later();
     let (relay, outer) =
         concord_test_support::tap::tap(SocketAddr::from((Ipv4Addr::LOCALHOST, port))).await;
@@ -1439,7 +1642,7 @@ async fn jls_listeners_serve_concord_clients_and_fall_back_strangers() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn vless_decryption_vision_direct_and_restart_ticket_recovery() {
-    let (echo, inner, echoed) = tls13_echo().await;
+    let (echo, inner, echoed) = tls13_echo(2).await;
     let tcp = tcp_echo().await;
     let port = port_to_bind_later();
     let (relay, outer) =

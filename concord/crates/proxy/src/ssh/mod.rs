@@ -11,8 +11,9 @@ use std::task::{Context, Poll, ready};
 use async_trait::async_trait;
 use base64::Engine;
 use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
+use concord_common::session_slot::SessionSlot;
 use concord_common::{
-    Address, BoxStream, CoreError, DialCx, Outbound, OutboundInfo, OutboundKind, PacketSession,
+    Address, BoxStream, CoreError, DialCx, IdleConnections, Outbound, OutboundInfo, PacketSession,
     Tasks,
 };
 use concord_config::proxy::{ProxyDef, SshOpts};
@@ -27,11 +28,11 @@ use russh::keys::{
 use russh::{Preferred, SshId};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::oneshot;
+use tokio::time::timeout_at;
 
 use self::rsa_key::{RsaSigner, Sign};
 use crate::ctx::{BuildCtx, BuildError};
 use crate::node::Link;
-use crate::session_slot::SessionSlot;
 
 enum Key {
     Plain(Arc<PrivateKey>),
@@ -79,7 +80,7 @@ struct Ssh {
     key: Option<Key>,
     host_keys: Vec<Vec<u8>>,
     config: Arc<client::Config>,
-    session: SessionSlot<Handle<HostKeys>>,
+    session: Arc<SessionSlot<Handle<HostKeys>>>,
     tasks: Tasks,
 }
 
@@ -252,22 +253,41 @@ impl Outbound for Ssh {
 
     async fn connect(&self, cx: &DialCx<'_>, dst: &Address) -> io::Result<BoxStream> {
         let handle = self.handle(cx).await?;
+        let asked = handle.clone();
         let host = match dst {
             Address::Domain(host, _) => host.to_string(),
             Address::Socket(addr) => addr.ip().to_string(),
         };
-        let channel = handle
-            .channel_open_direct_tcpip(host, u32::from(dst.port()), "127.0.0.1", 0)
-            .await
-            .map_err(|err| match err {
-                russh::Error::ChannelOpenFailure(russh::ChannelOpenFailure::ConnectFailed) => {
-                    CoreError::TargetRefused(format!("ssh: {err}")).into()
-                }
-                err => io::Error::other(format!("ssh: {err}")),
-            })?;
-        Ok(Box::new(Forwarded {
-            stream: channel.into_stream(),
-        }))
+        let port = u32::from(dst.port());
+        let open = async move {
+            let channel = handle
+                .channel_open_direct_tcpip(host, port, "127.0.0.1", 0)
+                .await
+                .map_err(|err| match err {
+                    russh::Error::ChannelOpenFailure(russh::ChannelOpenFailure::ConnectFailed) => {
+                        CoreError::TargetRefused(format!("ssh: {err}")).into()
+                    }
+                    err => io::Error::other(format!("ssh: {err}")),
+                })?;
+            Ok(Forwarded {
+                stream: channel.into_stream(),
+                _session: handle,
+            })
+        };
+        let Some(deadline) = cx.deadline else {
+            return Ok(Box::new(open.await?));
+        };
+        // Outlives a caller that gives up first, as a delay test does just before the deadline.
+        let session = self.session.clone();
+        let opening = self.tasks.spawn_returning(async move {
+            let opened = timeout_at(deadline, open).await;
+            opened.unwrap_or_else(|elapsed| {
+                session.forget(&asked);
+                Err(io::Error::from(elapsed))
+            })
+        });
+        let opened = opening.await.map_err(io::Error::other)?;
+        Ok(Box::new(opened.ok_or(io::ErrorKind::BrokenPipe)??))
     }
 
     async fn associate(
@@ -281,10 +301,15 @@ impl Outbound for Ssh {
     fn reset_sessions(&self) {
         self.session.reset();
     }
+
+    fn idle(&self) -> Option<&dyn IdleConnections> {
+        Some(&*self.session)
+    }
 }
 
 struct Forwarded<S> {
     stream: S,
+    _session: Arc<Handle<HostKeys>>,
 }
 
 impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for Forwarded<S> {
@@ -331,9 +356,8 @@ fn load_key(opts: &SshOpts, ctx: &BuildCtx) -> Result<Key, BuildError> {
         opts.private_key.clone()
     } else {
         let bytes = ctx.read_file("ssh private-key", &opts.private_key)?;
-        String::from_utf8(bytes).map_err(|err| {
-            BuildError::invalid(format!("ssh private-key {}: {err}", opts.private_key))
-        })?
+        String::from_utf8(bytes)
+            .map_err(|_| BuildError::invalid("ssh private-key: the file is not text"))?
     };
     let passphrase =
         (!opts.private_key_passphrase.is_empty()).then_some(opts.private_key_passphrase.as_str());
@@ -419,7 +443,7 @@ fn host_keys(opts: &SshOpts) -> Result<Vec<Vec<u8>>, BuildError> {
             let invalid = || BuildError::invalid("parse host key: not an OpenSSH public key");
             let key = parse_authorized_key(text).ok_or_else(invalid)?;
             if key.algorithm().is_rsa() {
-                return Err(BuildError::unsupported(
+                return Err(BuildError::unavailable(
                     "ssh RSA host keys are not implemented yet",
                 ));
             }
@@ -445,9 +469,9 @@ fn algorithms(names: &[String]) -> Result<Vec<Algorithm>, BuildError> {
     }
     if kept.is_empty() {
         return Err(if saw_rsa {
-            BuildError::unsupported("ssh RSA host keys are not implemented yet")
+            BuildError::unavailable("ssh RSA host keys are not implemented yet")
         } else {
-            BuildError::invalid("ssh: no supported host key algorithms")
+            BuildError::unavailable("ssh: no supported host key algorithms")
         });
     }
     Ok(kept)
@@ -539,16 +563,14 @@ pub(crate) fn build(
     };
     let link = Link::plain(def, &opts.server, opts.port, &ctx.tasks);
     Ok(Arc::new(Ssh {
-        info: link
-            .egress
-            .info(OutboundKind::Ssh, &opts.server, opts.port, false),
+        info: link.egress.info(def, &opts.server, opts.port),
         link,
         username: opts.username.clone(),
         password: opts.password.clone(),
         key,
         host_keys: host_keys(opts)?,
         config: Arc::new(config),
-        session: SessionSlot::default(),
+        session: Arc::default(),
         tasks: ctx.tasks.clone(),
     }))
 }

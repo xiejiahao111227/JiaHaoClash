@@ -25,12 +25,15 @@ pub enum InboundKind {
     AnyTls,
     Mieru,
     ShadowQuic,
+    Naive,
+    TrustTunnel,
+    Masque,
     Tunnel,
     Tailscale,
 }
 
 impl InboundKind {
-    pub const ALL: [InboundKind; 21] = [
+    pub const ALL: [InboundKind; 24] = [
         InboundKind::Http,
         InboundKind::Https,
         InboundKind::Socks4,
@@ -50,6 +53,9 @@ impl InboundKind {
         InboundKind::AnyTls,
         InboundKind::Mieru,
         InboundKind::ShadowQuic,
+        InboundKind::Naive,
+        InboundKind::TrustTunnel,
+        InboundKind::Masque,
         InboundKind::Tunnel,
         InboundKind::Tailscale,
     ];
@@ -76,6 +82,9 @@ impl InboundKind {
             InboundKind::AnyTls => "AnyTLS",
             InboundKind::Mieru => "Mieru",
             InboundKind::ShadowQuic => "ShadowQuic",
+            InboundKind::Naive => "Naive",
+            InboundKind::TrustTunnel => "TrustTunnel",
+            InboundKind::Masque => "Masque",
             InboundKind::Tunnel => "Tunnel",
             InboundKind::Tailscale => "Tailscale",
         }
@@ -103,6 +112,9 @@ impl InboundKind {
             InboundKind::AnyTls => "ANYTLS",
             InboundKind::Mieru => "MIERU",
             InboundKind::ShadowQuic => "SHADOWQUIC",
+            InboundKind::Naive => "NAIVE",
+            InboundKind::TrustTunnel => "TRUSTTUNNEL",
+            InboundKind::Masque => "MASQUE",
             InboundKind::Tunnel => "TUNNEL",
             InboundKind::Tailscale => "TAILSCALE",
         }
@@ -122,6 +134,8 @@ pub struct InboundInfo {
     pub kind: InboundKind,
     pub name: Arc<str>,
     pub addr: Option<SocketAddr>,
+    /// Where the client sent this flow, when `addr` shows another address.
+    pub arrived: Option<SocketAddr>,
     pub user: Option<Arc<str>>,
     /// The host's own request, as its credential on a proxy listener proved.
     pub host: bool,
@@ -138,6 +152,7 @@ impl InboundInfo {
             kind,
             name: Arc::from(""),
             addr: None,
+            arrived: None,
             user: None,
             host: false,
             user_agent: None,
@@ -218,7 +233,10 @@ impl FlowMeta {
             | InboundKind::AnyTls
             | InboundKind::Mieru
             | InboundKind::ShadowQuic
-            | InboundKind::Tunnel => self.inbound.addr,
+            | InboundKind::Naive
+            | InboundKind::TrustTunnel
+            | InboundKind::Masque
+            | InboundKind::Tunnel => self.inbound.arrived.or(self.inbound.addr),
             InboundKind::Tun | InboundKind::Redir | InboundKind::TProxy => match &self.dst {
                 Address::Socket(addr) => Some(*addr),
                 Address::Domain(..) => None,

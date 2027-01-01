@@ -153,18 +153,24 @@ pub(super) fn opened(serve: Serve<'_>, bytes: &[u8], cuts: &[usize]) -> Option<(
 }
 
 fn trojan() -> Trojan {
-    Trojan::new(&[TrojanUser {
-        username: USER.to_owned(),
-        password: PASSWORD.to_owned(),
-    }])
+    Trojan::new(
+        &[TrojanUser {
+            username: USER.to_owned(),
+            password: PASSWORD.to_owned(),
+        }],
+        Arc::default(),
+    )
 }
 
 fn vless() -> Vless {
-    Vless::new(&[VlessUser {
-        username: USER.to_owned(),
-        uuid: UUID.to_owned(),
-        flow: String::new(),
-    }])
+    Vless::new(
+        &[VlessUser {
+            username: USER.to_owned(),
+            uuid: UUID.to_owned(),
+            flow: String::new(),
+        }],
+        Arc::default(),
+    )
 }
 
 fn anytls() -> Option<AnyTls> {
@@ -237,12 +243,13 @@ mod seeds {
     use aws_lc_rs::digest::{SHA256, digest};
     use concord_common::Address;
     use concord_common::fuzzing::encode_marks;
+    use concord_transport::mux_cool::{OPTION_DATA, STATUS_NEW};
 
     use super::*;
     use crate::addr_codec::{SOCKS, VMESS};
     use crate::hysteria2::wire::{FRAME_TCP_REQUEST, put_varint};
     use crate::trojan::{CMD_TCP, CMD_UDP, password_key};
-    use crate::v2ray::{OPTION_DATA, STATUS_NEW, user_id};
+    use crate::v2ray::user_id;
     use crate::vless::{CMD_MUX, request_header};
 
     fn socks(to: &Address) -> Vec<u8> {

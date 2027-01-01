@@ -1,4 +1,5 @@
-use std::net::SocketAddr;
+use std::any::Any;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 
 use concord_common::serve::{OnUdp, Protocol, UdpEndpointService};
@@ -17,6 +18,34 @@ pub enum ListenerId {
     Tunnel(Arc<str>),
 }
 
+#[derive(Clone, Default)]
+pub struct Settings(Option<Arc<dyn Same>>);
+
+impl Settings {
+    pub fn new(settings: impl PartialEq + Send + Sync + 'static) -> Self {
+        Settings(Some(Arc::new(settings)))
+    }
+}
+
+impl PartialEq for Settings {
+    fn eq(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            (Some(one), Some(other)) => (**one).same(&**other),
+            (one, other) => one.is_none() && other.is_none(),
+        }
+    }
+}
+
+trait Same: Any + Send + Sync {
+    fn same(&self, other: &dyn Any) -> bool;
+}
+
+impl<T: PartialEq + Send + Sync + 'static> Same for T {
+    fn same(&self, other: &dyn Any) -> bool {
+        other.downcast_ref() == Some(self)
+    }
+}
+
 /// One profile listener or tunnel, built by the engine from its definition.
 #[derive(Clone)]
 pub struct NamedListener {
@@ -28,7 +57,27 @@ pub struct NamedListener {
     pub binds: Vec<SocketAddr>,
     pub routing_mark: u32,
     pub special: Option<Arc<Special>>,
+    /// The address a flow is shown to have come in on, when not the one its client connected to.
+    pub shown: Option<SocketAddr>,
+    /// A reload that changes them cuts off the clients the listener let in.
+    pub settings: Settings,
     pub service: Service,
+}
+
+impl NamedListener {
+    pub fn system_proxy(addr: SocketAddr, mixed_port: u16) -> Self {
+        NamedListener {
+            id: ListenerId::Default("system-proxy"),
+            name: Arc::from(ListenerKind::Mixed.inbound_name()),
+            label: "System".to_owned(),
+            binds: vec![addr],
+            routing_mark: 0,
+            special: None,
+            shown: (mixed_port != 0).then(|| (Ipv4Addr::LOCALHOST, mixed_port).into()),
+            settings: Settings::default(),
+            service: Service::Http(ProxyAuth::ByApp),
+        }
+    }
 }
 
 /// Who an HTTP or SOCKS listener asks for credentials.
@@ -39,6 +88,9 @@ pub enum ProxyAuth {
     Global,
     Open,
     Own(Vec<(String, String)>),
+    /// Nobody, but it serves only a client whose app the platform names: on Android, one inside
+    /// this VPN.
+    ByApp,
 }
 
 #[derive(Clone)]
@@ -107,12 +159,6 @@ pub(crate) enum Udp {
     Transparent,
     /// Handed whole to a protocol; its running owner decides on reload whether the socket stays.
     Endpoint,
-}
-
-impl Sockets {
-    pub(crate) fn needs_transparent(self) -> bool {
-        matches!(self.tcp, Tcp::Redirect | Tcp::TProxy) || self.udp == Udp::Transparent
-    }
 }
 
 impl Service {

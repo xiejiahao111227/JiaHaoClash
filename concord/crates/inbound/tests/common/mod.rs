@@ -4,6 +4,8 @@
     reason = "test clients bind loopback sockets directly"
 )]
 
+mod global;
+
 use std::future::poll_fn;
 use std::io;
 use std::net::SocketAddr;
@@ -14,9 +16,15 @@ use concord_common::sync::lock;
 use concord_common::{
     Answer, BoxStream, FlowHandler, FlowMeta, Tasks, UdpFlow, UdpPayload, UdpReply,
 };
-use concord_inbound::{ListenError, ListenSpec, ListenerId, ListenerKind, Listeners};
+use concord_inbound::{
+    ListenError, ListenSpec, ListenerId, ListenerKind, Listeners, PlatformTransparent, Transparent,
+};
+use concord_platform::NativePlatform;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio_util::sync::CancellationToken;
+
+pub use global::GlobalPorts;
 
 type TcpFn = dyn Fn(FlowMeta, BoxStream) + Send + Sync;
 
@@ -75,14 +83,39 @@ impl FlowHandler for Fake {
         (self.on_tcp)(meta, stream);
     }
 
-    fn handle_tcp_answering(&self, meta: FlowMeta, mut stream: BoxStream, answer: Box<dyn Answer>) {
+    fn handle_tcp_scoped(&self, meta: FlowMeta, stream: BoxStream, scope: CancellationToken) {
+        let (near, far) = tokio::io::duplex(1 << 16);
+        self.handle_tcp(meta, Box::new(near));
+        tokio::spawn(async move {
+            let (mut client_rd, mut client_wr) = tokio::io::split(stream);
+            let (mut origin_rd, mut origin_wr) = tokio::io::split(far);
+            let up = async {
+                let _ = tokio::io::copy(&mut client_rd, &mut origin_wr).await;
+                let _ = origin_wr.shutdown().await;
+            };
+            let down = async {
+                let _ = tokio::io::copy(&mut origin_rd, &mut client_wr).await;
+                let _ = client_wr.shutdown().await;
+            };
+            let relay = async { tokio::join!(up, down) };
+            scope.run_until_cancelled(relay).await;
+        });
+    }
+
+    fn handle_tcp_answering(
+        &self,
+        meta: FlowMeta,
+        mut stream: BoxStream,
+        answer: Box<dyn Answer>,
+        scope: CancellationToken,
+    ) {
         match self.refusing {
             Some(errno) => {
                 lock(&self.flows).push(meta);
                 answer.refuse(&io::Error::from_raw_os_error(errno));
                 tokio::spawn(async move { stream.shutdown().await });
             }
-            None => self.handle_tcp(meta, stream),
+            None => self.handle_tcp_scoped(meta, stream, scope),
         }
     }
 
@@ -95,7 +128,7 @@ impl FlowHandler for Fake {
         let reply = reply.clone();
         let from = meta.dst;
         tokio::spawn(async move {
-            let _ = poll_fn(|cx| reply.poll_write_back(cx, &payload, &from)).await;
+            let _ = poll_fn(|cx| reply.poll_write_back(cx, None, &payload, &from)).await;
         });
     }
 }
@@ -135,6 +168,14 @@ pub async fn open_with_tasks(
     errors
 }
 
+pub fn listeners() -> Listeners {
+    listeners_on(Arc::new(PlatformTransparent))
+}
+
+pub fn listeners_on(transparent: Arc<dyn Transparent>) -> Listeners {
+    Listeners::new(Arc::new(NativePlatform::new()), transparent)
+}
+
 pub async fn open(
     listeners: &Listeners,
     spec: &ListenSpec,
@@ -150,7 +191,7 @@ pub async fn open(
 }
 
 pub async fn start(spec: ListenSpec, fake: Arc<Fake>) -> Running {
-    let listeners = Listeners::new();
+    let listeners = listeners();
     let errors = open(&listeners, &spec, fake.clone()).await;
     assert!(errors.is_empty(), "{errors:?}");
     Running {

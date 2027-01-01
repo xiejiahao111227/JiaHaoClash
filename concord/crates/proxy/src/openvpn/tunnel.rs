@@ -1,29 +1,28 @@
 use std::future::Future;
 use std::io;
-use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
-use bytes::Buf;
+use bytes::{Buf, BytesMut};
 use concord_common::{DialCx, Tasks};
 use concord_platform::UDP_BATCH;
 use gotatun::packet::{Packet, PacketBufPool};
 use gotatun::tun::IpSend;
-use tokio::sync::mpsc;
+use tokio::sync::mpsc::{self, error::TrySendError};
 use tokio::time::{Instant, sleep_until};
 use tokio_util::sync::CancellationToken;
 
 use super::config::Config;
-use super::control::Control;
-use super::data::Keys;
+use super::control::{Control, Established};
+use super::data::{HEADROOM, Keys};
 use super::link::{self, Link, Reader};
 use super::push::PushReply;
 use super::wire::{PING, is_control, is_data, key_id, opcode};
 use crate::node::Egress;
+use crate::stack::net::{StackTunnel, TunnelNet};
 use crate::stack::{Stack, StackConfig, StackDriver, StackRecv, StackSend};
-use crate::wireguard::dns::RemoteDns;
 
 const CONTROL_QUEUE: usize = 64;
 const LZO_NONE: u8 = 0xFA;
@@ -56,8 +55,7 @@ impl Activity {
 }
 
 pub(super) struct Tunnel {
-    pub(super) stack: Arc<Stack>,
-    pub(super) dns: RemoteDns,
+    net: TunnelNet,
     stop: CancellationToken,
     driver: StackDriver,
 }
@@ -75,11 +73,17 @@ struct Wiring {
     lzo: bool,
 }
 
-impl Tunnel {
-    pub(super) fn usable(&self) -> bool {
-        !self.stop.is_cancelled()
+impl StackTunnel for Tunnel {
+    fn net(&self) -> &TunnelNet {
+        &self.net
     }
 
+    fn usable(&self) -> bool {
+        !self.stop.is_cancelled()
+    }
+}
+
+impl Tunnel {
     pub(super) fn close(&self) {
         self.stop.cancel();
         self.driver.stop();
@@ -91,52 +95,40 @@ impl Tunnel {
         egress: &Egress,
         tasks: &Tasks,
     ) -> io::Result<Arc<Tunnel>> {
-        let (link, reader) = link::open(cx, egress, &config.server, config.tcp).await?;
+        let (link, mut reader) = link::open(cx, egress, &config.server, config.tcp).await?;
         let link = Arc::new(link);
-        let mut control = Control::new(config.clone(), link.clone(), reader);
-        let established = control.handshake(None).await?;
-        let push = &established.push;
-        let shown = |nets: &[ipnetwork::IpNetwork]| {
-            nets.iter()
-                .map(ToString::to_string)
-                .collect::<Vec<String>>()
-        };
+        let mut control = Control::new(config.clone(), link.clone());
+        let Established { push, key } = control.handshake(&mut reader).await?;
         tracing::debug!(
-            "openvpn handshake complete: prefixes={:?} routes={:?} peer-id={} dns={:?} redirect={} block-ipv6={}",
-            shown(&push.prefixes),
-            shown(&push.routes),
-            push.peer_id,
-            push.dns,
-            push.redirect,
-            push.block_ipv6
+            "openvpn handshake complete: prefixes={:?} peer-id={}",
+            push.prefixes,
+            push.peer_id
         );
-        let addrs: Vec<IpAddr> = push.prefixes.iter().map(|prefix| prefix.ip()).collect();
-        let (ping, ping_restart) = keepalive_timers(config, push);
-        let wired = Stack::start_within(
+        let (ping, ping_restart) = keepalive_timers(config, &push);
+        let wired = Stack::start_framed(
             &StackConfig {
-                addrs: addrs.clone(),
+                addrs: push.prefixes.iter().map(|prefix| prefix.ip()).collect(),
                 mtu: config.mtu,
-                gso: false,
             },
+            HEADROOM,
             config.tcp_buffers,
             tasks,
         );
-        let keys = Arc::new(ArcSwap::from_pointee(Keys::first(Arc::new(
-            established.key,
-        ))));
+        let keys = Arc::new(ArcSwap::from_pointee(Keys::first(Arc::new(key))));
         let (queue, queued) = mpsc::channel(CONTROL_QUEUE);
-        let reader = control
-            .attach(keys.clone(), queued)
-            .ok_or_else(|| io::Error::other("OpenVPN server reader already taken"))?;
         let wiring = Arc::new(Wiring {
             link,
-            keys,
+            keys: keys.clone(),
             activity: Arc::new(Activity::new()),
             lzo: config.comp_lzo,
         });
         let tunnel = Arc::new(Tunnel {
-            stack: wired.stack,
-            dns: RemoteDns::new(config.dns.clone(), addrs.iter().any(IpAddr::is_ipv6)),
+            net: TunnelNet::new(
+                wired.stack,
+                &config.dns,
+                egress.version(),
+                config.congestion,
+            ),
             stop: tasks.child_token(),
             driver: wired.driver,
         });
@@ -146,7 +138,7 @@ impl Tunnel {
             "receive",
             receive(reader, wired.send, queue, wiring.clone()),
         );
-        tunnel.spawn(tasks, "control", control.run());
+        tunnel.spawn(tasks, "control", control.run(queued, keys, push));
         if ping.is_some() || ping_restart.is_some() {
             tunnel.spawn(tasks, "keepalive", keepalive(wiring, ping, ping_restart));
         }
@@ -197,27 +189,20 @@ pub(super) fn lzo_prefix(lzo: bool) -> &'static [u8] {
 
 async fn send(mut outgoing: StackRecv, wiring: Arc<Wiring>) -> io::Result<()> {
     let mut packets: Vec<Packet> = Vec::with_capacity(UDP_BATCH);
-    let mut sealed: Vec<Vec<u8>> = Vec::new();
     let prefix = lzo_prefix(wiring.lzo);
     loop {
         packets.clear();
         outgoing.recv_many(&mut packets, UDP_BATCH).await?;
-        if sealed.len() < packets.len() {
-            sealed.resize_with(packets.len(), Vec::new);
-        }
         {
             let keys = wiring.keys.load();
             let Some(key) = keys.sender(std::time::Instant::now()) else {
                 continue;
             };
-            for (packet, out) in packets.iter().zip(sealed.iter_mut()) {
-                key.seal(prefix, packet, out)?;
+            for packet in &mut packets {
+                key.seal(prefix, packet.buf_mut())?;
             }
         }
-        wiring
-            .link
-            .send_all(sealed.get(..packets.len()).unwrap_or_default())
-            .await?;
+        wiring.link.send_all(&mut packets).await?;
         wiring.activity.mark(&wiring.activity.sent);
     }
 }
@@ -286,6 +271,7 @@ async fn receive(
     loop {
         let mut now = None;
         let mut heard = false;
+        let mut full = false;
         reader
             .recv(|raw| {
                 let Some(&first) = raw.first() else {
@@ -303,7 +289,8 @@ async fn receive(
                         None => {}
                     }
                 } else if is_control(opcode(first)) {
-                    let _ = control.try_send(raw.to_vec());
+                    let sent = control.try_send(raw.to_vec());
+                    full |= matches!(sent, Err(TrySendError::Full(_)));
                 }
             })
             .await?;
@@ -314,6 +301,13 @@ async fn receive(
             if let Ok(packet) = packet.try_into_ip() {
                 incoming.send(packet).await?;
             }
+        }
+        if full {
+            // Waiting for room would hold up the data behind it.
+            if wiring.link.is_tcp() {
+                return Err(io::Error::other("too many control packets at once"));
+            }
+            tracing::debug!("openvpn dropped control packets, which the server resends");
         }
     }
 }
@@ -326,7 +320,6 @@ async fn keepalive(
     restart: Option<Duration>,
 ) -> io::Result<()> {
     let prefix = lzo_prefix(wiring.lzo);
-    let mut out = Vec::new();
     loop {
         let now = Instant::now();
         let mut wake: Option<Instant> = None;
@@ -343,15 +336,18 @@ async fn keepalive(
         if let Some(ping) = ping {
             let due = wiring.activity.at(&wiring.activity.sent) + ping;
             if now >= due {
-                out.clear();
+                let mut out = None;
                 {
                     let keys = wiring.keys.load();
                     if let Some(key) = keys.sender(now.into_std()) {
-                        key.seal(prefix, &PING, &mut out)?;
+                        let mut ping = BytesMut::zeroed(HEADROOM);
+                        ping.extend_from_slice(&PING);
+                        key.seal(prefix, &mut ping)?;
+                        out = Some(Packet::from_bytes(ping));
                     }
                 }
-                if !out.is_empty() {
-                    wiring.link.send(&out).await?;
+                if let Some(ping) = out {
+                    wiring.link.send_all(&mut [ping]).await?;
                 }
                 wiring.activity.mark(&wiring.activity.sent);
                 continue;
@@ -364,3 +360,6 @@ async fn keepalive(
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

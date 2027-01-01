@@ -4,11 +4,15 @@ use std::task::{Poll, Wake, Waker};
 use std::time::Duration;
 
 use concord_common::stream_buffer::ReadBufferOptions;
+use concord_common::{IdleConnections, Tasks};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex};
 use tokio::time::Instant;
 
 use super::*;
-use crate::RESET_DRAIN;
+
+fn parts(conn: H2Conn) -> (h2::client::SendRequest<Bytes>, Arc<Activity>) {
+    (conn.requests().unwrap(), conn.activity().clone())
+}
 
 mod cancellation;
 mod direct_write;
@@ -64,16 +68,127 @@ async fn client_slot_reports_dead_for_poisoned_sender_even_before_activity_ends(
     release.notify_one();
     assert!(driver.await.is_err());
 
-    let slot = ClientSlot::new();
+    let slot = ClientSlot::default();
     let live_activity = Activity::new();
     assert!(!live_activity.ended());
-    *concord_common::sync::lock(&slot.live) = Some(Live::new(sender, live_activity));
+    let poisoned = async { Ok(Arc::new(H2Conn::new(sender, live_activity))) };
+    let held = slot.conn.offer_unless(false, |_| true, poisoned, drop);
+    drop(held.await.unwrap());
     assert!(slot.is_dead());
-    assert_eq!(slot.peer_max_streams(), INITIAL_MAX_SEND_STREAMS);
-    assert!(slot.current().is_none());
+    assert!(!slot.has_capacity());
+    let refused = async { Err(io::ErrorKind::ConnectionRefused.into()) };
+    let redialled = slot
+        .conn
+        .offer_unless(false, H2Conn::takes_streams, refused, drop);
+    assert!(redialled.await.is_err());
     assert!(!slot.is_dead());
     server.abort();
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop((response, send))));
+}
+
+/// A slot whose dials hand out `ends` in turn, waiting for `go` before each.
+fn dialled(ends: Vec<DuplexStream>) -> (Arc<tokio::sync::Semaphore>, crate::DialFn) {
+    let go = Arc::new(tokio::sync::Semaphore::new(0));
+    let ends = Arc::new(std::sync::Mutex::new(ends));
+    let gate = go.clone();
+    let dial: crate::DialFn = Arc::new(move || {
+        let (gate, ends) = (gate.clone(), ends.clone());
+        Box::pin(async move {
+            gate.acquire().await.unwrap().forget();
+            let near = concord_common::sync::lock(&ends).pop().unwrap();
+            Ok(Box::new(near) as BoxStream)
+        })
+    });
+    (go, dial)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reset_during_a_dial_leaves_no_reading_behind() {
+    for handshaking in [false, true] {
+        let (near, mut far) = duplex(8);
+        let (go, dial) = dialled(vec![near]);
+        go.add_permits(usize::from(handshaking));
+        let tracker = tokio_util::task::TaskTracker::new();
+        let tasks = Tasks::current(tracker.clone(), Default::default());
+        let (slot, builder) = (ClientSlot::default(), client_builder_within(None));
+        let scope = Default::default();
+        let ready = slot.ready_sender_for(&dial, &builder, &tasks, None, None, &scope);
+        let reset = async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            slot.reset();
+        };
+        let start = Instant::now();
+        assert!(tokio::join!(ready, reset).0.is_err());
+        drop(dial);
+        far.read_to_end(&mut Vec::new()).await.unwrap();
+        tracker.close();
+        tracker.wait().await;
+        assert!(start.elapsed() < Duration::from_secs(2), "{handshaking}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_dial_that_waited_through_a_reset_still_reads_until_its_peer_closes() {
+    let (near, mut far) = duplex(1 << 16);
+    let (go, dial) = dialled(vec![near]);
+    let tasks = Tasks::current(Default::default(), Default::default());
+    let (slot, builder) = (ClientSlot::default(), client_builder_within(None));
+    slot.keep(false);
+    let scope = Default::default();
+    let ready = || slot.ready_sender_for(&dial, &builder, &tasks, None, None, &scope);
+    let reset = async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        slot.reset();
+        go.add_permits(1);
+    };
+    let (overtaken, waited, ()) = tokio::join!(ready(), ready(), reset);
+    assert!(overtaken.is_err());
+    drop(waited.unwrap());
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    far.write_all(b"a late answer").await.unwrap();
+}
+
+#[tokio::test]
+async fn a_reset_ends_a_request_the_peer_has_no_room_for() {
+    let (near, far) = duplex(1 << 16);
+    tokio::spawn(async move {
+        let mut conn = h2::server::Builder::new()
+            .max_concurrent_streams(1)
+            .handshake::<_, Bytes>(far)
+            .await
+            .unwrap();
+        let mut held = Vec::new();
+        while let Some(Ok(request)) = conn.accept().await {
+            held.push(request);
+        }
+    });
+    let near = std::sync::Mutex::new(Some(near));
+    let dial: crate::DialFn = Arc::new(move || {
+        let near = concord_common::sync::lock(&near).take().unwrap();
+        Box::pin(async move { Ok(Box::new(near) as concord_common::BoxStream) })
+    });
+    let slot = ClientSlot::default();
+    let tasks = concord_common::Tasks::current(Default::default(), Default::default());
+    let builder = client_builder_within(None);
+    let (mut sender, _conn) = slot
+        .ready_sender_for(&dial, &builder, &tasks, None, None, &Default::default())
+        .await
+        .unwrap();
+    let limited = async {
+        while slot.has_capacity_for(2) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let limited = tokio::time::timeout(Duration::from_secs(5), limited).await;
+    limited.expect("the peer's limit never came");
+    let mut queue = sender.clone();
+    let (open, _open_body) = sender.send_request(http::Request::new(()), false).unwrap();
+    let (queued, _queued_body) = queue.send_request(http::Request::new(()), false).unwrap();
+    slot.reset();
+    for response in [open, queued] {
+        let ended = tokio::time::timeout(Duration::from_secs(5), response).await;
+        assert!(ended.expect("a request outlived the reset").is_err());
+    }
 }
 
 #[tokio::test]
@@ -82,19 +197,20 @@ async fn initial_and_unadvertised_peer_stream_limits_match_go() {
     let (sender, conn) = handshake_split(&client_builder_within(None), Box::new(near))
         .await
         .unwrap();
-    assert_eq!(sender_max_streams(&sender), Some(INITIAL_MAX_SEND_STREAMS));
+    let held = H2Conn::new(sender, Activity::new());
+    assert_eq!(held.max_streams(), Some(INITIAL_MAX_SEND_STREAMS));
 
     let driver = tokio::spawn(conn);
     far.write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0]).await.unwrap();
     far.flush().await.unwrap();
     for _ in 0..40 {
-        if sender_max_streams(&sender) == Some(DEFAULT_MAX_SEND_STREAMS) {
+        if held.max_streams() == Some(DEFAULT_MAX_SEND_STREAMS) {
             break;
         }
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    assert_eq!(sender_max_streams(&sender), Some(DEFAULT_MAX_SEND_STREAMS));
-    drop(sender);
+    assert_eq!(held.max_streams(), Some(DEFAULT_MAX_SEND_STREAMS));
+    drop(held);
     driver.abort();
 }
 
@@ -129,10 +245,46 @@ fn the_last_read_releases_data_storage_before_the_next_frame_arrives() {
     assert!(reader.pending.is_empty());
 }
 
-struct TrackedIo {
+/// Where a payload is in memory, and how many bytes were written from there.
+#[derive(Default)]
+pub(crate) struct Tracked {
+    payload: (AtomicUsize, AtomicUsize),
+    direct: AtomicUsize,
+}
+
+impl Tracked {
+    pub(crate) fn watch(&self, payload: &[u8]) {
+        let first = payload.as_ptr() as usize;
+        self.payload.0.store(first, Ordering::SeqCst);
+        self.payload
+            .1
+            .store(first + payload.len(), Ordering::SeqCst);
+    }
+
+    pub(crate) fn direct_bytes(&self) -> usize {
+        self.direct.load(Ordering::SeqCst)
+    }
+}
+
+pub(crate) struct TrackedIo {
     inner: DuplexStream,
-    payload: Arc<(AtomicUsize, AtomicUsize)>,
-    direct_writes: Arc<AtomicUsize>,
+    tracked: Arc<Tracked>,
+}
+
+impl TrackedIo {
+    pub(crate) fn new(inner: DuplexStream, tracked: Arc<Tracked>) -> Self {
+        Self { inner, tracked }
+    }
+}
+
+/// A read buffer that `payload` fills to its end.
+pub(crate) fn filled(payload: &[u8]) -> StreamBuffer {
+    let mut buffer = ReadBufferOptions::for_copy(Default::default(), Default::default())
+        .unwrap()
+        .take();
+    buffer.spare_mut()[..payload.len()].copy_from_slice(payload);
+    buffer.advance(payload.len()).unwrap();
+    buffer
 }
 
 impl AsyncRead for TrackedIo {
@@ -152,14 +304,13 @@ impl AsyncWrite for TrackedIo {
         data: &[u8],
     ) -> Poll<io::Result<usize>> {
         let pointer = data.as_ptr() as usize;
-        let first = self.payload.0.load(Ordering::SeqCst);
-        let last = self.payload.1.load(Ordering::SeqCst);
+        let first = self.tracked.payload.0.load(Ordering::SeqCst);
+        let last = self.tracked.payload.1.load(Ordering::SeqCst);
         let result = Pin::new(&mut self.inner).poll_write(cx, data);
-        if matches!(result, Poll::Ready(Ok(n)) if n > 0)
-            && first != 0
+        if let Poll::Ready(Ok(n)) = result
             && (first..last).contains(&pointer)
         {
-            self.direct_writes.fetch_add(1, Ordering::SeqCst);
+            self.tracked.direct.fetch_add(n, Ordering::SeqCst);
         }
         result
     }
@@ -181,13 +332,8 @@ impl Stream for TrackedIo {
 async fn owned_data_preserves_storage_and_partial_reads_under_flow_control() {
     for window in [16, 1 << 20] {
         let (near, far) = duplex(1 << 16);
-        let payload_range = Arc::new((AtomicUsize::new(0), AtomicUsize::new(0)));
-        let direct_writes = Arc::new(AtomicUsize::new(0));
-        let near = Box::new(TrackedIo {
-            inner: near,
-            payload: payload_range.clone(),
-            direct_writes: direct_writes.clone(),
-        }) as BoxStream;
+        let tracked = Arc::new(Tracked::default());
+        let near = Box::new(TrackedIo::new(near, tracked.clone())) as BoxStream;
         let (received_tx, received_rx) = tokio::sync::oneshot::channel();
         let server = tokio::spawn(async move {
             let mut conn = h2::server::Builder::new()
@@ -221,16 +367,8 @@ async fn owned_data_preserves_storage_and_partial_reads_under_flow_control() {
         let response = response.await.unwrap();
         let mut body = H2Body::new(send, Incoming::Body(response.into_body()));
         let payload: Vec<_> = (0..4096).map(|n| (n % 251) as u8).collect();
-        let mut buffer = ReadBufferOptions::for_copy(Default::default(), Default::default())
-            .unwrap()
-            .take();
-        buffer.spare_mut()[..payload.len()].copy_from_slice(&payload);
-        buffer.advance(payload.len()).unwrap();
-        let pointer = buffer.as_slice().as_ptr() as usize;
-        payload_range.0.store(pointer, Ordering::SeqCst);
-        payload_range
-            .1
-            .store(pointer + payload.len(), Ordering::SeqCst);
+        let mut buffer = filled(&payload);
+        tracked.watch(buffer.as_slice());
         let mut total = 0;
         while !buffer.is_empty() {
             let n = std::future::poll_fn(|cx| body.poll_write_buffer(cx, &mut buffer))
@@ -250,7 +388,101 @@ async fn owned_data_preserves_storage_and_partial_reads_under_flow_control() {
         assert_eq!(response, payload);
         assert_eq!(received_rx.await.unwrap(), payload);
         if window > payload.len() as u32 {
-            assert!(direct_writes.load(Ordering::SeqCst) > 0);
+            assert!(tracked.direct_bytes() > 0);
+        }
+        client.abort();
+        server.abort();
+    }
+}
+
+/// The peer's window ends inside the buffer's second frame, and its transport takes 4 KiB at once.
+#[tokio::test]
+async fn a_buffer_sent_in_several_frames_is_not_copied_and_keeps_what_was_not_sent() {
+    const WINDOW: usize = 20_000;
+    // What the codec may put in the frame head's buffer, for each of up to four frames.
+    const WITH_HEADS: usize = 4 * 1024;
+    let limit = Duration::from_secs(10);
+    for reset in [false, true] {
+        let (near, far) = duplex(4096);
+        let tracked = Arc::new(Tracked::default());
+        let near = Box::new(TrackedIo::new(near, tracked.clone()));
+        let (resume_tx, resume_rx) = tokio::sync::oneshot::channel::<()>();
+        let (received_tx, received_rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let mut conn = h2::server::Builder::new()
+                .initial_window_size(WINDOW as u32)
+                .handshake::<_, Bytes>(far)
+                .await
+                .unwrap();
+            let (request, mut respond) = conn.accept().await.unwrap().unwrap();
+            let mut send = respond
+                .send_response(http::Response::new(()), false)
+                .unwrap();
+            tokio::spawn(async move {
+                let mut body = request.into_body();
+                let mut got = Vec::new();
+                while got.len() < WINDOW {
+                    got.extend_from_slice(&body.data().await.unwrap().unwrap());
+                }
+                resume_rx.await.unwrap();
+                if reset {
+                    send.send_reset(h2::Reason::CANCEL);
+                    return;
+                }
+                body.flow_control().release_capacity(got.len()).unwrap();
+                while let Some(data) = body.data().await {
+                    got.extend_from_slice(&data.unwrap());
+                }
+                let _ = received_tx.send(got);
+            });
+            while conn.accept().await.is_some() {}
+        });
+        let (sender, connection) = handshake_split(&client_builder_within(None), near)
+            .await
+            .unwrap();
+        let client = tokio::spawn(connection);
+        let (response, send) = sender
+            .ready()
+            .await
+            .unwrap()
+            .send_request(http::Request::new(()), false)
+            .unwrap();
+        let response = response.await.unwrap();
+        let mut body = H2Body::new(send, Incoming::Body(response.into_body()));
+
+        let payload: Vec<_> = (0..32 * 1024).map(|n| (n % 251) as u8).collect();
+        let mut buffer = filled(&payload);
+        tracked.watch(buffer.as_slice());
+        let mut sent = 0;
+        while sent < WINDOW {
+            let write = std::future::poll_fn(|cx| body.poll_write_buffer(cx, &mut buffer));
+            sent += tokio::time::timeout(limit, write).await.unwrap().unwrap();
+        }
+        assert_eq!(sent, WINDOW);
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(body.poll_write_buffer(&mut cx, &mut buffer).is_pending());
+        assert_eq!(buffer.as_slice(), &payload[WINDOW..]);
+
+        resume_tx.send(()).unwrap();
+        let rest = async {
+            while !buffer.is_empty() {
+                std::future::poll_fn(|cx| body.poll_write_buffer(cx, &mut buffer)).await?;
+            }
+            io::Result::Ok(())
+        };
+        let rest = tokio::time::timeout(limit, rest)
+            .await
+            .expect("the peer's answer did not wake the write");
+        if reset {
+            assert!(rest.is_err());
+            assert_eq!(buffer.as_slice(), &payload[WINDOW..]);
+        } else {
+            rest.unwrap();
+            body.shutdown().await.unwrap();
+            let received = tokio::time::timeout(limit, received_rx).await;
+            assert_eq!(received.unwrap().unwrap(), payload);
+            let direct = tracked.direct_bytes();
+            assert!(direct >= payload.len() - WITH_HEADS, "copied: {direct}");
         }
         client.abort();
         server.abort();
@@ -315,6 +547,27 @@ async fn client_builder_advertises_no_more_than_its_window_limit() {
     assert_eq!(update, (4 << 20) - 65_535);
     drop(sender);
     driver.abort();
+}
+
+#[tokio::test]
+async fn a_chosen_stream_window_is_advertised_within_the_limit() {
+    let limit = concord_common::H2WindowLimit::new(512 << 10, 4 << 20).unwrap();
+    for (chosen, limit, stream) in [
+        (0, None, 4 << 20),
+        (8 << 20, None, 8 << 20),
+        (8 << 20, Some(limit), 512 << 10),
+        (64 << 10, Some(limit), 64 << 10),
+    ] {
+        let (near, mut far) = duplex(1 << 16);
+        let observed = tokio::spawn(async move { client_settings(&mut far).await });
+        let io = Box::new(near) as BoxStream;
+        let builder = client_builder_with(chosen, limit);
+        let (_sender, conn) = builder.handshake::<_, Bytes>(io).await.unwrap();
+        let driver = tokio::spawn(conn);
+        let (settings, _) = observed.await.unwrap();
+        assert_eq!(settings.get(&4), Some(&stream), "{chosen}");
+        driver.abort();
+    }
 }
 
 async fn wait_buffered(reader: &mut H2Reader, want: usize) {
@@ -668,10 +921,11 @@ async fn a_peer_that_only_sends_window_updates_is_not_pinged_to_death() {
         }
     });
     let tasks = concord_common::Tasks::current(Default::default(), Default::default());
-    let (_sender, activity) =
+    let (_sender, activity) = parts(
         checked_handshake(&client_builder_within(None), Box::new(near), &tasks)
             .await
-            .unwrap();
+            .unwrap(),
+    );
     for _ in 0..8 {
         tokio::time::sleep(std::time::Duration::from_secs(5)).await;
         activity.before_stream();
@@ -707,32 +961,14 @@ async fn holding_server(far: DuplexStream) -> (Vec<u8>, bool, Option<h2::Reason>
 }
 
 #[tokio::test]
-async fn a_tunnel_without_half_close_sends_its_writes_then_resets_the_stream() {
-    let (near, far) = duplex(1 << 16);
-    let server = tokio::spawn(holding_server(far));
-    let (sender, connection) = h2::client::handshake(near).await.unwrap();
-    tokio::spawn(connection);
-    writes_then_reset(sender, server, false).await;
-}
-
-#[tokio::test]
 async fn a_split_tunnel_without_half_close_sends_its_writes_then_resets_the_stream() {
     let (near, far) = duplex(1 << 16);
     let server = tokio::spawn(holding_server(far));
-    let (sender, conn) = handshake_split(&client_builder_within(None), Box::new(near))
+    let (mut sender, conn) = handshake_split(&client_builder_within(None), Box::new(near))
         .await
         .unwrap();
     tokio::spawn(conn);
-    writes_then_reset(sender, server, true).await;
-}
-
-async fn writes_then_reset(
-    mut sender: h2::client::SendRequest<Bytes>,
-    server: tokio::task::JoinHandle<(Vec<u8>, bool, Option<h2::Reason>)>,
-    direct: bool,
-) {
     let (response, send) = sender.send_request(http::Request::new(()), false).unwrap();
-    assert_eq!(send.has_direct_writer(), direct);
     let body = H2Body::new(send, Incoming::Response(response)).without_half_close();
     let (mut read, mut write) = Box::new(body).into_split();
     let payload: Vec<u8> = (0..300_000).map(|n| (n % 251) as u8).collect();
@@ -758,55 +994,6 @@ async fn writes_then_reset(
     assert!(got == payload);
     assert!(ended);
     assert_eq!(reason, Some(h2::Reason::CANCEL));
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_tunnel_whose_peer_grants_no_window_is_reset_after_the_drain_limit() {
-    let (near, mut far) = duplex(1 << 16);
-    let frames = tokio::spawn(async move {
-        far.write_all(&[0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0])
-            .await
-            .unwrap();
-        let mut preface = [0; 24];
-        far.read_exact(&mut preface).await.unwrap();
-        let mut kinds = Vec::new();
-        loop {
-            let mut header = [0; 9];
-            far.read_exact(&mut header).await.unwrap();
-            let length = u32::from_be_bytes([0, header[0], header[1], header[2]]) as usize;
-            let mut payload = vec![0; length];
-            far.read_exact(&mut payload).await.unwrap();
-            kinds.push((header[3], length));
-            if header[3] == 3 {
-                return (kinds, u32::from_be_bytes(payload.try_into().unwrap()));
-            }
-        }
-    });
-    let (mut sender, connection) = h2::client::handshake(near).await.unwrap();
-    tokio::spawn(connection);
-    let (response, mut send) = sender.send_request(http::Request::new(()), false).unwrap();
-    send.send_data(Bytes::from_static(&[7; 1024]), false)
-        .unwrap();
-    let mut body = H2Body::new(send, Incoming::Response(response)).without_half_close();
-    let started = Instant::now();
-    tokio::time::timeout(RESET_DRAIN + Duration::from_secs(1), body.shutdown())
-        .await
-        .expect("shutdown outlived the drain limit")
-        .unwrap();
-    let waited = started.elapsed();
-    assert!(waited >= RESET_DRAIN, "{waited:?}");
-    assert!(waited < RESET_DRAIN + Duration::from_secs(1), "{waited:?}");
-    let (kinds, code) = tokio::time::timeout(Duration::from_secs(5), frames)
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(
-        !kinds.iter().any(|&(kind, length)| kind == 0 && length > 0),
-        "{kinds:?}"
-    );
-    assert_eq!(code, u32::from(h2::Reason::CANCEL));
-    let mut one = [0; 1];
-    assert_eq!(body.read(&mut one).await.unwrap(), 0);
 }
 
 struct WriteLog(Arc<std::sync::Mutex<Vec<Vec<u8>>>>);
@@ -986,8 +1173,10 @@ async fn pseudo_headers_other_than_authority_can_stay_out_of_the_dynamic_table()
 async fn a_split_tunnel_whose_write_half_is_dropped_ends_its_read_half_without_an_error() {
     let (near, far) = duplex(1 << 16);
     let server = tokio::spawn(holding_server(far));
-    let (mut sender, connection) = h2::client::handshake(near).await.unwrap();
-    tokio::spawn(connection);
+    let (mut sender, conn) = handshake_split(&client_builder_within(None), Box::new(near))
+        .await
+        .unwrap();
+    tokio::spawn(conn);
     let (response, send) = sender.send_request(http::Request::new(()), false).unwrap();
     let body = H2Body::new(send, Incoming::Response(response)).without_half_close();
     let (mut read, mut write) = Box::new(body).into_split();
@@ -1041,14 +1230,16 @@ async fn a_ping_waits_a_full_interval_after_the_last_frame_read() {
     let peer = tokio::spawn(silent_after_a_window_update(far));
     let tasks = concord_common::Tasks::current(Default::default(), Default::default());
     let interval = Some(Duration::from_secs(30));
-    let (_sender, _) = spawn_handshake(
-        &client_builder_within(None),
-        Box::new(near),
-        &tasks,
-        interval,
-    )
-    .await
-    .unwrap();
+    let (_sender, _) = parts(
+        spawn_handshake(
+            &client_builder_within(None),
+            Box::new(near),
+            &tasks,
+            interval,
+        )
+        .await
+        .unwrap(),
+    );
     assert_eq!(peer.await.unwrap(), (32, 47));
 }
 
@@ -1057,14 +1248,16 @@ async fn reset_and_close_each_wake_the_ping_driver() {
     let (near, mut far) = duplex(1 << 16);
     let tasks = concord_common::Tasks::current(Default::default(), Default::default());
     let interval = Some(Duration::from_secs(30));
-    let (_sender, activity) = spawn_handshake(
-        &client_builder_within(None),
-        Box::new(near),
-        &tasks,
-        interval,
-    )
-    .await
-    .unwrap();
+    let (_sender, activity) = parts(
+        spawn_handshake(
+            &client_builder_within(None),
+            Box::new(near),
+            &tasks,
+            interval,
+        )
+        .await
+        .unwrap(),
+    );
     far.write_all(&SETTINGS).await.unwrap();
     far.read_exact(&mut [0; 24]).await.unwrap();
     while !matches!(read_raw_frame(&mut far).await.unwrap(), (4, 1, _)) {}

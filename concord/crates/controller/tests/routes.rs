@@ -29,6 +29,7 @@ const PATIENCE: Duration = Duration::from_secs(10);
 const PROFILE: &str = "mixed-port: 0
 proxies:
   - {name: local, type: socks5, server: 127.0.0.1, port: 1}
+  - {name: behind, type: socks5, server: 127.0.0.1, port: 1, dialer-proxy: local}
 proxy-groups:
   - {name: G, type: select, proxies: [DIRECT, local, REJECT]}
   - {name: auto, type: url-test, proxies: [DIRECT, local], url: 'http://127.0.0.1:1/', lazy: true}
@@ -46,6 +47,7 @@ fn whole(home: &std::path::Path) -> ConfigApplyParams {
 fn whole_with(home: &std::path::Path, setup: ApplySetup) -> ConfigApplyParams {
     ConfigApplyParams {
         source: ApplySource::Whole {
+            sha256: None,
             path: home.join("config.yaml").to_str().unwrap().to_string(),
             setup,
         },
@@ -128,8 +130,11 @@ impl Rig {
     async fn listen(&self, port: u16) {
         self.control
             .config_patch(ConfigPatchParams {
-                external_controller: Some(format!("127.0.0.1:{port}")),
-                secret: Some(self.secret.to_string()),
+                host: HostSettings {
+                    external_controller: Some(format!("127.0.0.1:{port}")),
+                    secret: Some(self.secret.to_string()),
+                    ..HostSettings::default()
+                },
                 ..ConfigPatchParams::default()
             })
             .await
@@ -315,10 +320,13 @@ async fn a_host_that_lists_origins_lets_only_those_call_from_a_browser() {
     let mut held = TcpStream::connect(("127.0.0.1", rig.port)).await.unwrap();
     rig.control
         .config_patch(ConfigPatchParams {
-            external_controller_cors: Some(ControllerCorsPatch {
-                allow_origins: Some(vec!["http://board".into()]),
-                allow_private_network: None,
-            }),
+            host: HostSettings {
+                external_controller_cors: Some(ControllerCorsPatch {
+                    allow_origins: Some(vec!["http://board".into()]),
+                    allow_private_network: None,
+                }),
+                ..HostSettings::default()
+            },
             ..ConfigPatchParams::default()
         })
         .await
@@ -392,6 +400,9 @@ async fn proxies_list_groups_and_nodes_and_a_pick_reaches_the_host_as_a_change()
     assert_eq!(group["all"], json!(["DIRECT", "local", "REJECT"]));
     assert_eq!(proxies["proxies"]["local"]["type"], "Socks5");
     assert!(proxies["proxies"]["local"]["history"].is_array());
+    for (name, dialer) in [("local", ""), ("behind", "local"), ("G", "")] {
+        assert_eq!(proxies["proxies"][name]["dialer-proxy"], dialer, "{name}");
+    }
     assert!(proxies["proxies"]["GLOBAL"].is_object());
     assert_eq!(rig.call("GET", "/proxies/nope", None).await.status, 404);
 
@@ -406,7 +417,8 @@ async fn proxies_list_groups_and_nodes_and_a_pick_reaches_the_host_as_a_change()
             ChangeOrigin::Controller,
             StateChangeKind::Selected {
                 group: "G".into(),
-                proxy: "REJECT".into()
+                proxy: "REJECT".into(),
+                picks: rig.control.config_general(Empty {}).await.unwrap().picks,
             }
         )
     );
@@ -737,7 +749,10 @@ async fn a_new_address_moves_the_controller_and_an_empty_one_closes_it() {
     assert!(TcpStream::connect(("127.0.0.1", rig.port)).await.is_err());
     rig.control
         .config_patch(ConfigPatchParams {
-            external_controller: Some(String::new()),
+            host: HostSettings {
+                external_controller: Some(String::new()),
+                ..HostSettings::default()
+            },
             ..ConfigPatchParams::default()
         })
         .await
@@ -788,7 +803,7 @@ async fn a_stopped_controller_returns_only_after_its_sessions_end() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_controller_outlives_an_engine_stop() {
     let rig = Rig::new(false).await;
-    rig.control.engine_start(Empty {}).await.unwrap();
+    rig.control.engine_start(Default::default()).await.unwrap();
     rig.control.engine_stop(Empty {}).await.unwrap();
     assert_eq!(rig.call("GET", "/proxies", None).await.status, 200);
     rig.control.shutdown().await;
@@ -1196,7 +1211,11 @@ rules:
     )
     .await;
     for _ in 0..200 {
-        let groups = rig.control.proxy_groups(Empty {}).await.unwrap();
+        let groups = rig
+            .control
+            .proxy_groups(ProxyGroupsParams::default())
+            .await
+            .unwrap();
         if provider_nodes(&groups) == ["one"] {
             break;
         }
@@ -1229,7 +1248,11 @@ rules:
     };
     assert!(delta.nodes.iter().any(|node| node.name == "two"));
     assert!(delta.removed.iter().any(|name| name == "one"));
-    let groups = rig.control.proxy_groups(Empty {}).await.unwrap();
+    let groups = rig
+        .control
+        .proxy_groups(ProxyGroupsParams::default())
+        .await
+        .unwrap();
     assert_eq!(provider_nodes(&groups), ["two"]);
     let provider = rig.call("GET", "/providers/proxies/sub", None).await.json();
     assert_eq!(provider["proxies"][0]["name"], "two");
@@ -1293,7 +1316,7 @@ async fn the_log_stream_filters_by_the_level_it_asks_for_and_not_the_profiles() 
     ));
     let reading = tokio::spawn(first_line(rig.port, "/logs?level=info", rig.secret));
     timeout(PATIENCE, async {
-        while rig.bus.topic_counts()[0] == 0 {
+        while rig.bus.subscribers() == 0 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
@@ -1316,11 +1339,10 @@ async fn plain_get_connections_snapshots_without_subscribing_and_matches_websock
         &format!("mixed-port: {proxy}\nrules:\n  - MATCH,DIRECT\n"),
     )
     .await;
-    rig.control.engine_start(Empty {}).await.unwrap();
+    rig.control.engine_start(Default::default()).await.unwrap();
 
     let empty = rig.call("GET", "/connections", None).await.json();
     assert_eq!(empty["connections"], json!([]));
-    assert_eq!(rig.bus.topic_counts()[4], 0);
     assert_eq!(rig.bus.subscribers(), 0);
 
     let target = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
@@ -1347,7 +1369,6 @@ async fn plain_get_connections_snapshots_without_subscribing_and_matches_websock
     }
 
     let get_body = rig.call("GET", "/connections", None).await.json();
-    assert_eq!(rig.bus.topic_counts()[4], 0);
     assert_eq!(rig.bus.subscribers(), 0);
     let get_conns = get_body["connections"].as_array().unwrap();
     assert_eq!(get_conns.len(), 12);
@@ -1370,7 +1391,6 @@ async fn plain_get_connections_snapshots_without_subscribing_and_matches_websock
         .unwrap()
         .unwrap();
     let ws_body: Value = serde_json::from_str(first.to_text().unwrap()).unwrap();
-    assert_eq!(rig.bus.topic_counts()[4], 0);
     assert_eq!(rig.bus.subscribers(), 0);
     assert_eq!(get_body["connections"], ws_body["connections"]);
     assert_eq!(get_body["uploadTotal"], ws_body["uploadTotal"]);
@@ -1439,7 +1459,7 @@ async fn connections_rest_and_ws_emit_matching_wire_bytes() {
         &format!("mixed-port: {proxy}\nrules:\n  - MATCH,DIRECT\n"),
     )
     .await;
-    rig.control.engine_start(Empty {}).await.unwrap();
+    rig.control.engine_start(Default::default()).await.unwrap();
 
     let empty_reply = rig.call("GET", "/connections", None).await;
     assert_eq!(empty_reply.status, 200);
@@ -1828,7 +1848,7 @@ async fn rules_extra_counts_hits_and_misses_and_patch_disable_toggles_until_relo
            - MATCH,DIRECT\n"
     );
     let rig = Rig::with_profile(true, &profile).await;
-    rig.control.engine_start(Empty {}).await.unwrap();
+    rig.control.engine_start(Default::default()).await.unwrap();
 
     let initial = rig.call("GET", "/rules", None).await.json();
     let r0 = &initial["rules"][0]["extra"];
@@ -1973,7 +1993,7 @@ async fn embedded_controller_allows_patch_rules_disable() {
            - MATCH,DIRECT\n"
     );
     let rig = Rig::with_profile(false, &profile).await;
-    rig.control.engine_start(Empty {}).await.unwrap();
+    rig.control.engine_start(Default::default()).await.unwrap();
 
     let disable = rig
         .call("PATCH", "/rules/disable", Some(json!({ "0": true })))
@@ -2212,7 +2232,7 @@ rules:
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_default_provider_keeps_a_profile_node_that_a_provider_node_hides() {
+async fn the_default_provider_keeps_a_profile_node_that_shares_a_provider_nodes_name() {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let node = listener.local_addr().unwrap().port();
     tokio::spawn(async move {
@@ -2345,7 +2365,11 @@ rules:
     )
     .await;
     for _ in 0..200 {
-        let groups = rig.control.proxy_groups(Empty {}).await.unwrap();
+        let groups = rig
+            .control
+            .proxy_groups(ProxyGroupsParams::default())
+            .await
+            .unwrap();
         if provider_nodes(&groups) == ["one"] {
             break;
         }
@@ -2406,49 +2430,45 @@ async fn refused(port: u16) -> bool {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_core_on_its_own_opens_no_controller_on_its_first_apply() {
-    for kind in ["whole", "compose"] {
-        let dir = tempfile::tempdir().unwrap();
-        let bus = EventBus::new();
-        let engine = Engine::new(EngineConfig {
-            sink: bus.clone(),
-            host: concord_engine::HostProfile::native(),
-            platform: Arc::new(NativePlatform::new()),
-        });
-        let options = ControlOptions {
-            profile_controller: true,
-            ..ControlOptions::default()
-        };
-        let control = Control::new(engine, bus, options);
-        let home = dir.path().to_str().unwrap().to_string();
-        let init = CoreInitParams {
-            home,
-            sdk_int: None,
-        };
-        control.core_init(init).await.unwrap();
-        let stop = CancellationToken::new();
-        let served = tokio::spawn(concord_controller::serve(control.clone(), stop.clone()));
-        let port = port_to_bind_later();
-        let listening = format!("{PROFILE}external-controller: 0.0.0.0:{port}\n");
-        std::fs::write(dir.path().join("config.yaml"), &listening).unwrap();
-        let path = dir.path().join("config.yaml").to_str().unwrap().to_string();
-        let setup = ApplySetup::default();
-        let source = match kind {
-            "whole" => ApplySource::Whole { path, setup },
-            _ => ApplySource::Compose {
-                compose: json!({"source": {"path": path}}),
-                setup,
-            },
-        };
-        control
-            .config_apply(ConfigApplyParams { source })
-            .await
-            .unwrap();
-        assert_eq!(control.external_controller().borrow().address, "", "{kind}");
-        assert!(refused(port).await, "{kind}");
-        stop.cancel();
-        served.await.unwrap();
-        control.shutdown().await;
-    }
+    let dir = tempfile::tempdir().unwrap();
+    let bus = EventBus::new();
+    let engine = Engine::new(EngineConfig {
+        sink: bus.clone(),
+        host: concord_engine::HostProfile::native(),
+        platform: Arc::new(NativePlatform::new()),
+    });
+    let options = ControlOptions {
+        profile_controller: true,
+        ..ControlOptions::default()
+    };
+    let control = Control::new(engine, bus, options);
+    let home = dir.path().to_str().unwrap().to_string();
+    let init = CoreInitParams {
+        home,
+        sdk_int: None,
+    };
+    control.core_init(init).await.unwrap();
+    let stop = CancellationToken::new();
+    let served = tokio::spawn(concord_controller::serve(control.clone(), stop.clone()));
+    let port = port_to_bind_later();
+    let listening = format!("{PROFILE}external-controller: 0.0.0.0:{port}\n");
+    std::fs::write(dir.path().join("config.yaml"), &listening).unwrap();
+    let path = dir.path().join("config.yaml").to_str().unwrap().to_string();
+    let setup = ApplySetup::default();
+    let source = ApplySource::Whole {
+        path,
+        sha256: None,
+        setup,
+    };
+    control
+        .config_apply(ConfigApplyParams { source })
+        .await
+        .unwrap();
+    assert_eq!(control.external_controller().borrow().address, "");
+    assert!(refused(port).await);
+    stop.cancel();
+    served.await.unwrap();
+    control.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2464,4 +2484,18 @@ async fn a_core_on_its_own_keeps_its_controller_through_an_apply() {
     assert_eq!(rig.call("GET", "/", None).await.status, 200);
     assert!(refused(elsewhere).await);
     rig.control.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dns_query_the_core_refuses_says_which_part_is_wrong() {
+    let rig = Rig::new(false).await;
+    let long = format!("/dns/query?name={}.example&type=A", "a".repeat(64));
+    let refused = rig.call("GET", &long, None).await;
+    assert_eq!(refused.status, 400);
+    assert_eq!(refused.json(), json!({"message": "invalid name"}));
+    let refused = rig
+        .call("GET", "/dns/query?name=a.test&type=NOPE", None)
+        .await;
+    assert_eq!(refused.status, 400);
+    assert_eq!(refused.json(), json!({"message": "invalid query type"}));
 }

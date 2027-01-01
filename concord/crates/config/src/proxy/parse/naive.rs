@@ -1,8 +1,7 @@
 use super::*;
+use crate::congestion::Congestion;
 
-const CONGESTION: &[&str] = &["", "bbr", "cubic", "reno"];
-
-pub(super) fn parse(f: &mut Fields<'_>, caps: &Capabilities) -> R<NaiveOpts> {
+pub(super) fn parse(f: &mut Fields<'_>) -> R<NaiveOpts> {
     let (server, port) = server_port(f)?;
     f.ignore("alpn", "NaiveProxy negotiates h2 or h3 itself");
     f.ignore(
@@ -11,29 +10,28 @@ pub(super) fn parse(f: &mut Fields<'_>, caps: &Capabilities) -> R<NaiveOpts> {
     );
     for key in ["reality-opts", "certificate", "private-key"] {
         if f.has(key) {
-            return quarantine(format!("option '{key}' is not supported on naive"));
+            return unavailable(format!("option '{key}' is not supported on naive"));
         }
     }
-    let mut tls = tls_without_reality(f, "sni", caps)?;
+    let mut tls = tls_without_reality(f, "sni")?;
     tls.enabled = true;
     tls.alpn.clear();
     tls.alpn_set = false;
     tls.client_fingerprint.clear();
-    let quic_congestion_control = f.string("quic-congestion-control")?;
-    if quic_congestion_control == "bbr2" {
-        return quarantine("quic-congestion-control 'bbr2' is not supported by this core");
-    }
-    if !CONGESTION.contains(&quic_congestion_control.as_str()) {
-        return Err(Fail::Hard(ConfigError::new(format!(
-            "'quic-congestion-control': unknown quic congestion control: {quic_congestion_control}"
-        ))));
-    }
-    let version = f.u32("udp-over-tcp-version")?;
-    let Ok(udp_over_tcp_version) = u8::try_from(version) else {
-        return Err(Fail::Hard(ConfigError::new(format!(
-            "'udp-over-tcp-version': unknown udp over tcp protocol version: {version}"
-        ))));
+    let quic_congestion_control = match f.string("quic-congestion-control")?.as_str() {
+        "" | "cubic" => Congestion::Cubic,
+        "reno" => Congestion::NewReno,
+        "bbr" => Congestion::Bbr,
+        "bbr2" => {
+            return unavailable("quic-congestion-control 'bbr2' is not supported by this core");
+        }
+        other => {
+            return Err(Fail::Hard(ConfigError::new(format!(
+                "'quic-congestion-control': unknown quic congestion control: {other}"
+            ))));
+        }
     };
+    let udp_over_tcp_version = uot_version(f, "udp-over-tcp-version")?;
     Ok(NaiveOpts {
         server,
         port,
@@ -58,22 +56,21 @@ mod tests {
 
     use serde_json::{Value, json};
 
-    use crate::proxy::{ProxyDef, ProxyKind, ProxyParse};
+    use crate::congestion::Congestion;
+    use crate::proxy::{ProxyDef, ProxyKind};
     use crate::{Capabilities, parse_proxy};
 
-    fn parse(value: Value) -> ProxyParse {
+    fn parse(value: Value) -> ProxyDef {
         parse_proxy(value.as_object().unwrap(), &Capabilities::full()).unwrap()
     }
 
     fn naive(value: Value) -> (ProxyDef, super::NaiveOpts) {
-        let ProxyParse::Ok(def) = parse(value) else {
-            panic!("naive was set aside");
-        };
+        let def = parse(value);
         let ProxyKind::Naive(opts) = &def.kind else {
             panic!("not naive: {:?}", def.kind);
         };
         let opts = (**opts).clone();
-        (*def, opts)
+        (def, opts)
     }
 
     #[test]
@@ -96,7 +93,7 @@ mod tests {
         assert_eq!(opts.udp_over_tcp_version, 2);
         assert_eq!(opts.stream_receive_window, 1 << 20);
         assert_eq!(opts.quic_session_receive_window, 2 << 20);
-        assert_eq!(opts.quic_congestion_control, "bbr");
+        assert_eq!(opts.quic_congestion_control, Congestion::Bbr);
         assert!(opts.tls.enabled && opts.tls.skip_cert_verify);
         assert_eq!(opts.tls.server_name, "b.example.com");
         assert!(opts.tls.alpn.is_empty());
@@ -131,7 +128,23 @@ mod tests {
     }
 
     #[test]
-    fn options_cronet_cannot_honour_set_the_node_aside() {
+    fn a_congestion_control_name_picks_its_controller() {
+        for (name, congestion) in [
+            ("", Congestion::Cubic),
+            ("cubic", Congestion::Cubic),
+            ("reno", Congestion::NewReno),
+            ("bbr", Congestion::Bbr),
+        ] {
+            let (_, opts) = naive(json!({
+                "name": "n", "type": "naive", "server": "a.example.com", "port": 443,
+                "quic-congestion-control": name,
+            }));
+            assert_eq!(opts.quic_congestion_control, congestion, "{name}");
+        }
+    }
+
+    #[test]
+    fn options_cronet_cannot_honour_make_the_node_unavailable() {
         for (key, value) in [
             ("reality-opts", json!({"public-key": "k"})),
             ("certificate", json!("cert.pem")),
@@ -142,7 +155,7 @@ mod tests {
                 json!({"name": "n", "type": "naive", "server": "a.example.com", "port": 443});
             raw.as_object_mut().unwrap().insert(key.into(), value);
             assert!(
-                matches!(parse(raw), ProxyParse::Quarantined { .. }),
+                matches!(parse(raw).kind, ProxyKind::Unavailable(_)),
                 "{key}"
             );
         }

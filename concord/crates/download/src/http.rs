@@ -1,6 +1,8 @@
+use std::io;
 use std::sync::Arc;
 
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
+use concord_common::addr::authority;
 use concord_common::budget::{BudgetExceeded, ByteBudget};
 use concord_common::redirect::RedirectOrigin;
 use concord_common::{Address, BoxStream, Tasks};
@@ -17,7 +19,7 @@ pub enum HttpError {
     #[error("{0}")]
     Url(String),
     #[error("{0}")]
-    Tls(String),
+    Tls(#[source] io::Error),
     #[error("{0}")]
     Protocol(String),
     #[error("{0}")]
@@ -86,24 +88,8 @@ impl Target {
     }
 
     fn authority(&self) -> String {
-        let host = if self.host.contains(':') {
-            format!("[{}]", self.host)
-        } else {
-            self.host.clone()
-        };
-        let default = if self.tls { 443 } else { 80 };
-        if self.port == default {
-            host
-        } else {
-            format!("{host}:{}", self.port)
-        }
+        authority(&self.host, self.port, if self.tls { 443 } else { 80 })
     }
-}
-
-pub struct Response {
-    pub status: u16,
-    pub headers: HeaderMap,
-    pub body: Bytes,
 }
 
 /// A response whose body is read as it arrives under a `u64` wire-byte budget.
@@ -131,17 +117,18 @@ impl Streaming {
 
 /// HTTP/1.1 as mihomo's downloads and URL tests speak it: their `http.Transport` sets its own
 /// dialer and TLS config and so never turns HTTP/2 on (metacubex/http v0.1.8 `transport.go:471`),
-/// which leaves the hello without ALPN, and Go writes header names in canonical case.
+/// which leaves their hello without ALPN, and Go writes header names in canonical case.
 pub struct Connection {
     sender: http1::SendRequest<Full<Bytes>>,
     target: Target,
-    _driver: Arc<AbortOnDropHandle<()>>,
+    driver: Arc<AbortOnDropHandle<()>>,
 }
 
 #[derive(Clone)]
 pub struct TlsSettings {
     pub trust: Arc<TrustStore>,
     pub skip_cert_verify: bool,
+    pub alpn: Vec<String>,
 }
 
 /// Runs the TLS handshake when the target is `https`, then the HTTP one. The
@@ -158,15 +145,16 @@ pub async fn connect(
     let connector = TlsConnector::new(
         TlsOptions {
             skip_cert_verify: tls.skip_cert_verify,
+            alpn: tls.alpn.clone(),
             ..TlsOptions::default()
         },
         tls.trust.clone(),
     )
-    .map_err(|err| HttpError::Tls(err.to_string()))?;
+    .map_err(|err| HttpError::Tls(io::Error::other(err)))?;
     let stream = connector
         .connect(io, &target.host)
         .await
-        .map_err(|err| HttpError::Tls(err.to_string()))?;
+        .map_err(HttpError::Tls)?;
     handshake(Box::new(stream), target, tasks).await
 }
 
@@ -182,32 +170,20 @@ async fn handshake(io: BoxStream, target: &Target, tasks: &Tasks) -> Result<Conn
     Ok(Connection {
         sender,
         target: target.clone(),
-        _driver: driver,
+        driver,
     })
 }
 
 impl Connection {
-    /// Redirects are not followed. A body longer than `limit` is an error.
-    pub async fn send(
-        &mut self,
-        method: Method,
-        headers: &[(String, String)],
-        body: Bytes,
-        limit: u64,
-    ) -> Result<Response, HttpError> {
-        let mut response = self.open(method, headers, body, limit).await?;
-        let mut collected = BytesMut::new();
-        while let Some(chunk) = response.chunk().await? {
-            collected.extend_from_slice(&chunk);
+    /// Returns once the stream is closed. A body still open keeps it, and is not waited for.
+    pub async fn close(self) {
+        drop(self.sender);
+        if let Some(driver) = Arc::into_inner(self.driver) {
+            let _ = driver.await;
         }
-        Ok(Response {
-            status: response.status,
-            headers: response.headers,
-            body: collected.freeze(),
-        })
     }
 
-    /// As [send](Self::send), handing the body over unread.
+    /// Redirects are not followed. A body longer than `limit` is an error once it is read.
     pub async fn open(
         &mut self,
         method: Method,
@@ -233,7 +209,7 @@ impl Connection {
             headers: parts.headers,
             body,
             budget: ByteBudget::new(limit),
-            _driver: Arc::clone(&self._driver),
+            _driver: Arc::clone(&self.driver),
         })
     }
 }
@@ -293,7 +269,7 @@ mod tests {
         .unwrap();
         for _ in 0..2 {
             let response = conn
-                .send(Method::HEAD, &[], Bytes::new(), 1024)
+                .open(Method::HEAD, &[], Bytes::new(), 1024)
                 .await
                 .unwrap();
             assert_eq!(response.status, 204);
@@ -325,7 +301,7 @@ mod tests {
         .await
         .unwrap();
         let headers = [("user-agent".to_string(), "probe".to_string())];
-        conn.send(Method::GET, &headers, Bytes::new(), 16)
+        conn.open(Method::GET, &headers, Bytes::new(), 16)
             .await
             .unwrap();
         assert_eq!(
@@ -366,6 +342,7 @@ mod tests {
         let tls = TlsSettings {
             trust: TrustStore::new(b"", Vec::new()),
             skip_cert_verify: false,
+            alpn: Vec::new(),
         };
         let _ = connect(
             Box::new(client),
@@ -512,7 +489,7 @@ mod tests {
         let wait_drop = dropped.notified();
         let timed_out = tokio::time::timeout(
             std::time::Duration::from_millis(20),
-            conn.send(Method::GET, &[], Bytes::new(), 1024),
+            conn.open(Method::GET, &[], Bytes::new(), 1024),
         )
         .await;
         assert!(timed_out.is_err());

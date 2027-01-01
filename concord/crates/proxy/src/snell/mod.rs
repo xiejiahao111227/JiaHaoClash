@@ -7,6 +7,8 @@ mod v6_frame;
 mod v6_profile;
 
 #[cfg(test)]
+pub(crate) mod testing;
+#[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod v6_tests;
@@ -15,21 +17,21 @@ use std::io;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use concord_common::{
-    Address, BoxStream, DialCx, Outbound, OutboundInfo, OutboundKind, PacketSession,
-};
+use concord_common::plugin::SimpleObfsMode;
+use concord_common::{Address, BoxStream, DialCx, Outbound, OutboundInfo, PacketSession};
 use concord_config::proxy::{ProxyDef, SnellOpts};
-use concord_transport::{Layer, ObfsMode, ObfsOptions, TransportStack};
+use concord_transport::{Layer, ObfsOptions, TransportStack};
 use tokio::io::AsyncWriteExt;
 
 #[cfg(feature = "server")]
-pub(crate) use self::codec::{Decode, Encode};
+pub(crate) use self::codec::Decode;
+pub(crate) use self::codec::Encode;
 #[cfg(feature = "server")]
-pub(crate) use self::frame::{Chunk, MAX_CHUNK, Opener};
+pub(crate) use self::frame::{MAX_CHUNK, Opener};
 pub(crate) use self::frame::{Scheme, Sealer};
 use self::stream::SnellStream;
 #[cfg(feature = "server")]
-pub(crate) use self::stream::{READ_CHUNK, REPLY_ERROR, REPLY_TUNNEL};
+pub(crate) use self::stream::{Filled, Frames, READ_CHUNK, REPLY_ERROR, REPLY_TUNNEL, poll_wire};
 pub(crate) use self::udp::SnellPackets;
 #[cfg(feature = "server")]
 pub(crate) use self::v6_frame::{Mode as V6Mode, Opener as V6Opener, Sealer as V6Sealer};
@@ -53,17 +55,8 @@ struct Snell {
     link: Link,
     psk: Vec<u8>,
     version: u32,
+    scheme: Scheme,
     reuse: bool,
-}
-
-impl Snell {
-    fn scheme(&self) -> Scheme {
-        match self.version {
-            1 => Scheme::Chacha,
-            2 | 3 => Scheme::Aes,
-            _ => Scheme::V4,
-        }
-    }
 }
 
 fn request(dst: &Address, command: u8) -> io::Result<Vec<u8>> {
@@ -90,8 +83,8 @@ impl Outbound for Snell {
 
     async fn connect(&self, cx: &DialCx<'_>, dst: &Address) -> io::Result<BoxStream> {
         let raw = self.link.open(cx).await?;
-        let mut stream = SnellStream::new(raw, self.scheme(), &self.psk);
-        let command = if self.version == 2 || self.reuse {
+        let mut stream = SnellStream::new(raw, self.scheme, &self.psk);
+        let command = if self.reuse {
             CONNECT_V2
         } else {
             stream.without_end_chunk();
@@ -111,7 +104,7 @@ impl Outbound for Snell {
             return Err(io::Error::other("unsupport UDP version"));
         }
         let mut raw = self.link.open(cx).await?;
-        let scheme = self.scheme();
+        let scheme = self.scheme;
         let mut sealer = Sealer::new(scheme, &self.psk);
         let mut head = Vec::new();
         sealer.seal_chunk(&mut head, &[PROTOCOL, UDP, 0])?;
@@ -126,7 +119,7 @@ impl Outbound for Snell {
 }
 
 enum Version {
-    Legacy(u32),
+    Legacy(u32, Scheme),
     V6(v6_frame::Mode),
 }
 
@@ -154,11 +147,10 @@ fn validate(opts: &SnellOpts, udp: bool) -> Result<Version, BuildError> {
                 )));
             }
         }
-        3 | 4 => {}
         6 => {
             let mode = v6_frame::Mode::new(&opts.psk, &opts.mode)
                 .map_err(|err| BuildError::invalid(err.to_string()))?;
-            if matches!(opts.obfs_mode.as_str(), "tls" | "http") {
+            if SimpleObfsMode::parse(&opts.obfs_mode).is_some() {
                 return Err(BuildError::invalid(format!(
                     "snell version 6 does not support obfs mode {}",
                     opts.obfs_mode
@@ -166,11 +158,11 @@ fn validate(opts: &SnellOpts, udp: bool) -> Result<Version, BuildError> {
             }
             return Ok(Version::V6(mode));
         }
-        other => {
-            return Err(BuildError::invalid(format!("snell version error: {other}")));
-        }
+        _ => {}
     }
-    Ok(Version::Legacy(version))
+    Scheme::of(version)
+        .map(|scheme| Version::Legacy(version, scheme))
+        .ok_or_else(|| BuildError::invalid(format!("snell version error: {version}")))
 }
 
 pub(crate) fn build(
@@ -182,20 +174,6 @@ pub(crate) fn build(
     let mut transport_host = opts.server.clone();
     let layers = match opts.obfs_mode.as_str() {
         "" => Vec::new(),
-        mode @ ("tls" | "http") => vec![Layer::SimpleObfs(ObfsOptions {
-            mode: if mode == "tls" {
-                ObfsMode::Tls
-            } else {
-                ObfsMode::Http
-            },
-            host: if opts.obfs_host.is_empty() {
-                "bing.com".to_string()
-            } else {
-                opts.obfs_host.clone()
-            },
-            port: opts.port.to_string(),
-            clock: ctx.clock.clone(),
-        })],
         "shadow-tls" => {
             let plugin = opts
                 .shadow_tls
@@ -217,25 +195,29 @@ pub(crate) fn build(
             )?]
         }
         "restls" => {
-            return Err(BuildError::unsupported(format!(
+            return Err(BuildError::unavailable(format!(
                 "snell obfs mode {} is not implemented yet",
                 opts.obfs_mode
             )));
         }
-        other => {
-            return Err(BuildError::invalid(format!(
-                "snell obfs mode error: {other}"
-            )));
-        }
+        other => vec![Layer::SimpleObfs(ObfsOptions {
+            mode: SimpleObfsMode::parse(other)
+                .ok_or_else(|| BuildError::invalid(format!("snell obfs mode error: {other}")))?,
+            host: if opts.obfs_host.is_empty() {
+                "bing.com".to_string()
+            } else {
+                opts.obfs_host.clone()
+            },
+            port: opts.port.to_string(),
+            clock: ctx.clock.clone(),
+        })],
     };
     let link = Link {
         stack: TransportStack::new(layers, ctx.tasks.clone()),
         transport_host,
         ..Link::plain(def, &opts.server, opts.port, &ctx.tasks)
     };
-    let info = link
-        .egress
-        .info(OutboundKind::Snell, &opts.server, opts.port, def.common.udp);
+    let info = link.egress.info(def, &opts.server, opts.port);
     let psk = opts.psk.as_bytes().to_vec();
     Ok(match version {
         Version::V6(mode) => Arc::new(v6::SnellV6 {
@@ -246,11 +228,12 @@ pub(crate) fn build(
             mode,
             reuse: opts.reuse,
         }),
-        Version::Legacy(version) => Arc::new(Snell {
+        Version::Legacy(version, scheme) => Arc::new(Snell {
             info,
             link,
             psk,
             version,
+            scheme,
             reuse: version == 2 || (version == 4 && opts.reuse),
         }),
     })

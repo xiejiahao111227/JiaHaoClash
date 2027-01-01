@@ -8,13 +8,14 @@ use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use concord_common::session_slot::SessionSlot;
 use concord_common::{
-    Address, BoxStream, DialCx, DialEnv, Initiator, Outbound, OutboundInfo, OutboundKind,
-    PacketSession, Tasks,
+    Address, BoxStream, DialCx, IdleConnections, Outbound, OutboundInfo, PacketSession, Tasks,
 };
+use concord_config::net::parse_unsigned_ranges;
 use concord_config::proxy::{Hysteria2Opts, ProxyDef};
 use concord_quic::{
-    BbrProfile, Brutal, Hop, MAX_IDLE, ObfsSpec, QuicStream, SharedConn, Transport, bbr_window,
+    Brutal, GeckoOptions, Hop, MAX_IDLE, ObfsSpec, QuicStream, SharedConn, Transport, bbr_window,
     io_error, or_default,
 };
 use quinn::congestion::ControllerFactory;
@@ -25,9 +26,9 @@ use self::udp::{Hub, Hy2Packets};
 use crate::ctx::{BuildCtx, BuildError};
 use crate::lazy::{HeadFirst, Kick};
 use crate::node::Egress;
-use crate::quic::{LinkTransport, QuicLink, node_crypto};
-use crate::session_slot::{Dial, SessionSlot};
-use crate::util::{parse_bps, parse_ports};
+use crate::quic::{LinkTransport, QuicLink, bbr_profile, node_crypto};
+use crate::tlsmap::check_identity;
+use crate::util::parse_bps;
 
 /// quic-go's MaxDatagramSize, the `max_datagram_frame_size` a Hysteria2 server sees from
 /// sing-box and mihomo; quinn would advertise its receive buffer instead.
@@ -154,54 +155,35 @@ impl Hysteria2 {
         }))
     }
 
+    /// Under a handshake timeout it outlives the caller, as sing-quic's does, for later dials to use.
     async fn offer(&self, cx: &DialCx<'_>) -> io::Result<Arc<Hy2Conn>> {
-        if cx.barred().is_some() {
-            let limit = match (self.handshake_timeout, cx.remaining()) {
-                (Some(a), Some(b)) => Some(a.min(b)),
-                (a, b) => a.or(b),
-            };
-            return match limit {
-                Some(limit) => tokio::time::timeout(limit, self.establish(cx))
-                    .await
-                    .unwrap_or_else(|_| Err(io::Error::from(io::ErrorKind::TimedOut))),
-                None => self.establish(cx).await,
-            };
-        }
-        match self.handshake_timeout {
-            None => {
-                self.current
-                    .offer(
-                        cx,
-                        Hy2Conn::alive,
-                        async |cx| self.establish(cx).await,
-                        |conn| conn.close(),
-                    )
-                    .await
-            }
-            Some(limit) => {
-                self.current
-                    .offer_detached(Hy2Conn::alive, cx.remaining(), |dial| {
-                        self.start_dial(cx.env.clone(), limit, dial);
-                    })
-                    .await
-            }
-        }
-    }
-
-    /// sing-quic's offer with a handshake timeout: the handshake runs on its own under that
-    /// limit, so a caller that gives up does not cancel a connection later dials can still use.
-    fn start_dial(&self, env: DialEnv, limit: Duration, dial: Dial<Hy2Conn>) {
+        let Some(limit) = self.handshake_timeout else {
+            return self
+                .current
+                .offer(
+                    cx,
+                    Hy2Conn::alive,
+                    async |cx| self.establish(cx).await,
+                    |conn| conn.close(),
+                )
+                .await;
+        };
         let me = self.me.clone();
-        self.link.tasks.spawn(async move {
-            let Some(me) = me.upgrade() else {
-                return;
-            };
-            let cx = DialCx::new(&env, Initiator::Proxy, None);
-            let made = tokio::time::timeout(limit, me.establish(&cx))
-                .await
-                .unwrap_or_else(|_| Err(io::Error::from(io::ErrorKind::TimedOut)));
-            me.current.settle(dial, made, |conn| conn.close());
-        });
+        self.current
+            .offer_detached(
+                cx,
+                &self.link.tasks,
+                limit,
+                Hy2Conn::alive,
+                move |cx| {
+                    Box::pin(async move {
+                        let me = me.upgrade().ok_or(io::ErrorKind::NotConnected)?;
+                        me.establish(cx).await
+                    })
+                },
+                |conn| conn.close(),
+            )
+            .await
     }
 
     async fn open_stream(
@@ -253,6 +235,10 @@ impl Outbound for Hysteria2 {
         if let Some(conn) = self.current.reset() {
             conn.close();
         }
+    }
+
+    fn idle(&self) -> Option<&dyn IdleConnections> {
+        Some(&self.current)
     }
 }
 
@@ -323,7 +309,7 @@ pub(crate) fn transport(
 }
 
 fn initial_controller(opts: &Hysteria2Opts) -> Arc<dyn ControllerFactory + Send + Sync> {
-    BbrProfile::parse(&opts.bbr_profile).hysteria2_factory(bbr_window(opts.cwnd))
+    bbr_profile(opts.bbr_profile).hysteria2_factory(bbr_window(opts.cwnd))
 }
 
 fn obfs_spec(opts: &Hysteria2Opts) -> Result<ObfsSpec, BuildError> {
@@ -336,15 +322,15 @@ fn obfs_spec(opts: &Hysteria2Opts) -> Result<ObfsSpec, BuildError> {
     let password = opts.obfs_password.as_bytes().to_vec();
     let spec = match opts.obfs.as_str() {
         "salamander" => ObfsSpec::Salamander(password),
-        "gecko" => ObfsSpec::Gecko {
+        "gecko" => GeckoOptions::new(
             password,
-            min: opts.obfs_min_packet_size as usize,
-            max: opts.obfs_max_packet_size as usize,
-        },
+            opts.obfs_min_packet_size as usize,
+            opts.obfs_max_packet_size as usize,
+        )
+        .map(ObfsSpec::Gecko)
+        .map_err(|err| BuildError::invalid(err.to_string()))?,
         other => return Err(BuildError::invalid(format!("unknown obfs type: {other}"))),
     };
-    spec.check()
-        .map_err(|err| BuildError::invalid(err.to_string()))?;
     Ok(spec)
 }
 
@@ -361,7 +347,12 @@ fn build_hy2(
     opts: &Hysteria2Opts,
     ctx: &BuildCtx,
 ) -> Result<Arc<Hysteria2>, BuildError> {
-    let ports = parse_ports(&opts.ports)?;
+    check_identity(&opts.tls, ctx)?;
+    let ports: Vec<u16> = parse_unsigned_ranges(&opts.ports)
+        .map_err(|err| BuildError::invalid(format!("invalid ports: {err}")))?
+        .into_iter()
+        .flat_map(|(low, high)| low..=high)
+        .collect();
     if opts.port == 0 && ports.is_empty() {
         return Err(BuildError::invalid("invalid port"));
     }
@@ -373,7 +364,7 @@ fn build_hy2(
             ));
         }
         Some(_) if !def.common.dialer_proxy.is_empty() => {
-            return Err(BuildError::unsupported(
+            return Err(BuildError::unavailable(
                 "hysteria2 realm-opts cannot be combined with dialer-proxy",
             ));
         }
@@ -385,6 +376,7 @@ fn build_hy2(
         let (min, max) = hop_interval(&opts.hop_interval)?;
         Some(Hop { ports, min, max })
     };
+    let obfs = obfs_spec(opts)?;
     let (server_name, tls) = node_crypto(&opts.tls, &opts.server, "h3", ctx)?;
     let port = if opts.port == 0 {
         hop.as_ref()
@@ -418,15 +410,13 @@ fn build_hy2(
             },
             initial: initial_controller(opts),
         },
-        obfs: obfs_spec(opts)?,
+        obfs,
         hop,
         tasks: ctx.tasks.clone(),
     };
     Ok(Arc::new_cyclic(|me| Hysteria2 {
         me: me.clone(),
-        info: link
-            .egress
-            .info(OutboundKind::Hysteria2, &opts.server, opts.port, true),
+        info: link.egress.info(def, &opts.server, opts.port),
         link,
         realm,
         password: opts.password.clone(),
@@ -447,6 +437,8 @@ fn build_hy2(
 mod tests {
     use std::sync::atomic::Ordering;
 
+    use concord_common::{DialEnv, Initiator};
+
     use super::*;
 
     #[test]
@@ -460,7 +452,7 @@ mod tests {
     }
 
     fn build_node(extra: serde_json::Value) -> Result<Arc<dyn Outbound>, BuildError> {
-        use concord_config::{Capabilities, ProxyParse, parse_proxy};
+        use concord_config::{Capabilities, parse_proxy};
         let mut node = serde_json::json!({
             "name": "n", "type": "hysteria2", "server": "203.0.113.1", "port": 443, "password": "pw",
             "realm-opts": {
@@ -471,17 +463,29 @@ mod tests {
         node.as_object_mut()
             .unwrap()
             .extend(extra.as_object().unwrap().clone());
-        let Ok(ProxyParse::Ok(def)) = parse_proxy(node.as_object().unwrap(), &Capabilities::full())
-        else {
+        let Ok(def) = parse_proxy(node.as_object().unwrap(), &Capabilities::full()) else {
             panic!("the node should parse");
         };
-        crate::build_outbound(
+        crate::build::build_usable(
             &def,
             &BuildCtx::new(
                 concord_tls::TrustStore::new(b"", Vec::new()),
                 crate::testing::test_tasks(),
             ),
         )
+    }
+
+    #[test]
+    fn hopping_ports_are_written_as_mihomo_reads_them() {
+        let built = |ports: &str| {
+            build_node(serde_json::json!({"ports": ports, "realm-opts": {"enable": false}})).is_ok()
+        };
+        let many = |count: usize| vec!["1000"; count].join(",");
+        assert!(built("*"));
+        assert!(built("[80]"));
+        assert!(built(&many(28)));
+        assert!(!built("+5"));
+        assert!(!built(&many(29)));
     }
 
     #[test]
@@ -497,7 +501,7 @@ mod tests {
         let chained = build_node(serde_json::json!({"dialer-proxy": "other"}))
             .err()
             .unwrap();
-        assert!(chained.is_unsupported());
+        assert!(matches!(chained, crate::BuildError::Unavailable(_)));
         let off = build_node(serde_json::json!({
             "ports": "1000-2000",
             "realm-opts": {"enable": false, "server-url": "https://realm.test"},
@@ -509,17 +513,16 @@ mod tests {
         clippy::disallowed_methods,
         reason = "a loopback socket that never answers"
     )]
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_caller_that_gives_up_leaves_the_handshake_running() {
-        use concord_config::{Capabilities, ProxyParse, parse_proxy};
+        use concord_config::{Capabilities, parse_proxy};
         let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let node = serde_json::json!({
             "name": "n", "type": "hysteria2", "server": "127.0.0.1",
             "port": silent.local_addr().unwrap().port(), "password": "pw",
             "handshake-timeout": 1,
         });
-        let Ok(ProxyParse::Ok(def)) = parse_proxy(node.as_object().unwrap(), &Capabilities::full())
-        else {
+        let Ok(def) = parse_proxy(node.as_object().unwrap(), &Capabilities::full()) else {
             panic!("does not parse");
         };
         let concord_config::proxy::ProxyKind::Hysteria2(opts) = &def.kind else {
@@ -535,12 +538,12 @@ mod tests {
         let cx = DialCx::new(&env, Initiator::Other, Some(soon));
         let err = built.offer(&cx).await.err().unwrap();
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
-        assert!(built.current.dialing_detached());
 
+        let joined = tokio::time::Instant::now();
         let cx = DialCx::new(&env, Initiator::Other, None);
         let err = built.offer(&cx).await.err().unwrap();
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
-        assert!(!built.current.dialing_detached());
+        assert!(joined.elapsed() < Duration::from_secs(1));
     }
 
     /// A server that lets every client in and counts the connections it accepts.
@@ -667,7 +670,7 @@ mod tests {
     async fn a_connection_made_across_a_reset_is_not_kept() {
         use std::sync::atomic::Ordering;
 
-        use concord_config::{Capabilities, ProxyParse, parse_proxy};
+        use concord_config::{Capabilities, parse_proxy};
         for extra in [
             serde_json::json!({}),
             serde_json::json!({"handshake-timeout": 5}),
@@ -680,9 +683,7 @@ mod tests {
             node.as_object_mut()
                 .unwrap()
                 .extend(extra.as_object().unwrap().clone());
-            let Ok(ProxyParse::Ok(def)) =
-                parse_proxy(node.as_object().unwrap(), &Capabilities::full())
-            else {
+            let Ok(def) = parse_proxy(node.as_object().unwrap(), &Capabilities::full()) else {
                 panic!("does not parse");
             };
             let concord_config::proxy::ProxyKind::Hysteria2(opts) = &def.kind else {
@@ -712,21 +713,20 @@ mod tests {
                 .unwrap();
             assert_eq!(
                 accepted.load(Ordering::SeqCst),
-                2,
-                "{extra}: the next dial took the connection made before the reset"
+                1,
+                "{extra}: the dial the reset ended still reached the server"
             );
             assert!(outcome.is_err(), "{extra}");
         }
     }
 
     fn tracked_hy2(port: u16, tracked: &crate::testing::Tracked) -> Arc<Hysteria2> {
-        use concord_config::{Capabilities, ProxyParse, parse_proxy};
+        use concord_config::{Capabilities, parse_proxy};
         let node = serde_json::json!({
             "name": "n", "type": "hysteria2", "server": "localhost", "port": port,
             "password": "pw", "sni": "localhost", "skip-cert-verify": true,
         });
-        let Ok(ProxyParse::Ok(def)) = parse_proxy(node.as_object().unwrap(), &Capabilities::full())
-        else {
+        let Ok(def) = parse_proxy(node.as_object().unwrap(), &Capabilities::full()) else {
             panic!("does not parse");
         };
         let concord_config::proxy::ProxyKind::Hysteria2(opts) = &def.kind else {
@@ -775,13 +775,12 @@ mod tests {
 
     #[tokio::test]
     async fn running_out_of_descriptors_reaches_the_callers_of_a_shared_handshake() {
-        use concord_config::{Capabilities, ProxyParse, parse_proxy};
+        use concord_config::{Capabilities, parse_proxy};
         let node = serde_json::json!({
             "name": "n", "type": "hysteria2", "server": "127.0.0.1", "port": 9,
             "password": "pw", "handshake-timeout": 5,
         });
-        let Ok(ProxyParse::Ok(def)) = parse_proxy(node.as_object().unwrap(), &Capabilities::full())
-        else {
+        let Ok(def) = parse_proxy(node.as_object().unwrap(), &Capabilities::full()) else {
             panic!("does not parse");
         };
         let concord_config::proxy::ProxyKind::Hysteria2(opts) = &def.kind else {
@@ -804,7 +803,7 @@ mod tests {
     }
 
     fn loopback_hy2(port: u16, extra: serde_json::Value) -> Arc<Hysteria2> {
-        use concord_config::{Capabilities, ProxyParse, parse_proxy};
+        use concord_config::{Capabilities, parse_proxy};
         let mut node = serde_json::json!({
             "name": "n", "type": "hysteria2", "server": "127.0.0.1", "port": port,
             "password": "pw", "sni": "localhost", "skip-cert-verify": true,
@@ -812,8 +811,7 @@ mod tests {
         node.as_object_mut()
             .unwrap()
             .extend(extra.as_object().unwrap().clone());
-        let Ok(ProxyParse::Ok(def)) = parse_proxy(node.as_object().unwrap(), &Capabilities::full())
-        else {
+        let Ok(def) = parse_proxy(node.as_object().unwrap(), &Capabilities::full()) else {
             panic!("does not parse");
         };
         let concord_config::proxy::ProxyKind::Hysteria2(opts) = &def.kind else {
@@ -874,6 +872,43 @@ mod tests {
             .await
             .expect("timed out waiting on test barrier")
             .expect("test channel closed")
+    }
+
+    #[cfg(target_vendor = "apple")]
+    #[tokio::test]
+    async fn a_session_whose_socket_fails_is_dialed_again_by_the_next_flow() {
+        use std::net::{Shutdown, TcpStream};
+        use std::os::fd::OwnedFd;
+        use std::sync::atomic::Ordering;
+
+        let (port, accepted, _server) = accepting_server(|_| {});
+        let built = loopback_hy2(port, serde_json::json!({}));
+        let (sockets, env) = crate::testing::WatchedSockets::env();
+        let cx = DialCx::new(&env, Initiator::Other, None);
+
+        let dead = built.offer(&cx).await.unwrap();
+        let socket = concord_common::sync::lock(&sockets.udp).remove(0);
+        let broken = std::time::Instant::now();
+        TcpStream::from(OwnedFd::from(socket))
+            .shutdown(Shutdown::Read)
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), dead.shared.quic.conn.closed())
+            .await
+            .expect("the session outlived its socket");
+
+        sockets.offline.store(true, Ordering::SeqCst);
+        assert!(built.offer(&cx).await.is_err());
+        assert_eq!(
+            sockets.binds.load(Ordering::SeqCst),
+            2,
+            "one dial for one flow"
+        );
+
+        sockets.offline.store(false, Ordering::SeqCst);
+        let fresh = built.offer(&cx).await.unwrap();
+        assert!(!Arc::ptr_eq(&dead, &fresh));
+        assert_eq!(accepted.load(Ordering::SeqCst), 2);
+        assert!(broken.elapsed() < Duration::from_secs(5));
     }
 
     #[tokio::test]
@@ -1037,8 +1072,7 @@ mod tests {
                 "{extra}: expected first open_bi error to be preserved, got: {err}"
             );
             assert_eq!(accepted.load(Ordering::SeqCst), 1, "{extra}");
-            assert!(!built.current.dialing_detached(), "{extra}");
-            assert!(built.current.get(|_| true).0.is_none(), "{extra}");
+            assert!(built.current.get(|_| true).is_none(), "{extra}");
         }
 
         let (port, accepted, _server) = accepting_server_tuned(

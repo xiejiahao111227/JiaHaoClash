@@ -25,11 +25,10 @@ pub enum ClientFingerprint {
     Chrome120,
     Firefox120,
     Safari16,
-    None,
 }
 
 impl ClientFingerprint {
-    pub const ALL: [ClientFingerprint; 13] = [
+    pub const ALL: [ClientFingerprint; 12] = [
         Self::Chrome,
         Self::Firefox,
         Self::Safari,
@@ -42,7 +41,6 @@ impl ClientFingerprint {
         Self::Chrome120,
         Self::Firefox120,
         Self::Safari16,
-        Self::None,
     ];
 
     pub fn name(self) -> &'static str {
@@ -59,7 +57,6 @@ impl ClientFingerprint {
             Self::Chrome120 => "chrome120",
             Self::Firefox120 => "firefox120",
             Self::Safari16 => "safari16",
-            Self::None => "none",
         }
     }
 
@@ -79,9 +76,9 @@ impl ClientFingerprint {
         })
     }
 
-    /// The table entry that describes this value, `None` for `Random` and
-    /// `None`, which have no hello of their own.
-    pub fn spec(self) -> Option<&'static FingerprintSpec> {
+    /// The table entry that describes this value, `None` for `Random`, which has no hello of
+    /// its own.
+    pub(crate) fn spec(self) -> Option<&'static FingerprintSpec> {
         Some(match self {
             Self::Chrome => &CHROME,
             Self::Chrome120 => &CHROME_120,
@@ -94,7 +91,7 @@ impl ClientFingerprint {
             Self::Edge => &EDGE,
             Self::Qihoo360 => &QIHOO_360,
             Self::Qq => &QQ,
-            Self::Random | Self::None => return Option::None,
+            Self::Random => return None,
         })
     }
 
@@ -103,10 +100,9 @@ impl ClientFingerprint {
     /// of every hello it builds and cannot send `record_size_limit`,
     /// `delegated_credentials` or ALPS, so only the Chrome family is
     /// reproducible; REALITY encodes its hello itself and ignores this.
-    pub fn effective(self) -> (ClientFingerprint, Option<&'static str>) {
+    pub(crate) fn effective(self) -> (ClientFingerprint, Option<&'static str>) {
         match self {
-            Self::Chrome | Self::Chrome120 | Self::None => (self, Option::None),
-            Self::Random => (self, Option::None),
+            Self::Chrome | Self::Chrome120 | Self::Random => (self, None),
             Self::Edge | Self::Qq => (
                 Self::Chrome120,
                 Some("client-fingerprint is approximated by chrome120 on TLS backends"),
@@ -143,9 +139,6 @@ impl FromStr for ClientFingerprint {
     type Err = TlsError;
 
     fn from_str(value: &str) -> Result<Self, TlsError> {
-        if value.is_empty() {
-            return Ok(Self::None);
-        }
         Self::ALL
             .into_iter()
             .find(|fp| fp.name() == value)
@@ -205,7 +198,9 @@ pub struct EchGrease {
 
 #[derive(Debug)]
 pub struct FingerprintSpec {
-    pub name: &'static str,
+    /// What a client with this hello calls itself while it browses a cover site; `None` does not
+    /// browse.
+    pub user_agent: Option<&'static str>,
     pub grease: bool,
     /// Chrome 106 and later randomise extension order per connection.
     pub permute_extensions: bool,
@@ -309,7 +304,7 @@ const CHROME_120_EXTENSIONS: &[Ext] = &[
 ];
 
 pub static CHROME: FingerprintSpec = FingerprintSpec {
-    name: "chrome",
+    user_agent: Some("Chrome"),
     grease: true,
     permute_extensions: true,
     tls13: true,
@@ -338,7 +333,7 @@ pub static CHROME: FingerprintSpec = FingerprintSpec {
 };
 
 pub static CHROME_120: FingerprintSpec = FingerprintSpec {
-    name: "chrome120",
+    user_agent: Some("Chrome"),
     grease: true,
     permute_extensions: true,
     tls13: true,
@@ -357,7 +352,7 @@ pub static CHROME_120: FingerprintSpec = FingerprintSpec {
 };
 
 pub static EDGE: FingerprintSpec = FingerprintSpec {
-    name: "edge",
+    user_agent: Some("Edge"),
     grease: true,
     permute_extensions: false,
     tls13: true,
@@ -394,7 +389,7 @@ pub static EDGE: FingerprintSpec = FingerprintSpec {
 };
 
 pub static QQ: FingerprintSpec = FingerprintSpec {
-    name: "qq",
+    user_agent: Some("QQBrowser"),
     grease: true,
     permute_extensions: false,
     tls13: true,
@@ -443,7 +438,7 @@ const FIREFOX_SIGALGS: &[u16] = &[
 const FIREFOX_DELEGATED_CREDENTIALS: &[u16] = &[0x0403, 0x0503, 0x0603, 0x0203];
 
 pub static FIREFOX: FingerprintSpec = FingerprintSpec {
-    name: "firefox",
+    user_agent: Some("Firefox"),
     grease: false,
     permute_extensions: false,
     tls13: true,
@@ -501,7 +496,7 @@ const APPLE_GROUPS: &[u16] = &[GREASE, GROUP_X25519, GROUP_P256, 0x0018, 0x0019]
 const APPLE_VERSIONS: &[u16] = &[GREASE, TLS13, TLS12, 0x0302, 0x0301];
 
 pub static SAFARI: FingerprintSpec = FingerprintSpec {
-    name: "safari",
+    user_agent: Some("Safari"),
     grease: true,
     permute_extensions: false,
     tls13: true,
@@ -552,7 +547,7 @@ pub static SAFARI: FingerprintSpec = FingerprintSpec {
 };
 
 pub static IOS: FingerprintSpec = FingerprintSpec {
-    name: "ios",
+    user_agent: Some("iOS"),
     grease: true,
     permute_extensions: false,
     tls13: true,
@@ -592,7 +587,7 @@ pub static IOS: FingerprintSpec = FingerprintSpec {
 
 /// TLS 1.2 only: it has no key share, so REALITY cannot use it.
 pub static ANDROID: FingerprintSpec = FingerprintSpec {
-    name: "android",
+    user_agent: None,
     grease: false,
     permute_extensions: false,
     tls13: false,
@@ -625,7 +620,7 @@ pub static ANDROID: FingerprintSpec = FingerprintSpec {
 
 /// TLS 1.2 only, with NPN and Channel ID.
 pub static QIHOO_360: FingerprintSpec = FingerprintSpec {
-    name: "360",
+    user_agent: None,
     grease: false,
     permute_extensions: false,
     tls13: false,
@@ -668,10 +663,6 @@ mod tests {
         for fp in ClientFingerprint::ALL {
             assert_eq!(fp.name().parse::<ClientFingerprint>().unwrap(), fp);
         }
-        assert_eq!(
-            "".parse::<ClientFingerprint>().unwrap(),
-            ClientFingerprint::None
-        );
         assert!("netscape".parse::<ClientFingerprint>().is_err());
     }
 
@@ -701,13 +692,8 @@ mod tests {
         for fp in ClientFingerprint::ALL {
             let Some(spec) = fp.spec() else { continue };
             let has = spec.cipher_suites.contains(&GREASE);
-            assert_eq!(has, spec.grease, "{}", spec.name);
-            assert_eq!(
-                spec.extensions.contains(&Ext::Grease),
-                spec.grease,
-                "{}",
-                spec.name
-            );
+            assert_eq!(has, spec.grease, "{fp}");
+            assert_eq!(spec.extensions.contains(&Ext::Grease), spec.grease, "{fp}");
         }
     }
 
@@ -715,7 +701,7 @@ mod tests {
     fn key_shares_follow_the_offered_groups() {
         for fp in ClientFingerprint::ALL {
             let Some(spec) = fp.spec() else { continue };
-            assert_eq!(spec.tls13, !spec.key_shares.is_empty(), "{}", spec.name);
+            assert_eq!(spec.tls13, !spec.key_shares.is_empty(), "{fp}");
             for share in spec.key_shares {
                 let group = match share {
                     KeyShareKind::Grease => GREASE,
@@ -725,7 +711,7 @@ mod tests {
                     }
                     KeyShareKind::P256 => GROUP_P256,
                 };
-                assert!(spec.groups.contains(&group), "{} {group:04x}", spec.name);
+                assert!(spec.groups.contains(&group), "{fp} {group:04x}");
             }
         }
     }

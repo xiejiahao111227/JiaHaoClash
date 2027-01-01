@@ -144,14 +144,6 @@ impl DirectPacketSession {
         read(&self.socket)
     }
 
-    pub fn local_addr(&self) -> io::Result<SocketAddr> {
-        match &*self.io() {
-            Io::Tokio(socket) => socket.local_addr(),
-            Io::Watched { socket, .. } => socket.local_addr(),
-            Io::Closed => Err(gone()),
-        }
-    }
-
     fn poll_name(&self, cx: &mut Context<'_>, host: &str) -> Poll<io::Result<IpAddr>> {
         let mut names = lock(&self.names);
         if let Some(ip) = names.known.get(host) {
@@ -283,19 +275,28 @@ impl PacketSession for DirectPacketSession {
     fn poll_send_with(
         &self,
         cx: &mut Context<'_>,
-        _ticket: Option<&mut concord_common::waiters::Ticket>,
+        ticket: Option<&mut concord_common::waiters::Ticket>,
         pkt: &mut PacketBuf,
+        dst: &Address,
+    ) -> Poll<io::Result<()>> {
+        self.poll_send_slice(cx, ticket, &mut None, pkt.as_slice(), dst)
+    }
+
+    fn poll_send_slice(
+        &self,
+        cx: &mut Context<'_>,
+        _ticket: Option<&mut concord_common::waiters::Ticket>,
+        _copy: &mut Option<PacketBuf>,
+        payload: &[u8],
         dst: &Address,
     ) -> Poll<io::Result<()>> {
         if self.closed.load(Ordering::Relaxed) {
             return Poll::Ready(Err(io::Error::from(io::ErrorKind::BrokenPipe)));
         }
         match dst {
-            Address::Socket(addr) => self.poll_send_to(cx, pkt.as_slice(), *addr),
+            Address::Socket(addr) => self.poll_send_to(cx, payload, *addr),
             Address::Domain(host, port) => match self.poll_name(cx, host) {
-                Poll::Ready(Ok(ip)) => {
-                    self.poll_send_to(cx, pkt.as_slice(), SocketAddr::new(ip, *port))
-                }
+                Poll::Ready(Ok(ip)) => self.poll_send_to(cx, payload, SocketAddr::new(ip, *port)),
                 Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
                 Poll::Pending => Poll::Pending,
             },
@@ -475,6 +476,16 @@ mod tests {
     use super::*;
     use crate::Sockets;
     use crate::test_support::{FakePlatform, MapResolver, env, loopback_udp};
+
+    impl DirectPacketSession {
+        fn local_addr(&self) -> io::Result<SocketAddr> {
+            match &*self.io() {
+                Io::Tokio(socket) => socket.local_addr(),
+                Io::Watched { socket, .. } => socket.local_addr(),
+                Io::Closed => Err(gone()),
+            }
+        }
+    }
 
     async fn session_to(
         resolver: Arc<MapResolver>,
@@ -704,6 +715,56 @@ mod tests {
             got,
             [(b"one".to_vec(), source.clone()), (b"two".to_vec(), source)]
         );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+    #[tokio::test]
+    #[allow(clippy::disallowed_methods, reason = "loopback sockets")]
+    async fn a_receive_retried_after_an_empty_read_keeps_its_limit() {
+        /// Queues three replies after a read that found nothing, and stays ready.
+        struct Late {
+            peer: std::net::UdpSocket,
+            to: SocketAddr,
+        }
+
+        impl SocketWatch for Late {
+            fn poll_read_ready(&self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn try_read(&self, read: &mut dyn FnMut() -> io::Result<usize>) -> io::Result<usize> {
+                let received = read();
+                if received.is_err() {
+                    for _ in 0..3 {
+                        self.peer.send_to(b"late", self.to)?;
+                    }
+                    // Loopback delivers in order, so the replies are queued once this is.
+                    self.peer.send_to(b"last", self.peer.local_addr()?)?;
+                    self.peer.recv(&mut [0; 4])?;
+                }
+                received
+            }
+        }
+
+        struct Watcher(Arc<Late>);
+
+        impl SocketWatcher for Watcher {
+            fn watch(&self, _socket: Arc<std::net::UdpSocket>) -> io::Result<Arc<dyn SocketWatch>> {
+                Ok(self.0.clone())
+            }
+        }
+
+        let (session, _platform, _peer) = session_to(Arc::new(MapResolver::default())).await;
+        let to = SocketAddr::from(([127, 0, 0, 1], session.local_addr().unwrap().port()));
+        let peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        session.watch(&Watcher(Arc::new(Late { peer, to })));
+
+        let mut batch = RecvBatch::default();
+        let cx = &mut Context::from_waker(Waker::noop());
+        let polled = batch.limited(1, |batch| session.poll_recv_batch(cx, batch));
+
+        assert!(matches!(polled, Poll::Ready(Ok(()))));
+        assert_eq!(batch.iter().count(), 1);
     }
 
     #[cfg(target_os = "linux")]

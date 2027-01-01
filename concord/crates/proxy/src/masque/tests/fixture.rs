@@ -84,6 +84,16 @@ pub(super) struct Server {
     task: tokio::task::JoinHandle<()>,
 }
 
+impl Server {
+    /// Returns once no HTTP/3 connection is open.
+    pub(super) async fn drained(&self) {
+        let endpoint = self.endpoint.as_ref().unwrap();
+        tokio::time::timeout(Duration::from_secs(5), endpoint.wait_idle())
+            .await
+            .expect("the idle connection stayed open");
+    }
+}
+
 impl Drop for Server {
     fn drop(&mut self) {
         self.task.abort();
@@ -120,6 +130,8 @@ pub(super) struct H3Options {
     pub(super) disable_quic_datagrams: bool,
     pub(super) reject_port: Option<u16>,
     pub(super) body_error: bool,
+    /// Sends a GOAWAY once the connection has its first request.
+    pub(super) goaway_after_first: bool,
 }
 
 pub(super) async fn h3_server(l4: bool, status: u16) -> Server {
@@ -164,6 +176,9 @@ pub(super) async fn h3_server_options(l4: bool, status: u16, options: H3Options)
                     .await
                     .unwrap();
                 while let Ok(Some(resolver)) = h3.accept().await {
+                    if options.goaway_after_first {
+                        h3.shutdown(0).await.unwrap();
+                    }
                     let conn = conn.clone();
                     let requests = requests.clone();
                     let options = options.clone();

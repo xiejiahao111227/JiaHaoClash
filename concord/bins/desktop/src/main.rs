@@ -15,6 +15,7 @@ use std::time::Duration;
 use concord_api::{Control, ControlOptions, EventBus, LogBridge};
 use concord_engine::{Engine, EngineConfig};
 use concord_ipc::{FramedChannel, Token};
+use concord_platform::is_privileged;
 use concord_rpc::Server;
 use tokio::runtime::Builder;
 use tokio_util::sync::CancellationToken;
@@ -52,6 +53,10 @@ fn main() -> ExitCode {
     if concord_platform::is_setuid_elevated() && (first == "-t" || first == "run") {
         eprintln!("[ERROR] standalone modes are disabled when running setuid");
         return ExitCode::FAILURE;
+    }
+    if first == "--version" && args.next().is_none() {
+        println!("{}", concord_engine::VERSION);
+        return ExitCode::SUCCESS;
     }
     if first == "-t" {
         return match check::parse(args) {
@@ -128,7 +133,7 @@ fn control(errors_to_stderr: bool, profile_controller: bool) -> Arc<Control> {
         ControlOptions {
             privileged: is_privileged(),
             capabilities: Vec::new(),
-            build: env!("CARGO_PKG_VERSION").to_owned(),
+            build: concord_engine::VERSION.to_owned(),
             profile_controller,
         },
     )
@@ -187,18 +192,6 @@ fn read_token(stdin: impl BufRead) -> Result<Token, &'static str> {
 }
 
 #[cfg(unix)]
-#[allow(unsafe_code, reason = "geteuid takes no arguments and cannot fail")]
-fn is_privileged() -> bool {
-    // SAFETY: see the allow above.
-    unsafe { libc::geteuid() == 0 }
-}
-
-#[cfg(windows)]
-fn is_privileged() -> bool {
-    concord_platform::HomeDir::process_is_elevated()
-}
-
-#[cfg(unix)]
 async fn termination() {
     use tokio::signal::unix::{SignalKind, signal};
     let Ok(mut terminate) = signal(SignalKind::terminate()) else {
@@ -244,7 +237,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn desktop_control_reports_process_elevation_and_enforces_embedded_read_scope() {
         use concord_api::ControlService;
-        use concord_proto::types::{ConfigDecryptParams, ConfigValidateParams, Output, ProfileRef};
+        use concord_proto::types::{ConfigValidateParams, ProfileRef};
 
         let embedded = super::control(false, false);
         assert_eq!(embedded.info().platform.privileged, super::is_privileged());
@@ -277,21 +270,20 @@ mod tests {
                 .is_empty()
         );
 
-        let embedded_decrypt = embedded
-            .config_decrypt(ConfigDecryptParams {
-                profile,
-                key: String::new(),
-                output: Output::Inline { inline: true },
-            })
-            .await;
+        let refused = !embedded
+            .config_validate(ConfigValidateParams { profile })
+            .await
+            .unwrap()
+            .issues
+            .is_empty();
         if super::is_privileged() {
             assert!(
-                embedded_decrypt.is_err(),
+                refused,
                 "elevated desktop embedded Control must fail closed before core.init"
             );
         } else {
             assert!(
-                embedded_decrypt.is_ok(),
+                !refused,
                 "unprivileged desktop embedded Control must allow reads before core.init"
             );
         }

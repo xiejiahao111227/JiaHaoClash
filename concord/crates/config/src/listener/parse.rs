@@ -1,22 +1,31 @@
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
+use concord_common::http_text::percent_decode;
+use concord_common::plugin::SimpleObfsMode;
 use indexmap::IndexMap;
 use serde_json::Value;
 
+mod anytls;
 mod jls;
+mod masque;
 mod masquerade;
 mod mieru;
+mod naive;
 mod quic;
 mod reality;
 mod shadow_tls;
 mod shadowquic;
 mod snell;
+mod trusttunnel;
 mod unsupported;
 mod xhttp;
 
+use self::anytls::anytls_server;
 use self::jls::jls;
+use self::masque::masque_server;
 use self::mieru::mieru_server;
+use self::naive::naive_server;
 use self::quic::{
     hysteria2_realm_server, hysteria2_server, quic_ech_refusal, quic_tls, tuic_server,
 };
@@ -24,17 +33,21 @@ use self::reality::reality;
 use self::shadow_tls::shadow_tls;
 use self::shadowquic::shadowquic_server;
 use self::snell::snell_server;
+use self::trusttunnel::trusttunnel_server;
 use super::tunnel::{bind_addr, parse_networks, parse_tunnel};
 use super::*;
 use crate::Map;
+use crate::congestion::{BbrProfile, bbr_profile};
 use crate::error::{ConfigError, Result};
+use crate::host_settings::HostSettings;
 use crate::lenient::{Fields, Ignored};
 use crate::net::parse_port_ranges;
 use crate::privileged_port;
 use crate::report::{Cause, Kind, LoadReport, Notice, Platform, SubjectKind};
 
-/// Every `type` mihomo's `listener/parse.go` knows. Those this core does not serve yet are
-/// skipped with a warning rather than refused, since a listener left closed changes no route.
+/// Every `type` mihomo's `listener/parse.go` knows, and `masque`, which it does not. Those
+/// this core does not serve yet are skipped with a warning rather than refused, since a listener
+/// left closed changes no route.
 pub const LISTENER_TYPES: &[&str] = &[
     "socks",
     "http",
@@ -52,13 +65,15 @@ pub const LISTENER_TYPES: &[&str] = &[
     "hysteria2-realm",
     "tuic",
     "shadowquic",
+    "naive",
     "anytls",
     "mieru",
     "sudoku",
     "trusttunnel",
+    "masque",
 ];
 
-const UNSUPPORTED_TYPES: &[&str] = &["tun", "sudoku", "trusttunnel"];
+const UNSUPPORTED_TYPES: &[&str] = &["tun", "sudoku"];
 
 /// Why a listener stays closed while the rest of the profile loads.
 struct Skip(String);
@@ -148,7 +163,7 @@ pub fn from_general(
 
 const DEFAULT_TUIC: &str = "DEFAULT-TUIC";
 
-/// The top-level `tuic-server` (`config/config.go:334-347`), which has no client-auth,
+/// The top-level `tuic-server` (`config/config.go:336-349`), which has no client-auth,
 /// `bbr-profile` or `mux-option`, and which mihomo opens as
 /// `DEFAULT-TUIC` on every address of its comma-separated `listen`; one that fails is
 /// logged and left closed (`listener/listener.go:352-394`).
@@ -170,7 +185,7 @@ fn default_tuic(f: &mut Fields<'_>) -> Result<Option<ListenerDef>> {
         client_auth: ClientAuth::None,
         client_auth_cert: String::new(),
     };
-    let server = tuic_server(f, tls, String::new(), MuxServer::default())?;
+    let server = tuic_server(f, tls, BbrProfile::default(), MuxServer::default())?;
     Ok(Some(ListenerDef {
         name: DEFAULT_TUIC.to_owned(),
         binds: Binds::Addrs(addrs),
@@ -296,7 +311,10 @@ fn global_url(text: &str) -> Result<(String, String, Binds)> {
     let (_, rest) = text.split_once("://").ok_or_else(invalid)?;
     let (userinfo, hosts) = rest.rsplit_once('@').ok_or_else(invalid)?;
     let (user, secret) = userinfo.split_once(':').ok_or_else(invalid)?;
-    let decode = |part: &str| unescape(part).ok_or_else(invalid);
+    let decode = |part: &str| {
+        let decoded = percent_decode(part.as_bytes()).ok_or_else(invalid)?;
+        String::from_utf8(decoded).map_err(|_| invalid())
+    };
     let (user, secret) = (decode(user)?, decode(secret)?);
     let addrs = hosts
         .trim_end_matches('/')
@@ -305,23 +323,6 @@ fn global_url(text: &str) -> Result<(String, String, Binds)> {
         .collect::<Result<Vec<SocketAddr>>>()
         .map_err(|_| invalid())?;
     Ok((user, secret, Binds::Addrs(addrs)))
-}
-
-fn unescape(part: &str) -> Option<String> {
-    let bytes = part.as_bytes();
-    let escapes_whole = bytes.iter().enumerate().all(|(at, byte)| {
-        *byte != b'%'
-            || bytes
-                .get(at + 1..at + 3)
-                .is_some_and(|hex| hex.iter().all(u8::is_ascii_hexdigit))
-    });
-    if !escapes_whole {
-        return None;
-    }
-    let decoded = percent_encoding::percent_decode_str(part)
-        .decode_utf8()
-        .ok()?;
-    Some(decoded.into_owned())
 }
 
 fn parse_listener(map: &Map, platform: Platform) -> R<(ListenerDef, Vec<Ignored>)> {
@@ -338,11 +339,15 @@ fn parse_listener(map: &Map, platform: Platform) -> R<(ListenerDef, Vec<Ignored>
     let binds = base_binds(&mut f)?;
     let rule = f.opt_string("rule")?.filter(|rule| !rule.is_empty());
     let proxy = f.opt_string("proxy")?.filter(|proxy| !proxy.is_empty());
-    let routing_mark = f.mark("routing-mark")?;
+    let mut routing_mark = f.mark("routing-mark")?;
+    let settings = HostSettings::of(platform);
     if UNSUPPORTED_TYPES.contains(&type_name.as_str()) {
         return skip(format!(
             "listener type '{type_name}' is not supported by this core"
         ));
+    }
+    if let Some(reason) = settings.closes(type_name) {
+        return skip(reason);
     }
     if let Some(key) = unsupported::blocked_option(&mut f) {
         return skip(format!("option '{key}' is not supported by this core"));
@@ -366,16 +371,20 @@ fn parse_listener(map: &Map, platform: Platform) -> R<(ListenerDef, Vec<Ignored>
         "anytls" => ListenerKind::AnyTls(anytls_server(&mut f)?),
         "mieru" => ListenerKind::Mieru(mieru_server(&mut f, &binds)?),
         "shadowquic" => ListenerKind::ShadowQuic(Box::new(shadowquic_server(&mut f)?)),
+        "naive" => ListenerKind::Naive(naive_server(&mut f, &binds)?),
+        "trusttunnel" => ListenerKind::TrustTunnel(trusttunnel_server(&mut f)?),
+        "masque" => ListenerKind::Masque(masque_server(&mut f)?),
         "tuic" => {
             let tls = quic_tls(&mut f)?;
-            let bbr_profile = f.string("bbr-profile")?;
+            let bbr_profile = bbr_profile(&mut f)?;
             let mux = mux_option(&mut f)?;
             ListenerKind::Tuic(tuic_server(&mut f, tls, bbr_profile, mux)?)
         }
         other => return skip(format!("listener type '{other}' is not implemented yet")),
     };
-    let ignored = f.take_ignored();
+    let mut ignored = f.take_ignored();
     f.finish()?;
+    ignored.extend(settings.mark(&mut routing_mark, Cause::HostListenerOption, "routing-mark"));
     Ok((
         ListenerDef {
             name,
@@ -495,20 +504,35 @@ fn server_tls(f: &mut Fields<'_>) -> R<Option<TcpTls>> {
     }))
 }
 
+fn client_auth_type(name: &str) -> Option<ClientAuth> {
+    match name {
+        "request" => Some(ClientAuth::Request),
+        "require-any" => Some(ClientAuth::RequireAny),
+        "verify-if-given" => Some(ClientAuth::VerifyIfGiven),
+        "require-and-verify" => Some(ClientAuth::RequireAndVerify),
+        _ => None,
+    }
+}
+
 fn client_auth(f: &mut Fields<'_>) -> Result<(ClientAuth, String)> {
     let kind = f.string("client-auth-type")?;
     let client_auth_cert = f.string("client-auth-cert")?;
-    let mut client_auth = match kind.as_str() {
-        "request" => ClientAuth::Request,
-        "require-any" => ClientAuth::RequireAny,
-        "verify-if-given" => ClientAuth::VerifyIfGiven,
-        "require-and-verify" => ClientAuth::RequireAndVerify,
-        _ => ClientAuth::None,
+    let known = client_auth_type(&kind);
+    let (unset, read_as) = if client_auth_cert.is_empty() {
+        (
+            ClientAuth::None,
+            "unknown type; clients are not asked for a certificate",
+        )
+    } else {
+        (
+            ClientAuth::RequireAndVerify,
+            "unknown type; require-and-verify is used",
+        )
     };
-    if client_auth == ClientAuth::None && !client_auth_cert.is_empty() {
-        client_auth = ClientAuth::RequireAndVerify;
+    if known.is_none() && !matches!(kind.as_str(), "" | "none") {
+        f.warn_skipped(Cause::ListenerClientAuth, "client-auth-type", read_as);
     }
-    Ok((client_auth, client_auth_cert))
+    Ok((known.unwrap_or(unset), client_auth_cert))
 }
 
 fn carriers(f: &mut Fields<'_>) -> Result<HttpCarriers> {
@@ -631,10 +655,9 @@ fn ss_server(f: &mut Fields<'_>) -> R<SsServer> {
             let mode = obfs.string("mode")?;
             obfs.finish()?;
             if enable {
-                match mode.as_str() {
-                    "http" => Some(SimpleObfsMode::Http),
-                    "tls" => Some(SimpleObfsMode::Tls),
-                    other => return skip(format!("unsupported simple obfs mode: {other}")),
+                match SimpleObfsMode::parse(&mode) {
+                    None => return skip(format!("unsupported simple obfs mode: {mode}")),
+                    known => known,
                 }
             } else {
                 None
@@ -761,23 +784,5 @@ fn trojan_server(f: &mut Fields<'_>) -> R<TrojanServer> {
         ss,
         carriers: carriers(f)?,
         mux,
-    })
-}
-
-/// AnyTLS does not parse `reality-config` or `mux-option` (`listener/inbound/anytls.go:12-25`).
-fn anytls_server(f: &mut Fields<'_>) -> R<AnyTlsServer> {
-    let users = f.string_map("users")?;
-    let padding_scheme = f.string("padding-scheme")?;
-    let tls = server_tls(f)?;
-    let security = choose_tcp_security(tls, user_security_modes(f)?.map(tcp_wrap))?;
-    if matches!(security, TcpSecurity::Plain) && !f.boolean("allow-insecure")? {
-        return skip(
-            "disallow using AnyTLS without certificates/shadow-tls/res-tls/jls/allow-insecure config",
-        );
-    }
-    Ok(AnyTlsServer {
-        users,
-        padding_scheme,
-        security,
     })
 }

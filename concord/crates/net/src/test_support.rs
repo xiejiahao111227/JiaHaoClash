@@ -26,6 +26,7 @@ pub struct FakePlatform {
     pub protected: Mutex<Vec<RawSocket>>,
     pub pressure: AtomicBool,
     pub default_if: Mutex<Option<InterfaceInfo>>,
+    pub loopback_if: Mutex<Option<InterfaceInfo>>,
     pub protect_delay_ms: AtomicU64,
     /// Defers `protect`, as Android does while no VPN is established.
     pub refuse: AtomicBool,
@@ -61,12 +62,24 @@ impl Platform for FakePlatform {
         lock(&self.default_if).clone()
     }
 
+    fn loopback_interface(&self, _dest: IpAddr) -> Option<InterfaceInfo> {
+        lock(&self.loopback_if).clone()
+    }
+
     fn system_dns(&self) -> Option<Vec<SocketAddr>> {
         Some(Vec::new())
     }
 
     fn fd_pressure(&self) -> bool {
         self.pressure.load(Ordering::Relaxed)
+    }
+
+    fn is_local_ip(&self, _ip: IpAddr) -> bool {
+        false
+    }
+
+    fn local_prefixes(&self) -> Vec<(IpAddr, u8)> {
+        Vec::new()
     }
 }
 

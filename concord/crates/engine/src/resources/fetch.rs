@@ -1,23 +1,24 @@
-use std::io::{self, Read, Write as _};
+use std::io::{self, Write as _};
 use std::path::Path;
 use std::sync::Arc;
 
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use bytes::{Buf as _, Bytes};
-use concord_common::budget::{BudgetExceeded, read_chunks_bounded};
+use concord_common::basic;
+use concord_common::budget::BudgetExceeded;
 use concord_common::redirect::{MAX_REDIRECTS, is_redirect_status, strip_cross_origin};
-use concord_common::stream_buffer::COPY_BUFFER_SIZE;
 use concord_common::{CoreError, CoreOptions};
 use concord_download::http::{HttpError, Streaming, Target, TlsSettings, connect};
 use concord_download::{
-    FetchError, FetchErrorKind, FetchHead, FetchRequest, Fetcher, Spilled, download_spilled,
+    FetchError, FetchErrorKind, FetchHead, FetchRequest, Fetcher, Spilled, digest_open_stream,
+    download_spilled,
 };
 use concord_platform::HomeDir;
 use concord_tls::TrustStore;
 use concord_tunnel::Tunnel;
 use flate2::write::MultiGzDecoder;
-use sha2::{Digest as _, Sha256};
+use percent_encoding::percent_decode_str;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::time::Instant;
 
@@ -58,7 +59,7 @@ fn dial_error(err: io::Error) -> FetchError {
 fn http_error(err: HttpError) -> FetchError {
     match err {
         HttpError::Budget(exceeded) => FetchError::with_source(FetchErrorKind::Other, exceeded),
-        HttpError::Tls(msg) => FetchError::new(FetchErrorKind::Tls, msg),
+        HttpError::Tls(err) => FetchError::with_source(FetchErrorKind::Tls, err),
         HttpError::Protocol(msg) => FetchError::new(FetchErrorKind::Connection, msg),
         HttpError::Url(msg) => FetchError::new(FetchErrorKind::Other, msg),
     }
@@ -78,30 +79,22 @@ impl TunnelFetcher {
     }
 }
 
-struct FetchHop {
-    url: url::Url,
-    target: Target,
+/// Where one request of a redirect chain goes.
+pub(crate) struct Hop {
+    pub url: url::Url,
+    pub target: Target,
 }
 
-impl FetchHop {
-    fn from_url(url: url::Url) -> Result<Self, FetchError> {
-        let target = Target::from_url(&url).map_err(http_error)?;
-        Ok(FetchHop { url, target })
+impl Hop {
+    pub(crate) fn new(url: url::Url) -> Result<Self, HttpError> {
+        let target = Target::from_url(&url)?;
+        Ok(Hop { url, target })
     }
+}
 
-    fn parse(raw: &str) -> Result<Self, FetchError> {
-        let url = url::Url::parse(raw)
-            .map_err(|err| FetchError::with_source(FetchErrorKind::Other, err))?;
-        Self::from_url(url)
-    }
-
-    fn follow(&self, location: &str) -> Result<Self, FetchError> {
-        let url = self
-            .url
-            .join(location)
-            .map_err(|err| FetchError::with_source(FetchErrorKind::Other, err))?;
-        Self::from_url(url)
-    }
+fn fetch_hop(url: Result<url::Url, url::ParseError>) -> Result<Hop, FetchError> {
+    let url = url.map_err(|err| FetchError::with_source(FetchErrorKind::Other, err))?;
+    Hop::new(url).map_err(http_error)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -133,6 +126,20 @@ fn request_headers(
         ResponseEncoding::Passthrough
     };
     (headers, encoding)
+}
+
+const AUTHORIZATION: &str = "Authorization";
+
+/// A URL's user and password, as mihomo's `HttpRequest` sends them (`component/http/http.go:58-61`).
+fn basic_authorization(url: &url::Url) -> Option<String> {
+    let password = url.password();
+    if url.username().is_empty() && password.is_none() {
+        return None;
+    }
+    let mut pair: Vec<u8> = percent_decode_str(url.username()).collect();
+    pair.push(b':');
+    pair.extend(percent_decode_str(password.unwrap_or_default()));
+    Some(basic::encode(pair))
 }
 
 /// Streams the body into `sink`. Each decoder write inflates at most the 32 KiB flate2 buffers,
@@ -189,11 +196,16 @@ impl Fetcher for FetchAs<'_> {
         sink: &mut (dyn AsyncWrite + Send + Unpin),
     ) -> Result<FetchHead, FetchError> {
         let deadline = Instant::now() + request.timeout;
-        let mut hop = FetchHop::parse(&request.url)?;
+        let mut hop = fetch_hop(url::Url::parse(&request.url))?;
         let (mut headers, encoding) = request_headers(&request.headers, &self.identity.user_agent);
+        if let Some(authorization) = basic_authorization(&hop.url) {
+            headers.retain(|(name, _)| !name.eq_ignore_ascii_case(AUTHORIZATION));
+            headers.push((AUTHORIZATION.to_string(), authorization));
+        }
         let tls = TlsSettings {
             trust: self.identity.trust.clone(),
             skip_cert_verify: self.skip_cert_verify,
+            alpn: Vec::new(),
         };
         let mut hops = Vec::new();
         let exchange = async {
@@ -219,9 +231,15 @@ impl Fetcher for FetchAs<'_> {
                         .get(http::header::LOCATION)
                         .and_then(|value| value.to_str().ok())
                 {
-                    let next = hop.follow(location)?;
+                    let next = fetch_hop(hop.url.join(location))?;
                     strip_cross_origin(&mut headers, &hop.target.origin(), &next.target.origin());
                     hop = next;
+                    let mut names = headers.iter().map(|(name, _)| name);
+                    if !names.any(|name| name.eq_ignore_ascii_case(AUTHORIZATION))
+                        && let Some(authorization) = basic_authorization(&hop.url)
+                    {
+                        headers.push((AUTHORIZATION.to_string(), authorization));
+                    }
                     continue;
                 }
                 let gunzip = encoding == ResponseEncoding::AutoGunzip
@@ -244,12 +262,10 @@ impl Fetcher for FetchAs<'_> {
                         })
                         .collect(),
                 };
-                // RFC 9110 §15.4.5: a 304 has no content, whatever encoding its headers name.
-                if head.status != http::StatusCode::NOT_MODIFIED.as_u16() {
+                if head.is_success() {
                     pump(&mut response, gunzip, sink).await?;
-                    if !head.is_success() {
-                        tracing::warn!("fetch answered {}", hops.join(" -> "));
-                    }
+                } else if head.status != http::StatusCode::NOT_MODIFIED.as_u16() {
+                    tracing::warn!("fetch answered {}", hops.join(" -> "));
                 }
                 drop(connection);
                 return Ok(head);
@@ -283,14 +299,6 @@ pub(crate) fn file_digest(home: &HomeDir, path: &Path, limit: u64) -> io::Result
         .into_io());
     }
     digest_open_stream(file, limit).map(Some)
-}
-
-pub(crate) fn digest_open_stream(reader: impl Read, limit: u64) -> io::Result<[u8; 32]> {
-    let mut hasher = Sha256::new();
-    read_chunks_bounded(reader, limit, COPY_BUFFER_SIZE, |chunk| {
-        hasher.update(chunk);
-    })?;
-    Ok(hasher.finalize().into())
 }
 
 /// Streams a remote resource into an unnamed temporary file under `dir` and treats any status

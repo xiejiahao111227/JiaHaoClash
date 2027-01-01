@@ -7,12 +7,13 @@ use concord_common::stream_buffer::{BufferRequirements, StreamBuffer};
 use md5::{Digest as _, Md5};
 use rand::RngExt;
 use shake::{ExtendableOutput, Shake128, Shake128Reader, XofReader};
+use tokio::io::ReadBuf;
 
-use super::cfb::{CfbDecryptor, CfbEncryptor};
+use super::cfb::CfbEncryptor;
 use super::header::Request;
 #[cfg(test)]
 pub(crate) use super::one_shot::one_shot_seal;
-use crate::util::invalid_data;
+use crate::util::{invalid_data, open_into, seal_append};
 
 pub(crate) const VERSION: u8 = 1;
 pub(crate) const CHUNK: usize = 15_000;
@@ -324,17 +325,24 @@ impl BodyEncoder {
         chunked(self.option)
     }
 
+    /// True for unchunked `Security::None` TCP/MUX bodies, matching sing-vmess
+    /// `CreateWriter` (`protocol.go:254-283`) returning `upstream` directly.
+    pub(crate) fn is_raw(&self) -> bool {
+        !self.chunked() && self.security == Security::None
+    }
+
     pub(crate) fn owned_requirements(&self) -> Option<BufferRequirements> {
         self.data.as_ref()?;
         Some(BufferRequirements {
             mtu: CHUNK,
-            front: 2 + if self.length.is_some() { OVERHEAD } else { 0 },
+            front: self.length_len(),
             rear: OVERHEAD
                 + if self.option & OPT_GLOBAL_PADDING != 0 {
                     MAX_PADDING
                 } else {
                     0
                 },
+            ..BufferRequirements::default()
         })
     }
 
@@ -355,22 +363,31 @@ impl BodyEncoder {
         buffer.append(OVERHEAD)?.copy_from_slice(tag.as_ref());
         rand::rng().fill(buffer.append(padding)?);
         let total = buffer.len();
-        if let Some(length) = self.length.as_mut() {
-            let value =
-                u16::try_from(total - OVERHEAD).map_err(|_| invalid_data("chunk too long"))?;
-            let nonce = length.next_nonce();
-            let field = buffer.prepend(2 + OVERHEAD)?;
-            let (plain, tag_room) = field.split_at_mut(2);
-            plain.copy_from_slice(&value.to_be_bytes());
-            let tag = length
-                .key
-                .seal_in_place_separate_tag(nonce, Aad::empty(), plain)
-                .map_err(|_| invalid_data("seal failed"))?;
-            tag_room.copy_from_slice(tag.as_ref());
-        } else {
-            let value = u16::try_from(total).map_err(|_| invalid_data("chunk too long"))? ^ mask;
-            buffer.prepend(2)?.copy_from_slice(&value.to_be_bytes());
-        }
+        let field = buffer.prepend(self.length_len())?;
+        self.write_length(field, total, mask)
+    }
+
+    fn length_len(&self) -> usize {
+        2 + if self.length.is_some() { OVERHEAD } else { 0 }
+    }
+
+    /// Writes the length of the `total` bytes that follow `field`, which is `length_len` long.
+    fn write_length(&mut self, field: &mut [u8], total: usize, mask: u16) -> io::Result<()> {
+        let too_long = |_| invalid_data("chunk too long");
+        let Some(length) = self.length.as_mut() else {
+            let value = u16::try_from(total).map_err(too_long)? ^ mask;
+            field.copy_from_slice(&value.to_be_bytes());
+            return Ok(());
+        };
+        let value = u16::try_from(total - OVERHEAD).map_err(too_long)?;
+        let nonce = length.next_nonce();
+        let (plain, tag_room) = field.split_at_mut(2);
+        plain.copy_from_slice(&value.to_be_bytes());
+        let tag = length
+            .key
+            .seal_in_place_separate_tag(nonce, Aad::empty(), plain)
+            .map_err(|_| invalid_data("seal failed"))?;
+        tag_room.copy_from_slice(tag.as_ref());
         Ok(())
     }
 
@@ -386,29 +403,21 @@ impl BodyEncoder {
 
     fn frame(&mut self, payload: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
         let start = out.len();
-        let authenticated = self.length.is_some();
         let (padding, mask) = match self.shake.as_mut() {
             Some(shake) => (shake.padding(), shake.mask()),
             None => (0, 0),
         };
-        let length_field = if authenticated { 2 + OVERHEAD } else { 2 };
-        out.resize(start + length_field, 0);
+        out.resize(start + self.length_len(), 0);
         let body_start = out.len();
         if self.security == Security::Legacy {
             out.extend_from_slice(&fnv1a(payload).to_be_bytes());
         }
-        let payload_start = out.len();
-        out.extend_from_slice(payload);
         if let Some(data) = self.data.as_mut() {
             let nonce = data.next_nonce();
-            let region = out
-                .get_mut(payload_start..)
-                .ok_or_else(|| invalid_data("buffer"))?;
-            let tag = data
-                .key
-                .seal_in_place_separate_tag(nonce, Aad::empty(), region)
+            seal_append(&data.key, nonce, &[], payload, out)
                 .map_err(|_| invalid_data("seal failed"))?;
-            out.extend_from_slice(tag.as_ref());
+        } else {
+            out.extend_from_slice(payload);
         }
         let sealed = out.len() - body_start;
         let pad_at = out.len();
@@ -416,29 +425,10 @@ impl BodyEncoder {
         if let Some(pad) = out.get_mut(pad_at..) {
             rand::rng().fill(pad);
         }
-        let total = sealed + padding;
-        if let Some(length) = self.length.as_mut() {
-            let value =
-                u16::try_from(total - OVERHEAD).map_err(|_| invalid_data("chunk too long"))?;
-            let nonce = length.next_nonce();
-            let field = out
-                .get_mut(start..body_start)
-                .ok_or_else(|| invalid_data("buffer"))?;
-            let (plain, tag_room) = field.split_at_mut(2);
-            plain.copy_from_slice(&value.to_be_bytes());
-            let tag = length
-                .key
-                .seal_in_place_separate_tag(nonce, Aad::empty(), plain)
-                .map_err(|_| invalid_data("seal failed"))?;
-            tag_room.copy_from_slice(tag.as_ref());
-        } else {
-            let value = u16::try_from(total).map_err(|_| invalid_data("chunk too long"))? ^ mask;
-            let field = out
-                .get_mut(start..body_start)
-                .ok_or_else(|| invalid_data("buffer"))?;
-            field.copy_from_slice(&value.to_be_bytes());
-        }
-        Ok(())
+        let field = out
+            .get_mut(start..body_start)
+            .ok_or_else(|| invalid_data("buffer"))?;
+        self.write_length(field, sealed + padding, mask)
     }
 }
 
@@ -524,6 +514,28 @@ impl BodyDecoder {
         Ok(Frame { sealed, padding })
     }
 
+    /// Returns `false`, with no nonce used, for a frame that [`open`](Self::open) has to take.
+    pub(crate) fn open_to(&mut self, sealed: &[u8], out: &mut ReadBuf<'_>) -> io::Result<bool> {
+        let len = sealed.len().saturating_sub(OVERHEAD);
+        let Some(data) = self.data.as_mut() else {
+            return Ok(false);
+        };
+        if len == 0 || len > out.remaining() {
+            return Ok(false);
+        }
+        let nonce = data.next_nonce();
+        open_into(
+            &data.key,
+            nonce,
+            &[],
+            sealed,
+            out.initialize_unfilled_to(len),
+        )
+        .map_err(|_| invalid_data("vmess chunk authentication failed"))?;
+        out.advance(len);
+        Ok(true)
+    }
+
     /// Decrypts the sealed part of a frame in place.
     pub(crate) fn open(&mut self, sealed: &mut [u8]) -> io::Result<Chunk> {
         let len = sealed.len();
@@ -561,12 +573,9 @@ impl BodyDecoder {
     }
 }
 
-pub(crate) fn legacy_response_decryptor(key: &[u8; 16], iv: &[u8; 16]) -> io::Result<CfbDecryptor> {
-    CfbDecryptor::new(key, iv)
-}
-
 #[cfg(test)]
 mod tests {
+    use super::super::cfb::CfbDecryptor;
     use super::*;
 
     #[test]
@@ -601,7 +610,7 @@ mod tests {
         let request = Request::new(security, target, options);
         let encoder = BodyEncoder::new(&request, &request.key, &request.nonce).unwrap();
         let cfb = (security == Security::Legacy)
-            .then(|| legacy_response_decryptor(&request.key, &request.nonce).unwrap());
+            .then(|| CfbDecryptor::new(&request.key, &request.nonce).unwrap());
         let decoder = BodyDecoder::new(&request, &request.key, &request.nonce).unwrap();
         (encoder, decoder, cfb)
     }

@@ -1,9 +1,10 @@
-use concord_config::mitm::text::canonical_header;
+use concord_common::http_text::canonical_header;
 use concord_config::mitm::{DataType, MULTILINE};
 use http::header::HeaderMap;
 
 use super::{BodyAction, BodyRewrite, HeaderEdit, HeaderRewrite, MapLocal, UrlRewrite};
 use crate::heads::HeadConditions;
+use crate::jq::Jq;
 use crate::pattern::Pattern;
 use crate::view::{
     self, BodyReplacementView, BodyRewriteView, HeaderRewriteView, HeaderView, LineView,
@@ -38,7 +39,7 @@ impl UrlRewrite {
     pub(crate) fn view(&self) -> LineView {
         LineView::UrlRewrite(UrlRewriteView {
             pattern: source(&self.pattern),
-            action: view::url_action(self.action),
+            action: self.action,
             replacement: (!self.action.rejects()).then(|| self.replacement.clone()),
             request_head: self.head.as_ref().map(source),
         })
@@ -100,6 +101,10 @@ impl HeaderRewrite {
     }
 }
 
+fn shown<'a>(jq: &'a Jq, file: &'a Option<String>) -> &'a str {
+    file.as_deref().unwrap_or_else(|| jq.code())
+}
+
 impl BodyRewrite {
     pub(crate) fn view(&self) -> LineView {
         let (request_head, response_head) = self.conditions.sources();
@@ -114,7 +119,7 @@ impl BodyRewrite {
                     .collect(),
                 None,
             ),
-            BodyAction::Jq(jq) => (Vec::new(), Some(jq.code().to_string())),
+            BodyAction::Jq(jq, file) => (Vec::new(), Some(shown(jq, file).to_string())),
         };
         LineView::BodyRewrite(BodyRewriteView {
             phase: view::phase(self.response),
@@ -135,7 +140,7 @@ impl BodyRewrite {
                 .map(|pair| format!("{} {}", body_regex(&pair.pattern), pair.with))
                 .collect::<Vec<_>>()
                 .join(" "),
-            BodyAction::Jq(jq) => format!("jq {}", jq.code()),
+            BodyAction::Jq(jq, file) => format!("jq {}", shown(jq, file)),
         }
     }
 }
@@ -157,7 +162,7 @@ pub(super) fn map_local_view(
     LineView::MapLocal(MapLocalView {
         pattern: source(&rule.pattern),
         request_head: rule.conditions.request.as_ref().map(source),
-        data_type: view::data_type(data_type),
+        data_type,
         data: data.to_string(),
         status: (!request).then(|| rule.status.as_u16()),
         headers: header

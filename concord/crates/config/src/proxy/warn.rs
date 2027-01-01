@@ -1,16 +1,22 @@
 use std::net::{IpAddr, SocketAddr};
 use std::str::FromStr;
 
+use super::ProxyKind;
 use super::types::*;
 
-/// A WireGuard `dns` entry the core can use, and whether it is TCP: plain UDP, or `udp://` or `tcp://` with an
-/// address.
-pub fn wireguard_dns(text: &str) -> Option<(SocketAddr, bool)> {
-    let (tcp, rest) = match text.split_once("://") {
-        Some(("udp", rest)) => (false, rest),
-        Some(("tcp", rest)) => (true, rest),
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DnsTransport {
+    Udp,
+    Tcp,
+}
+
+/// A WireGuard `dns` entry the core can use: plain UDP, or `udp://` or `tcp://` with an address.
+pub fn wireguard_dns(text: &str) -> Option<(SocketAddr, DnsTransport)> {
+    let (transport, rest) = match text.split_once("://") {
+        Some(("udp", rest)) => (DnsTransport::Udp, rest),
+        Some(("tcp", rest)) => (DnsTransport::Tcp, rest),
         Some(_) => return None,
-        None => (false, text),
+        None => (DnsTransport::Udp, text),
     };
     let rest = rest.split(['#', '?', '/']).next().unwrap_or(rest);
     let addr = SocketAddr::from_str(rest).ok().or_else(|| {
@@ -18,7 +24,7 @@ pub fn wireguard_dns(text: &str) -> Option<(SocketAddr, bool)> {
             .ok()
             .map(|ip| SocketAddr::new(ip, 53))
     })?;
-    Some((addr, tcp))
+    Some((addr, transport))
 }
 
 /// The modern fingerprint that stands in for a name mihomo still accepts but marks deprecated.
@@ -34,70 +40,166 @@ pub fn deprecated_fingerprint(name: &str) -> Option<&'static str> {
     }
 }
 
-fn tls_of(kind: &ProxyKind) -> Option<&TlsOpts> {
-    match kind {
-        ProxyKind::Vmess(o) => Some(&o.tls),
-        ProxyKind::Vless(o) => Some(&o.tls),
-        ProxyKind::Trojan(o) => Some(&o.tls),
-        ProxyKind::Hysteria2(o) => Some(&o.tls),
-        ProxyKind::Tuic(o) => Some(&o.tls),
-        ProxyKind::AnyTls(o) => Some(&o.tls),
-        ProxyKind::Socks5(o) => Some(&o.tls),
-        ProxyKind::Http(o) => Some(&o.tls),
-        ProxyKind::Hysteria(o) => Some(&o.tls),
+/// What the notes read of a node's options. Every kind is named, so that a new one has to say what it has.
+#[derive(Default)]
+struct Noted<'a> {
+    tls: Option<&'a TlsOpts>,
+    transport: Option<&'a Transport>,
+    /// Of a plugin that does its own TLS.
+    fingerprint: Option<&'a str>,
+    ip_stack_congestion: Option<&'a str>,
+    /// Set while the names go to it, for a kind that skips the servers it cannot use.
+    remote_dns: Option<&'a [String]>,
+}
+
+impl<'a> Noted<'a> {
+    fn of(kind: &'a ProxyKind) -> Self {
+        match kind {
+            ProxyKind::Vmess(o) => Self::layered(&o.tls, &o.transport),
+            ProxyKind::Vless(o) => Self::layered(&o.tls, &o.transport),
+            ProxyKind::Trojan(o) => Self::layered(&o.tls, &o.transport),
+            ProxyKind::Hysteria2(o) => Self::tls(&o.tls),
+            ProxyKind::Tuic(o) => Self::tls(&o.tls),
+            ProxyKind::AnyTls(o) => Self::tls(&o.tls),
+            ProxyKind::Socks5(o) => Self::tls(&o.tls),
+            ProxyKind::Http(o) => Self::tls(&o.tls),
+            ProxyKind::Hysteria(o) => Self::tls(&o.tls),
+            ProxyKind::GostRelay(o) => Self::tls(&o.tls),
+            ProxyKind::TrustTunnel(o) => Self::tls(&o.tls),
+            ProxyKind::Ss(o) => Self::plugin(&o.client_fingerprint),
+            ProxyKind::Snell(o) => Self::plugin(&o.client_fingerprint),
+            // Refused where it is built when a server cannot be used.
+            ProxyKind::Masque(o) => Self::stack(&o.ip_stack_congestion_controller, None),
+            ProxyKind::ConnectIp(o) => Noted {
+                tls: Some(&o.tls),
+                ..Self::stack(
+                    &o.ip_stack_congestion_controller,
+                    o.remote_dns_resolve.then_some(&o.dns),
+                )
+            },
+            ProxyKind::WireGuard(o) => Self::stack(
+                &o.ip_stack_congestion_controller,
+                o.remote_dns_resolve.then_some(&o.dns),
+            ),
+            ProxyKind::OpenVpn(o) => Self::stack(
+                &o.ip_stack_congestion_controller,
+                o.remote_dns_resolve.then_some(&o.dns),
+            ),
+            ProxyKind::Direct(_)
+            | ProxyKind::Reject(_)
+            | ProxyKind::Dns(_)
+            | ProxyKind::Rematch(_)
+            | ProxyKind::Ssr(_)
+            | ProxyKind::Mieru(_)
+            | ProxyKind::Ssh(_)
+            | ProxyKind::ShadowQuic(_)
+            | ProxyKind::Naive(_)
+            | ProxyKind::EasyTier(_)
+            | ProxyKind::Unavailable(_) => Noted::default(),
+        }
+    }
+
+    fn tls(tls: &'a TlsOpts) -> Self {
+        Noted {
+            tls: Some(tls),
+            ..Noted::default()
+        }
+    }
+
+    fn layered(tls: &'a TlsOpts, transport: &'a Transport) -> Self {
+        Noted {
+            transport: Some(transport),
+            ..Self::tls(tls)
+        }
+    }
+
+    fn plugin(fingerprint: &'a str) -> Self {
+        Noted {
+            fingerprint: Some(fingerprint),
+            ..Noted::default()
+        }
+    }
+
+    fn stack(congestion: &'a str, remote_dns: Option<&'a [String]>) -> Self {
+        Noted {
+            ip_stack_congestion: Some(congestion),
+            remote_dns,
+            ..Noted::default()
+        }
+    }
+
+    fn fingerprints(&self) -> Vec<(&'static str, &'a str)> {
+        let own = self.tls.map(|tls| tls.client_fingerprint.as_str());
+        let own = own.or(self.fingerprint);
+        let mut found: Vec<_> = own
+            .map(|own| ("client-fingerprint", own))
+            .into_iter()
+            .collect();
+        if let Some(Transport::Xhttp(xhttp)) = self.transport
+            && let Some(download) = xhttp.download.as_deref()
+            && let Some(value) = download.client_fingerprint.as_deref()
+        {
+            found.push(("download-settings.client-fingerprint", value));
+        }
+        found
+    }
+}
+
+/// Why a node that asks for `udp` does not offer it.
+fn udp_unavailable(def: &ProxyDef) -> Option<&'static str> {
+    if !def.common.udp {
+        return None;
+    }
+    match &def.kind {
+        ProxyKind::Masque(o) if o.network == MasqueNetwork::H3L4Proxy => {
+            Some("udp is not available with network h3-l4proxy, so the node carries TCP only")
+        }
+        ProxyKind::Naive(o) if !o.udp_over_tcp => {
+            Some("udp needs udp-over-tcp, so the node carries TCP only")
+        }
         _ => None,
     }
 }
 
-fn transport_of(kind: &ProxyKind) -> Option<&Transport> {
-    match kind {
-        ProxyKind::Vmess(o) => Some(&o.transport),
-        ProxyKind::Vless(o) => Some(&o.transport),
-        ProxyKind::Trojan(o) => Some(&o.transport),
-        _ => None,
-    }
-}
-
-fn fingerprints(kind: &ProxyKind) -> Vec<(&'static str, &str)> {
-    let mut found = Vec::new();
-    if let Some(tls) = tls_of(kind) {
-        found.push(("client-fingerprint", tls.client_fingerprint.as_str()));
-    }
-    match kind {
-        ProxyKind::Ss(o) => found.push(("client-fingerprint", o.client_fingerprint.as_str())),
-        ProxyKind::Snell(o) => found.push(("client-fingerprint", o.client_fingerprint.as_str())),
-        _ => {}
-    }
-    if let Some(Transport::Xhttp(xhttp)) = transport_of(kind)
-        && let Some(download) = xhttp.download.as_deref()
-        && let Some(value) = download.client_fingerprint.as_deref()
+/// Mistakes mihomo connects with all the same.
+pub(crate) fn miswritten(def: &ProxyDef) -> Vec<&'static str> {
+    let mut out = Vec::new();
+    if let ProxyKind::Tuic(tuic) = &def.kind
+        && tuic.token.is_empty()
     {
-        found.push(("download-settings.client-fingerprint", value));
+        if uuid::Uuid::parse_str(&tuic.uuid).is_err() {
+            out.push("uuid is missing or malformed, so the node sends one of all zeros");
+        }
+        if tuic.password.is_empty() {
+            out.push("password is missing, so the node sends an empty one");
+        }
     }
-    found
-}
-
-/// The `ip-stack` congestion control a node asks for when the stack runs CUBIC in its place.
-fn unavailable_congestion(kind: &ProxyKind) -> Option<&str> {
-    let name = match kind {
-        ProxyKind::WireGuard(o) => &o.ip_stack_congestion_controller,
-        ProxyKind::Masque(o) => &o.ip_stack_congestion_controller,
-        ProxyKind::OpenVpn(o) => &o.ip_stack_congestion_controller,
-        _ => return None,
-    };
-    name.eq_ignore_ascii_case("bbr3").then_some(name.as_str())
+    let noted = Noted::of(&def.kind);
+    if let Some(tls) = noted.tls
+        && tls.is_reality()
+        && !matches!(noted.transport, Some(Transport::Ws(_)))
+        && !(tls.certificate.is_empty() && tls.private_key.is_empty())
+    {
+        out.push(
+            "certificate and private-key are not used, as REALITY sends no client certificate",
+        );
+    }
+    out
 }
 
 /// What the node's options say that the app should show, beyond the keys it ignores and what makes
 /// it unsupported.
 pub(crate) fn proxy_notes(def: &ProxyDef) -> Vec<String> {
     let mut out = Vec::new();
-    if let Some(name) = unavailable_congestion(&def.kind) {
+    out.extend(udp_unavailable(def).map(str::to_string));
+    let noted = Noted::of(&def.kind);
+    let bbr3 = |name: &&str| name.eq_ignore_ascii_case("bbr3");
+    if let Some(name) = noted.ip_stack_congestion.filter(bbr3) {
         out.push(format!(
             "ip-stack.congestion-controller {name} is not available, so cubic runs instead"
         ));
     }
-    for (key, value) in fingerprints(&def.kind) {
+    for (key, value) in noted.fingerprints() {
         if let Some(modern) = deprecated_fingerprint(value) {
             out.push(format!(
                 "{key} `{value}` is deprecated and is treated as `{modern}`"
@@ -138,12 +240,7 @@ pub(crate) fn proxy_notes(def: &ProxyDef) -> Vec<String> {
             );
         }
     }
-    let remote_dns = match &def.kind {
-        ProxyKind::WireGuard(wg) if wg.remote_dns_resolve => Some(&wg.dns),
-        ProxyKind::OpenVpn(ovpn) if ovpn.remote_dns_resolve => Some(&ovpn.dns),
-        _ => None,
-    };
-    if let Some(dns) = remote_dns {
+    if let Some(dns) = noted.remote_dns {
         let skipped: Vec<String> = dns
             .iter()
             .enumerate()
@@ -165,16 +262,15 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
-    use crate::proxy::{Capabilities, ProxyParse, parse_proxy};
+    use crate::proxy::{Capabilities, parse_proxy};
 
     fn warnings(value: Value) -> Vec<String> {
         let Value::Object(map) = value else {
             panic!("not a map")
         };
-        match parse_proxy(&map, &Capabilities::full()).unwrap() {
-            ProxyParse::Ok(def) => proxy_notes(&def),
-            ProxyParse::Quarantined { reason, .. } => panic!("{reason}"),
-        }
+        let def = parse_proxy(&map, &Capabilities::full()).unwrap();
+        assert!(!matches!(def.kind, ProxyKind::Unavailable(_)), "{def:?}");
+        proxy_notes(&def)
     }
 
     #[test]
@@ -221,6 +317,39 @@ mod tests {
                 ["client-fingerprint `chrome_psk` is deprecated and is treated as `chrome`"],
                 "{case}"
             );
+        }
+    }
+
+    #[test]
+    fn a_node_that_asks_for_udp_it_cannot_carry_is_named() {
+        let masque = |network: &str, udp: bool| {
+            warnings(json!({
+                "name": "m", "type": "masque", "server": "h.test", "port": 443, "udp": udp,
+                "private-key": "cA==", "public-key": "cA==", "ip": "172.16.0.2/32",
+                "network": network,
+            }))
+        };
+        let naive = |uot: bool, udp: bool| {
+            warnings(json!({
+                "name": "n", "type": "naive", "server": "h.test", "port": 443,
+                "username": "u", "password": "p", "udp": udp, "udp-over-tcp": uot,
+            }))
+        };
+        assert_eq!(
+            masque("h3-l4proxy", true),
+            ["udp is not available with network h3-l4proxy, so the node carries TCP only"]
+        );
+        assert_eq!(
+            naive(false, true),
+            ["udp needs udp-over-tcp, so the node carries TCP only"]
+        );
+        for quiet in [
+            masque("h3-l4proxy", false),
+            masque("h2", true),
+            naive(true, true),
+            naive(false, false),
+        ] {
+            assert_eq!(quiet, Vec::<String>::new());
         }
     }
 
@@ -294,23 +423,27 @@ mod tests {
     }
 
     #[test]
-    fn wireguard_dns_entries_the_core_skips_are_named() {
-        let node = |dns: Value| {
-            warnings(json!({
-                "name": "n", "type": "wireguard", "server": "h.test", "port": 51820,
-                "private-key": "AAAA", "public-key": "BBBB", "ip": "10.0.0.2",
-                "remote-dns-resolve": true, "dns": dns,
-            }))
-        };
-        assert_eq!(
-            node(json!([
+    fn dns_entries_a_tunnel_skips_are_named() {
+        for mut node in [
+            json!({"type": "wireguard", "private-key": "AAAA", "public-key": "BBBB", "ip": "10.0.0.2"}),
+            json!({"type": "masque", "protocol": "connect-ip"}),
+        ] {
+            node["name"] = json!("n");
+            node["server"] = json!("h.test");
+            node["port"] = json!(443);
+            node["remote-dns-resolve"] = json!(true);
+            node["dns"] = json!([
                 "1.1.1.1",
                 "tcp://8.8.8.8:53",
                 "https://dns.test/dns-query",
                 "dns.test"
-            ])),
-            ["dns[2], dns[3] skipped: only plain UDP and TCP servers are used"]
-        );
-        assert!(node(json!(["1.1.1.1"])).is_empty());
+            ]);
+            assert_eq!(
+                warnings(node.clone()),
+                ["dns[2], dns[3] skipped: only plain UDP and TCP servers are used"]
+            );
+            node["dns"] = json!(["1.1.1.1"]);
+            assert!(warnings(node).is_empty());
+        }
     }
 }

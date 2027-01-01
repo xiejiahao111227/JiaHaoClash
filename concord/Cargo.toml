@@ -3,12 +3,10 @@ resolver = "3"
 members = [
     "crates/common",
     "crates/config",
+    "crates/compose",
     "crates/rules",
     "crates/platform",
-    "crates/dylib",
-    "crates/easytier-abi",
-    "crates/easytier-host",
-    "crates/tsnet",
+    "crates/tailscale",
     "crates/net",
     "crates/tls",
     "crates/transport",
@@ -27,6 +25,7 @@ members = [
     "crates/proto",
     "crates/api",
     "crates/controller",
+    "crates/message",
     "crates/rpc",
     "crates/ipc",
     "crates/ffi",
@@ -40,10 +39,10 @@ members = [
     "tools/bench",
     "xtask",
 ]
-exclude = ["vendor/boring", "vendor/cpufeatures", "vendor/gotatun", "vendor/h3", "vendor/h3-quinn", "vendor/h2", "vendor/mio", "vendor/quinn", "vendor/quinn-proto", "vendor/rustls", "vendor/shadowsocks", "vendor/tokio", "vendor/tun-rs"]
+exclude = ["vendor/boring", "vendor/cpufeatures", "vendor/easytier-proto", "vendor/gotatun", "vendor/h3", "vendor/h3-quinn", "vendor/h2", "vendor/mio", "vendor/quinn", "vendor/quinn-proto", "vendor/quinn-udp", "vendor/rustls", "vendor/shadowsocks", "vendor/tokio", "vendor/ts_tunnel", "vendor/tun-rs"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.100"
 license = "GPL-3.0-or-later"
@@ -54,10 +53,7 @@ repository = "https://github.com/concord-net/concord"
 concord-common = { path = "crates/common", default-features = false }
 concord-config = { path = "crates/config" }
 concord-rules = { path = "crates/rules" }
-concord-dylib = { path = "crates/dylib" }
-concord-easytier-abi = { path = "crates/easytier-abi" }
-concord-easytier-host = { path = "crates/easytier-host" }
-concord-tsnet = { path = "crates/tsnet" }
+concord-tailscale = { path = "crates/tailscale" }
 concord-platform = { path = "crates/platform" }
 concord-net = { path = "crates/net" }
 concord-tls = { path = "crates/tls" }
@@ -77,6 +73,7 @@ concord-engine = { path = "crates/engine", default-features = false }
 concord-proto = { path = "crates/proto" }
 concord-api = { path = "crates/api" }
 concord-controller = { path = "crates/controller" }
+concord-message = { path = "crates/message" }
 concord-rpc = { path = "crates/rpc" }
 concord-ipc = { path = "crates/ipc" }
 concord-ffi = { path = "crates/ffi" }
@@ -90,6 +87,7 @@ tokio = { version = "1.54.1", default-features = false }
 tokio-util = { version = "0.7.20", features = ["rt"] }
 futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }
 pin-project-lite = "0.2"
+anyhow = "1"
 async-trait = "0.1"
 bytes = "1"
 arc-swap = "1.9.3"
@@ -97,7 +95,6 @@ dashmap = "6"
 socket2 = { version = "0.6.5", features = ["all"] }
 libc = "0.2"
 rustix = "1"
-libloading = "0.9"
 tikv-jemallocator = { version = "0.7.0", default-features = false }
 tikv-jemalloc-sys = { version = "0.7.1", default-features = false }
 windows-sys = "0.61"
@@ -122,7 +119,7 @@ simdutf8 = "0.1.5"
 
 # TLS and QUIC
 rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs", "std", "tls12", "logging"] }
-aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
+aws-lc-rs = { version = "1.20", default-features = false, features = ["alloc", "aws-lc-sys", "prebuilt-nasm"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
 rustls-native-certs = "0.8"
 rustls-pki-types = "1"
@@ -157,6 +154,9 @@ sha2 = "0.11"
 md-5 = "0.11"
 hmac = "0.13"
 blake2 = "0.11"
+crypto_box = "0.9"
+ed25519-dalek = "3.0"
+ed25519-zebra = "5.0.1"
 blake3 = "1"
 aes = "0.9"
 aes-gcm = { version = "0.11", default-features = false, features = ["aes", "alloc"] }
@@ -186,6 +186,7 @@ percent-encoding = "2"
 proc-macro2 = { version = "1", default-features = false }
 # Built from the list revision `crates/group/data/public-suffix/VERSION` pins; they move together.
 psl = "=2.1.232"
+quick-xml = "0.41"
 quote = { version = "1", default-features = false }
 rand = "0.10"
 smallvec = "1"
@@ -195,13 +196,24 @@ time = { version = "0.3", features = ["formatting", "parsing", "macros"] }
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["std", "registry", "fmt"] }
 url = "2"
+# EasyTier is not on crates.io; this is the revision mihomo's easytier-go embeds. `ring-crypto` serves every cipher; the
+# `aes-gcm` feature would run in software on aarch64.
+easytier-core = { git = "https://github.com/EasyTier/EasyTier", rev = "2abb1676b475947e46c527b57acc5f296cb48482", default-features = false, features = ["dhcp-ipv4", "proxy-smoltcp-stack", "ring-crypto", "tcp-hole-punch"] }
+easytier-proto = { git = "https://github.com/EasyTier/EasyTier", rev = "2abb1676b475947e46c527b57acc5f296cb48482", default-features = false, features = ["core"] }
+# Tailscale's own crates, before 1.0 and with breaking releases: they move together, by hand.
+ts_capabilityversion = "=0.8.1"
+ts_control_noise = "=0.8.1"
+ts_keys = "=0.8.1"
+ts_noise = "=0.8.1"
+ts_packet = "=0.8.1"
+ts_tunnel = "=0.8.1"
 uuid = { version = "1", features = ["v4"] }
 tempfile = "3"
 toml_edit = { version = "0.25", default-features = false, features = ["parse"] }
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 brotli-decompressor = "6.2"
 x509-parser = { version = "0.18", default-features = false }
-rquickjs = { version = "0.14", default-features = false }
+rquickjs = { version = "0.15", default-features = false }
 jaq-core = { version = "3.1", default-features = false, features = ["std"] }
 jaq-std = { version = "3.0", default-features = false, features = ["std", "format", "log", "math", "regex", "time"] }
 jaq-json = { version = "2.0", default-features = false, features = ["std", "sync"] }
@@ -248,6 +260,10 @@ opt-level = 3
 [profile.release.package.bytes]
 opt-level = 3
 
+# EasyTier's data path was measured level with or ahead of mihomo's at 3.
+[profile.release.package.easytier-core]
+opt-level = 3
+
 # `z` everywhere else costs these twice the apply time on a large profile.
 [profile.release.package.concord-config]
 opt-level = "s"
@@ -283,6 +299,9 @@ opt-level = 3
 opt-level = 3
 
 [profile.release.package.concord-tls]
+opt-level = 3
+
+[profile.release.package.concord-tailscale]
 opt-level = 3
 
 [profile.release.package.concord-inbound]
@@ -347,8 +366,13 @@ h2 = { path = "vendor/h2" }
 tun-rs = { path = "vendor/tun-rs" }
 quinn = { path = "vendor/quinn" }
 quinn-proto = { path = "vendor/quinn-proto" }
+quinn-udp = { path = "vendor/quinn-udp" }
 shadowsocks = { path = "vendor/shadowsocks" }
 mio = { path = "vendor/mio" }
 tokio = { path = "vendor/tokio" }
+ts_tunnel = { path = "vendor/ts_tunnel" }
 
 rustls = { path = "vendor/rustls" }
+
+[patch."https://github.com/EasyTier/EasyTier"]
+easytier-proto = { path = "vendor/easytier-proto" }

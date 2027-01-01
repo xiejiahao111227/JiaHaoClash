@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use aws_lc_rs::aead;
 use bytes::BytesMut;
+use concord_common::varint::get_varint;
 use concord_tls::server::{
     JlsQuicError, JlsQuicFlight, JlsQuicHandshake, JlsQuicServer, JlsQuicSuite,
 };
@@ -506,7 +507,7 @@ fn build_packet_key(suite: JlsQuicSuite, secret: &[u8]) -> Option<Box<dyn Packet
     let key_bytes = suite.expand_quic_label(secret, "quic key", suite.key_len());
     let iv_bytes = suite.expand_quic_label(secret, "quic iv", IV_LEN);
     let iv: [u8; IV_LEN] = iv_bytes.try_into().ok()?;
-    let unbound = aead::UnboundKey::new(suite.aead_algorithm(), &key_bytes).ok()?;
+    let unbound = aead::UnboundKey::new(suite.algorithm(), &key_bytes).ok()?;
     let (confidentiality_limit, integrity_limit) = match suite {
         // RFC 9001 §6.6 AEAD usage limits for AES-GCM and ChaCha20-Poly1305.
         JlsQuicSuite::Aes128Gcm | JlsQuicSuite::Aes256Gcm => (1 << 23, 1 << 52),
@@ -562,17 +563,9 @@ fn extract_server_cids(mut tp: &[u8]) -> (Option<ConnectionId>, Option<[u8; LOCA
 }
 
 fn read_quic_varint(buf: &mut &[u8]) -> Option<u64> {
-    let &first = buf.first()?;
-    let len = 1usize << (first >> 6);
-    let (head, rest) = buf.split_at_checked(len)?;
-    *buf = rest;
-    let mut val = u64::from(first & 0x3f);
-    if let Some(tail) = head.get(1..) {
-        for &b in tail {
-            val = (val << 8) | u64::from(b);
-        }
-    }
-    Some(val)
+    let (value, len) = get_varint(buf)?;
+    *buf = buf.get(len..)?;
+    Some(value)
 }
 
 fn crypto_error(alert: u8, reason: &str) -> TransportError {
@@ -590,10 +583,11 @@ mod tests {
     use concord_tls::JlsAuth;
 
     use super::super::tests::{
-        alloc, build_jls_quic_ch, client_tp, make_jls_quic_shared, make_test_forwarder,
-        seal_client_hello, server_tp,
+        build_jls_quic_ch, client_tp, make_jls_quic_shared, make_test_forwarder, seal_client_hello,
+        server_tp,
     };
     use super::*;
+    use crate::testing::alloc;
 
     #[tokio::test]
     async fn closed_session_read_handshake_short_circuits_before_tls_and_replay() {

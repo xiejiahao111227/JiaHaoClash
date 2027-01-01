@@ -26,6 +26,11 @@ impl Address {
         }
     }
 
+    /// The destination a client names, without the trailing dot, as the Go inbound does (`#737`).
+    pub fn requested(host: &str, port: u16) -> Self {
+        Address::new(host.trim_end_matches('.'), port)
+    }
+
     /// Reads `host:port` and `[v6]:port`.
     pub fn parse(text: &str) -> Option<Self> {
         let (host, port) = split_host_port(text)?;
@@ -58,13 +63,6 @@ impl Address {
         match self {
             Address::Socket(addr) => addr.ip().to_string(),
             Address::Domain(host, _) => host.to_string(),
-        }
-    }
-
-    pub fn with_port(&self, port: u16) -> Self {
-        match self {
-            Address::Socket(addr) => Address::Socket(SocketAddr::new(addr.ip(), port)),
-            Address::Domain(host, _) => Address::Domain(host.clone(), port),
         }
     }
 }
@@ -121,6 +119,28 @@ pub fn ip4p_target(addr: SocketAddr) -> Option<SocketAddr> {
     ))
 }
 
+pub fn bracketed(host: &str) -> impl fmt::Display {
+    fmt::from_fn(move |f| {
+        if host.contains(':') {
+            write!(f, "[{host}]")
+        } else {
+            f.write_str(host)
+        }
+    })
+}
+
+pub fn join_host_port(host: &str, port: u16) -> String {
+    format!("{}:{port}", bracketed(host))
+}
+
+pub fn authority(host: &str, port: u16, default: u16) -> String {
+    if port == default {
+        bracketed(host).to_string()
+    } else {
+        join_host_port(host, port)
+    }
+}
+
 /// Splits `host:port` the way Go's `net.SplitHostPort` does: a bare IPv6 address
 /// without brackets is not a host and port.
 pub fn split_host_port(text: &str) -> Option<(&str, u16)> {
@@ -129,7 +149,7 @@ pub fn split_host_port(text: &str) -> Option<(&str, u16)> {
 }
 
 /// mihomo's INNER metadata leaves the port at zero if unsigned 16-bit parsing fails
-/// (`constant/metadata.go:336-354`). A malformed host/port split is still an error.
+/// (`constant/metadata.go:341-359`). A malformed host/port split is still an error.
 pub fn split_inner_host_port(text: &str) -> Option<(&str, u16)> {
     let (host, port) = split_host_service(text)?;
     if host.contains(['[', ']']) || port.contains(['[', ']', ':']) {
@@ -186,15 +206,24 @@ pub enum IpVersion {
 }
 
 impl IpVersion {
-    pub fn parse(text: &str) -> Option<Self> {
-        Some(match text {
-            "" | "dual" => IpVersion::Dual,
+    pub fn parse(text: &str) -> Self {
+        match text.to_ascii_lowercase().as_str() {
             "ipv4" => IpVersion::Ipv4,
             "ipv6" => IpVersion::Ipv6,
             "ipv4-prefer" => IpVersion::Ipv4Prefer,
             "ipv6-prefer" => IpVersion::Ipv6Prefer,
-            _ => return None,
-        })
+            _ => IpVersion::Dual,
+        }
+    }
+}
+
+/// `to` as a socket reaches it: an IPv6 one takes IPv4 in its mapped form.
+pub fn destination_for(v6_socket: bool, to: SocketAddr) -> SocketAddr {
+    match to {
+        SocketAddr::V4(v4) if v6_socket => {
+            SocketAddr::new(v4.ip().to_ipv6_mapped().into(), v4.port())
+        }
+        to => to,
     }
 }
 
@@ -222,6 +251,20 @@ pub fn is_lan(ip: IpAddr) -> bool {
             }
         },
     }
+}
+
+/// Whether the internet can hold `ip`: neither a LAN's, nor a carrier's (RFC 6598), nor the
+/// broadcast address.
+pub fn is_public(ip: IpAddr) -> bool {
+    let ip = unmap(ip);
+    !is_lan(ip)
+        && !matches!(ip, IpAddr::V4(ip) if matches!(ip.octets(), [100, 64..=127, ..] | [255, 255, 255, 255]))
+}
+
+pub fn mentions_public_ip(text: &str) -> bool {
+    text.split(|ch: char| !(ch == '.' || ch == ':' || ch.is_ascii_alphanumeric()))
+        .filter_map(|word| word.parse().ok())
+        .any(is_public)
 }
 
 #[cfg(test)]
@@ -338,5 +381,44 @@ mod ip4p_tests {
         assert_eq!(target("[2001:1::1]:9"), None);
         assert_eq!(target("32.1.0.0:9"), None);
         assert_eq!(target("[::ffff:32.1.0.0]:9"), None);
+    }
+
+    #[test]
+    fn an_address_has_to_be_whole() {
+        let cases = [
+            ("fl=12f\nip=203.0.113.7\nts=1700000000.1", true),
+            (r#"{"ip":"2001:db8::7","country":"JP"}"#, true),
+            (r#"{"ip":"::ffff:203.0.113.7"}"#, true),
+            (r#"a::after{content:""}"#, false),
+            ("div::before,li::marker{color:#fff}", false),
+            ("::-webkit-scrollbar{width:0}", false),
+            (r#"<a href="http://127.0.0.1/login">"#, false),
+        ];
+        for (body, want) in cases {
+            assert_eq!(
+                mentions_public_ip(body),
+                want,
+                "mentions_public_ip({body:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn local_addresses_do_not_count() {
+        for body in [
+            "ip=192.168.1.1",
+            r#"{"ip":"10.20.30.40"}"#,
+            "ip=172.16.0.9",
+            "ip=100.64.12.34",
+            "ip=100.127.255.254",
+            r#"{"ip":"fd00::1"}"#,
+            r#"{"ip":"::ffff:192.168.1.1"}"#,
+            "ip=169.254.1.1",
+            "ip=0.0.0.0",
+            "ip=255.255.255.255",
+        ] {
+            assert!(!mentions_public_ip(body), "mentions_public_ip({body:?})");
+        }
+        assert!(mentions_public_ip("ip=100.128.0.1"));
     }
 }

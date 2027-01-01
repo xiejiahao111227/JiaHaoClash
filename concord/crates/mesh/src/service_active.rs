@@ -1,19 +1,16 @@
 //! The active slot read through `Mesh`; a core reads the slot of the generation it staged.
 
-use std::io;
-use std::net::IpAddr;
 use std::sync::Arc;
 
-use async_trait::async_trait;
-use concord_common::mesh::{MeshClaims, NameClaim};
 use concord_common::sync::lock;
 
 use super::Mesh;
+use crate::probe::{Point, Probes};
 use crate::tailnet::Snapshot;
 
 impl Mesh {
     pub fn link_changed(&self) {
-        self.inner.active.load().link_changed(&*self.platform);
+        self.inner.active.load().link_changed();
     }
 
     pub fn snapshot(&self) -> Arc<Snapshot> {
@@ -27,35 +24,21 @@ impl Mesh {
     pub fn running(&self) -> bool {
         self.inner.active.load().is_running()
     }
-}
 
-#[async_trait]
-impl MeshClaims for Mesh {
-    fn name(&self, host: &str) -> NameClaim {
-        self.inner.active.load().name(host)
+    pub async fn wait_for_settled_waiters(&self, target: usize) {
+        self.inner
+            .active
+            .load_full()
+            .probes()
+            .reached(Point::NameWaits, target)
+            .await;
     }
 
-    fn addr(&self, ip: IpAddr) -> Option<Arc<str>> {
-        self.inner.active.load().addr(ip)
+    pub fn stage_probes(&self) -> &Probes {
+        self.probes()
     }
 
-    fn subnet(&self, ip: IpAddr) -> Option<Arc<str>> {
-        self.inner.active.load().subnet(ip)
-    }
-
-    fn has_subnets(&self) -> bool {
-        self.inner.active.load().has_subnets()
-    }
-
-    fn completions(&self, host: &str) -> Vec<String> {
-        self.inner.active.load().completions(host)
-    }
-
-    async fn answer(&self, host: &str, query: &[u8]) -> io::Result<Vec<u8>> {
-        self.inner.active.load_full().answer(host, query).await
-    }
-
-    async fn settled(&self) {
-        self.inner.active.load_full().settled().await;
+    pub fn active_starting_receipt(&self) -> Option<tokio_util::task::TaskTracker> {
+        self.inner.active.load().starting_receipt()
     }
 }

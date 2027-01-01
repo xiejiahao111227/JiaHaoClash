@@ -274,7 +274,7 @@ fn the_section_in_force_follows_the_profiles_lines_with_stored_files() {
         section
             .hostname
             .iter()
-            .map(|line| line.text.clone())
+            .map(|line| line.text.to_string())
             .collect()
     };
     let stored = |url: &str| (url == "https://cdn.test/s.js").then(|| "abc.js".to_string());
@@ -384,6 +384,118 @@ fn later_modules_go_over_earlier_ones() {
             after: Vec::new(),
         })
     );
+}
+
+#[test]
+fn an_empty_module_policy_or_language_leaves_the_modules_on() {
+    let text = format!(
+        "{BASE}mitm:\n  enable: true\n  module-policy:\n  module-language:\n  modules:\n{}",
+        inline("m", "[Rule]\nDOMAIN,ad.test,REJECT\n")
+    );
+    let loaded = load_str(&text, &LoadOptions::default()).unwrap();
+    assert_eq!(loaded.rules.iter().next(), Some("DOMAIN,ad.test,REJECT"));
+}
+
+#[test]
+fn a_module_s_logical_rule_keeps_no_resolve() {
+    let rule = "AND,((IP-CIDR,10.0.0.0/8,no-resolve),(DST-PORT,80)),REJECT";
+    let loaded = profile(&inline("m", &format!("[Rule]\n{rule}\n")), BTreeMap::new());
+    assert_eq!(loaded.rules.iter().next(), Some(rule));
+}
+
+#[test]
+fn a_module_leaves_a_dns_server_written_as_one_value() {
+    let base = BASE.replace("[1.1.1.1]", "1.1.1.1");
+    for (line, want) in [
+        ("dns-server = %APPEND% 8.8.8.8", vec!["1.1.1.1", "8.8.8.8"]),
+        ("dns-server =", vec!["1.1.1.1"]),
+    ] {
+        let text = format!(
+            "{base}mitm:\n  enable: true\n  modules:\n{}",
+            inline("dns", &format!("[General]\n{line}\n"))
+        );
+        let loaded = load_str(&text, &LoadOptions::default()).unwrap();
+        let servers: Vec<&str> = loaded
+            .dns
+            .nameserver
+            .iter()
+            .map(|server| server.text.as_str())
+            .collect();
+        assert_eq!(servers, want, "{line}");
+    }
+}
+
+#[test]
+fn a_module_s_plain_servers_beside_encrypted_ones_bootstrap_only_as_addresses() {
+    let base = BASE.replace("[1.1.1.1]", "[1.1.1.1]\n  default-nameserver: [9.9.9.9]");
+    for (servers, want) in [
+        ("1.0.0.1, system", vec!["1.0.0.1", "system://"]),
+        ("UDP://1.0.0.1", vec!["UDP://1.0.0.1"]),
+        ("tls://dns.test, udp://1.0.0.1", vec!["udp://1.0.0.1"]),
+        ("tls://dns.test", vec!["9.9.9.9"]),
+        ("%INSERT% udp://1.0.0.1", vec!["udp://1.0.0.1", "9.9.9.9"]),
+        ("%INSERT% tls://dns.test", vec!["9.9.9.9"]),
+        ("%APPEND% udp://1.0.0.1", vec!["9.9.9.9", "udp://1.0.0.1"]),
+        ("%APPEND% tls://dns.test", vec!["9.9.9.9"]),
+    ] {
+        let module = format!(
+            "[General]\ndns-server = {servers}\nencrypted-dns-server = https://dns.test/q\n"
+        );
+        let text = format!(
+            "{base}mitm:\n  enable: true\n  modules:\n{}",
+            inline("dns", &module)
+        );
+        let dns = load_str(&text, &LoadOptions::default())
+            .unwrap_or_else(|err| panic!("{servers}: {err}"))
+            .dns;
+        let written = |list: &[crate::dns::Upstream]| -> Vec<String> {
+            list.iter().map(|server| server.text.clone()).collect()
+        };
+        assert_eq!(written(&dns.default_nameserver), want, "{servers}");
+        assert_eq!(written(&dns.nameserver), ["https://dns.test/q"]);
+    }
+}
+
+#[test]
+fn a_module_s_unreadable_dns_server_leaves_the_profile_loading() {
+    let surge = |server: &str| format!("[General]\ndns-server = {server}\n");
+    let stash = |key: &str, server: &str| format!("dns:\n  {key}: #!replace\n    - {server}\n");
+    for (module, nameserver, bootstrap) in [
+        (surge("1.1.1.1:99999"), "1.1.1.1", None),
+        (surge("rcode://bogus"), "1.1.1.1", None),
+        (surge("h3://dns.test:99999/q"), "1.1.1.1", None),
+        (surge("easytier://node"), "1.1.1.1", None),
+        (surge("8.8.8.8:5353"), "8.8.8.8:5353", None),
+        (stash("nameserver", "tls://dns.test:99999"), "1.1.1.1", None),
+        (
+            stash("nameserver", "tls://dns.test"),
+            "tls://dns.test",
+            None,
+        ),
+        (
+            stash("default-nameserver", "tls://dns.test"),
+            "1.1.1.1",
+            None,
+        ),
+        (
+            stash("default-nameserver", "tls://9.9.9.9"),
+            "1.1.1.1",
+            Some("tls://9.9.9.9"),
+        ),
+    ] {
+        let text = format!(
+            "{BASE}mitm:\n  enable: true\n  modules:\n{}",
+            inline("dns", &module)
+        );
+        let dns = load_str(&text, &LoadOptions::default())
+            .unwrap_or_else(|err| panic!("{module}: {err}"))
+            .dns;
+        assert_eq!(dns.nameserver.len(), 1, "{module}");
+        assert_eq!(dns.nameserver[0].text, nameserver, "{module}");
+        let written = |server: &str| dns.default_nameserver.iter().any(|up| up.text == server);
+        assert!(!written("tls://dns.test"), "{module}");
+        assert!(bootstrap.is_none_or(written), "{module}");
+    }
 }
 
 #[test]
@@ -514,4 +626,50 @@ fn a_module_s_rule_sets_become_providers_of_their_own_behavior_and_format() {
             (Some(RuleBehavior::Domain), Some(RuleFormat::DomainSet)),
         ]
     );
+}
+
+#[test]
+fn logs_name_a_module_by_the_start_of_a_long_name() {
+    let mut module = AppliedModule::default();
+    module.spec.name = "7".to_string();
+    module.def.meta.name = Some("名".repeat(1000));
+    assert_eq!(*module.origin(), format!("{}… (7)", "名".repeat(200)));
+}
+
+#[test]
+fn a_modules_rule_sets_are_fetched_as_the_user_agent_it_names() {
+    let text = "[Rule]\nRULE-SET,https://rules.test/ads.list,REJECT\n";
+    let named = "      user-agent: Mine/1\n      text:";
+    let module = inline("a", text).replace("      text:", named);
+    let loaded = profile(&module, BTreeMap::new());
+    assert_eq!(
+        loaded.rule_providers[0].raw["header"],
+        json!({"User-Agent": ["Mine/1"]})
+    );
+}
+
+#[test]
+fn only_the_rule_sets_a_module_brought_are_marked_as_its_own() {
+    let module = inline("a", "[Rule]\nRULE-SET,https://rules.test/ads.list,REJECT\n");
+    let brought = profile(&module, BTreeMap::new()).rule_providers.remove(0);
+    assert!(brought.from_module);
+    let own = format!(
+        "{module}rule-providers:\n  {}: {{type: file, behavior: domain, path: own.txt}}\n",
+        brought.name
+    );
+    let kept = profile(&own, BTreeMap::new()).rule_providers.remove(0);
+    assert!(!kept.from_module, "{kept:?}");
+}
+
+#[test]
+fn only_the_first_module_of_a_name_is_read_from_its_path() {
+    let section = |modules: &str| -> Map {
+        let text = format!("enable: true\nmodules:\n{modules}");
+        crate::yaml::parse_document(&text).unwrap().root
+    };
+    let twice = section("  - {name: m, path: a.sgmodule}\n  - {name: m, path: b.sgmodule}\n");
+    let named = [("m".to_owned(), "a.sgmodule".to_owned())];
+    assert_eq!(module_paths(&twice), named);
+    let inline = section("  - {name: m, text: '#!name=m'}\n  - {name: m, path: b.sgmodule}\n");
+    assert_eq!(module_paths(&inline), []);
 }

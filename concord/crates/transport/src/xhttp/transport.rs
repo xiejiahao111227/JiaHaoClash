@@ -5,8 +5,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use concord_common::Tasks;
+use concord_common::idle::IdleSet;
+use concord_common::resets::Resets;
 use concord_common::sync::lock;
+use concord_common::{IdleConnections, Tasks};
 use futures_util::future::BoxFuture;
 use h2::client::SendRequest;
 use http::{Method, Request};
@@ -16,14 +18,20 @@ use super::config::{Draw, Range, XhttpReuse};
 use super::h1::H1Transport;
 use super::h3::{H3Transport, QuicDialFn};
 use super::request::Built;
-use super::{BoxRead, BoxWrite};
+use super::{BoxRead, Upload};
 use crate::DialFn;
 use crate::h2io::{
-    ClientSlot, H2Reader, H2Writer, Incoming, StreamGuard, client_builder_within, h2_io_error,
+    ClientSlot, H2Reader, H2Writer, Incoming, StreamGuard, client_builder_with, h2_io_error,
 };
 use crate::http1::invalid;
 
 const CHROME_H2_KEEP_ALIVE: Duration = Duration::from_secs(45);
+
+pub(super) fn keep_alive(reuse: Option<&XhttpReuse>) -> Option<Duration> {
+    // Past `u32` the timer's deadline could overflow.
+    let longest = Duration::from_secs(u32::MAX.into());
+    XhttpReuse::keep_alive(reuse, CHROME_H2_KEEP_ALIVE).map(|period| period.min(longest))
+}
 
 /// What the client needs to hear from one HTTP request: the status, and the body
 /// when it is a stream.
@@ -34,20 +42,24 @@ pub(crate) struct H2Transport {
     tasks: Tasks,
     keep_alive: Option<Duration>,
     windows: Option<concord_common::H2WindowLimit>,
+    stream_window: u32,
     slot: ClientSlot,
+    /// The client's own: the slot goes with the last stream.
+    resets: Arc<Resets>,
 }
 
 impl H2Transport {
     async fn sender(&self, scope: &crate::DialScope) -> io::Result<SendRequest<Bytes>> {
-        self.slot
-            .ready_sender_for(
-                &self.dial,
-                &client_builder_within(self.windows),
-                &self.tasks,
-                self.keep_alive,
-                scope,
-            )
-            .await
+        let builder = client_builder_with(self.stream_window, self.windows);
+        let ready = self.slot.ready_sender_for(
+            &self.dial,
+            &builder,
+            &self.tasks,
+            self.keep_alive,
+            Some(&self.resets),
+            scope,
+        );
+        Ok(ready.await?.0)
     }
 
     fn request(req: &Built) -> io::Result<Request<()>> {
@@ -99,11 +111,7 @@ impl H2Transport {
         }))
     }
 
-    async fn stream(
-        &self,
-        req: &Built,
-        scope: &crate::DialScope,
-    ) -> io::Result<(BoxWrite, Pending)> {
+    async fn stream(&self, req: &Built, scope: &crate::DialScope) -> io::Result<(Upload, Pending)> {
         let mut sender = self.sender(scope).await?;
         let (response, send) = sender
             .send_request(Self::request(req)?, false)
@@ -114,7 +122,7 @@ impl H2Transport {
             let body: BoxRead = Box::new(H2Reader::new(Incoming::Body(response.into_body())));
             Ok((status, body))
         });
-        Ok((Box::new(H2Writer::new(send)), pending))
+        Ok((Upload::H2(H2Writer::new(send)), pending))
     }
 }
 
@@ -129,28 +137,26 @@ impl Transport {
         Arc::new(Self::H3(H3Transport::new(dial, tasks)))
     }
 
-    /// `period` is `h-keep-alive-period`: 0 keeps Chrome's 45 s, negative turns pings off.
     pub fn within(
         http1: bool,
         dial: DialFn,
-        period: i64,
+        keep_alive: Option<Duration>,
         tasks: Tasks,
         windows: Option<concord_common::H2WindowLimit>,
+        stream_window: u32,
+        resets: Arc<Resets>,
     ) -> Arc<Transport> {
         if http1 {
             return Arc::new(Transport::H1(H1Transport::new(dial)));
         }
-        let keep_alive = match period {
-            0 => Some(CHROME_H2_KEEP_ALIVE),
-            p if p < 0 => None,
-            p => Some(Duration::from_secs(p.unsigned_abs())),
-        };
         Arc::new(Transport::H2(H2Transport {
             dial,
             tasks,
             keep_alive,
             windows,
-            slot: ClientSlot::new(),
+            stream_window,
+            slot: ClientSlot::default(),
+            resets,
         }))
     }
 
@@ -183,7 +189,7 @@ impl Transport {
         &self,
         req: &Built,
         scope: &crate::DialScope,
-    ) -> io::Result<(BoxWrite, Pending)> {
+    ) -> io::Result<(Upload, Pending)> {
         match self {
             Transport::H2(t) => t.stream(req, scope).await,
             Transport::H1(t) => t.stream(req, scope).await,
@@ -191,12 +197,20 @@ impl Transport {
         }
     }
 
-    fn close(&self) {
-        if let Transport::H3(t) = self {
-            t.close();
+    /// Takes the connection out of use. One over HTTP/2 may still carry streams, which go on.
+    fn retire(&self) {
+        match self {
+            Transport::H2(t) => t.slot.retire(),
+            Transport::H3(t) => t.close(),
+            Transport::H1(_) => {}
         }
-        if let Transport::H2(t) = self {
-            t.slot.close();
+    }
+
+    fn reset(&self) {
+        match self {
+            Transport::H2(t) => t.slot.reset(),
+            Transport::H3(t) => t.close(),
+            Transport::H1(_) => {}
         }
     }
 
@@ -222,6 +236,7 @@ impl Transport {
     }
 }
 
+/// Dropped with its last lease once the node is not kept, and its transport's connections with it.
 struct Entry {
     transport: Arc<Transport>,
     open_usage: AtomicI32,
@@ -233,10 +248,15 @@ struct Entry {
 }
 
 impl Entry {
-    fn close(&self) {
+    fn retire(&self) {
         if !self.closed.swap(true, Ordering::SeqCst) {
-            self.transport.close();
+            self.transport.retire();
         }
+    }
+
+    fn reset(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        self.transport.reset();
     }
 
     /// Takes no new lease; the ones already out go on.
@@ -251,12 +271,9 @@ impl Entry {
     }
 
     fn release(&self) {
-        let remaining = self.open_usage.fetch_sub(1, Ordering::SeqCst) - 1;
-        if remaining < 0 {
-            self.open_usage.store(0, Ordering::SeqCst);
-        }
-        if remaining <= 0 && (self.spent() || self.expired(Instant::now())) {
-            self.close();
+        let last = self.open_usage.fetch_sub(1, Ordering::SeqCst) == 1;
+        if last && (self.spent() || self.expired(Instant::now())) {
+            self.retire();
         }
     }
 }
@@ -265,6 +282,7 @@ impl Entry {
 pub(crate) struct Lease {
     transport: Arc<Transport>,
     entry: Option<Arc<Entry>>,
+    _shares: Option<Arc<Entry>>,
     _reserved: Option<StreamGuard>,
 }
 
@@ -273,12 +291,19 @@ impl Lease {
         Lease {
             transport,
             entry: None,
+            _shares: None,
             _reserved: None,
         }
     }
 
-    pub fn shared(&self) -> Arc<Transport> {
-        self.transport.clone()
+    /// The same transport, not counted against its entry but keeping it.
+    pub fn companion(&self) -> Lease {
+        Lease {
+            transport: self.transport.clone(),
+            entry: None,
+            _shares: self.entry.clone(),
+            _reserved: None,
+        }
     }
 }
 
@@ -309,7 +334,7 @@ pub(crate) struct ReuseManager {
     h_max_request_times: Range,
     h_max_reusable_secs: Range,
     maker: Maker,
-    entries: Mutex<Vec<Arc<Entry>>>,
+    entries: Mutex<IdleSet<Entry>>,
 }
 
 impl ReuseManager {
@@ -325,17 +350,22 @@ impl ReuseManager {
             h_max_request_times: parse("h-max-request-times", &cfg.h_max_request_times)?,
             h_max_reusable_secs: parse("h-max-reusable-secs", &cfg.h_max_reusable_secs)?,
             maker,
-            entries: Mutex::new(Vec::new()),
+            entries: Mutex::default(),
         })
     }
 
-    pub fn close(&self) {
-        for entry in lock(&self.entries).drain(..) {
-            entry.close();
+    pub fn reset(&self) {
+        let entries = lock(&self.entries).take();
+        for entry in entries {
+            entry.reset();
         }
     }
 
-    fn cleanup(entries: &mut Vec<Arc<Entry>>, now: Instant) {
+    pub fn idle(&self) -> &dyn IdleConnections {
+        &self.entries
+    }
+
+    fn cleanup(entries: &mut IdleSet<Entry>, now: Instant) {
         entries.retain(|entry| {
             if entry.closed.load(Ordering::SeqCst) {
                 return false;
@@ -346,19 +376,20 @@ impl ReuseManager {
             if entry.transport.is_dead()
                 || (idle && (entry.left_requests.load(Ordering::SeqCst) <= 0 || entry.expired(now)))
             {
-                entry.close();
+                entry.retire();
                 return false;
             }
             true
         });
     }
 
-    fn pick(&self, entries: &[Arc<Entry>], need: usize) -> Option<Arc<Entry>> {
+    fn pick(&self, entries: &[Arc<Entry>], need: usize, now: Instant) -> Option<Arc<Entry>> {
         let mut best: Option<&Arc<Entry>> = None;
         for entry in entries {
             if entry.closed.load(Ordering::SeqCst)
                 || entry.transport.is_dead()
                 || entry.spent()
+                || entry.expired(now)
                 || (self.max_concurrency > 0
                     && usize::try_from(entry.open_usage.load(Ordering::SeqCst))
                         .is_ok_and(|n| n >= self.max_concurrency))
@@ -379,12 +410,13 @@ impl ReuseManager {
         let now = Instant::now();
         let mut entries = lock(&self.entries);
         Self::cleanup(&mut entries, now);
-        let should_create = entries.is_empty()
-            || (self.max_connections > 0 && entries.len() < self.max_connections);
+        let open: Vec<_> = entries.iter().collect();
+        let should_create =
+            open.is_empty() || (self.max_connections > 0 && open.len() < self.max_connections);
         let picked = if should_create {
             None
         } else {
-            self.pick(&entries, need)
+            self.pick(&open, need, now)
         };
         let reused = picked.is_some();
         let entry = picked.unwrap_or_else(|| {
@@ -403,10 +435,11 @@ impl ReuseManager {
                     0
                 },
                 unreusable_at: (self.h_max_reusable_secs.max() > 0)
-                    .then(|| now + Duration::from_secs(self.h_max_reusable_secs.rand() as u64)),
+                    .then(|| Duration::from_secs(self.h_max_reusable_secs.rand() as u64))
+                    .and_then(|limit| now.checked_add(limit)),
                 closed: AtomicBool::new(false),
             });
-            entries.push(entry.clone());
+            entries.push(&entry);
             entry
         });
         if reused {
@@ -420,6 +453,7 @@ impl ReuseManager {
         Lease {
             transport: entry.transport.clone(),
             entry: Some(entry),
+            _shares: None,
             _reserved: reserved,
         }
     }
@@ -442,12 +476,41 @@ mod tests {
             Transport::within(
                 false,
                 dial.clone(),
-                0,
+                keep_alive(None),
                 concord_common::Tasks::current(Default::default(), Default::default()),
                 None,
+                0,
+                Arc::default(),
             )
         });
         (ReuseManager::new(&reuse, maker).unwrap(), made)
+    }
+
+    #[tokio::test]
+    async fn a_negative_period_sends_no_ping() {
+        for (period, seconds) in [
+            (0, Some(45)),
+            (30, Some(30)),
+            (-1, None),
+            (i64::MAX, Some(u64::from(u32::MAX))),
+        ] {
+            let dial: DialFn = Arc::new(|| Box::pin(async { Err(io::Error::other("unused")) }));
+            let tasks = concord_common::Tasks::current(Default::default(), Default::default());
+            let reuse = XhttpReuse {
+                h_keep_alive_period: period,
+                ..XhttpReuse::default()
+            };
+            let period = keep_alive(Some(&reuse));
+            let made = Transport::within(false, dial, period, tasks, None, 0, Arc::default());
+            let Transport::H2(h2) = &*made else {
+                panic!("{period:?}: not HTTP/2");
+            };
+            assert_eq!(
+                h2.keep_alive,
+                seconds.map(Duration::from_secs),
+                "{period:?}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -529,9 +592,11 @@ mod tests {
             Transport::within(
                 false,
                 dial.clone(),
-                0,
+                keep_alive(None),
                 concord_common::Tasks::current(Default::default(), Default::default()),
                 None,
+                0,
+                Arc::default(),
             )
         });
         (ReuseManager::new(&reuse, maker).unwrap(), ends)
@@ -569,7 +634,7 @@ mod tests {
             let lease = manager.lease(1);
             post(&lease).await;
             let manager = (!manager_goes_first).then_some(manager);
-            let held = lease.shared();
+            let held = lease.transport.clone();
             post(&lease).await;
             assert!(ends.try_recv().is_err());
             drop(lease);
@@ -602,24 +667,39 @@ mod tests {
             ..idle_entry(&manager)
         });
         let other = Arc::new(idle_entry(&manager));
-        lock(&manager.entries).extend([used_up.clone(), other.clone()]);
+        for entry in [&used_up, &other] {
+            lock(&manager.entries).push(entry);
+        }
         let lease = manager.lease(1);
-        assert!(Arc::ptr_eq(&lease.shared(), &other.transport));
+        assert!(Arc::ptr_eq(&lease.transport, &other.transport));
         assert_eq!(made.load(Ordering::SeqCst), 2);
-        assert!(Arc::ptr_eq(&lock(&manager.entries)[0], &used_up));
+        let first = lock(&manager.entries).iter().next().unwrap();
+        assert!(Arc::ptr_eq(&first, &used_up));
     }
 
     #[tokio::test]
-    async fn an_expired_transport_still_on_loan_takes_another_lease() {
-        let (manager, _) = manager(XhttpReuse::default());
+    async fn an_expired_transport_still_on_loan_is_passed_over() {
+        let (manager, made) = manager(XhttpReuse::default());
         let expired = Arc::new(Entry {
             open_usage: AtomicI32::new(1),
             unreusable_at: Instant::now().checked_sub(Duration::from_secs(1)),
             ..idle_entry(&manager)
         });
-        lock(&manager.entries).push(expired.clone());
+        lock(&manager.entries).push(&expired);
         let lease = manager.lease(1);
-        assert!(Arc::ptr_eq(&lease.shared(), &expired.transport));
+        assert!(!Arc::ptr_eq(&lease.transport, &expired.transport));
+        assert_eq!(made.load(Ordering::SeqCst), 2);
+        assert!(!expired.closed.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn a_reuse_limit_past_what_the_clock_can_tell_is_no_limit() {
+        let (manager, _) = manager(XhttpReuse {
+            h_max_reusable_secs: usize::MAX.to_string(),
+            ..XhttpReuse::default()
+        });
+        let lease = manager.lease(1);
+        assert_eq!(lease.entry.as_ref().unwrap().unreusable_at, None);
     }
 
     #[tokio::test]
@@ -629,9 +709,11 @@ mod tests {
             Transport::within(
                 false,
                 dial.clone(),
-                0,
+                keep_alive(None),
                 concord_common::Tasks::current(Default::default(), Default::default()),
                 None,
+                0,
+                Arc::default(),
             )
         });
         let bad = XhttpReuse {
@@ -641,11 +723,10 @@ mod tests {
         assert!(ReuseManager::new(&bad, maker).is_err());
     }
 
-    #[tokio::test]
-    async fn h2_reuse_opens_another_transport_at_peer_stream_limit() {
-        use tokio::io::{AsyncWriteExt, duplex};
+    /// Transports to servers that echo each request and take two at once.
+    fn echoing(connections: Arc<AtomicUsize>) -> ReuseManager {
+        use tokio::io::duplex;
 
-        let connections = Arc::new(AtomicUsize::new(0));
         let dial: DialFn = {
             let connections = connections.clone();
             Arc::new(move || {
@@ -687,18 +768,54 @@ mod tests {
             Transport::within(
                 false,
                 dial.clone(),
-                0,
+                keep_alive(None),
                 concord_common::Tasks::current(Default::default(), Default::default()),
                 None,
+                0,
+                Arc::default(),
             )
         });
-        let manager = ReuseManager::new(&XhttpReuse::default(), maker).unwrap();
-        let req = Built::test_new(
+        ReuseManager::new(&XhttpReuse::default(), maker).unwrap()
+    }
+
+    fn upload() -> Built {
+        Built::test_new(
             "POST",
             "example.com",
             "/x",
             crate::http1::HeaderMap::default(),
-        );
+        )
+    }
+
+    #[tokio::test]
+    async fn a_reset_ends_the_streams_of_shared_connections() {
+        use tokio::io::AsyncWriteExt;
+
+        let manager = echoing(Arc::default());
+        let lease = manager.lease(1);
+        let (mut write, answer) = lease
+            .stream(&upload(), &crate::DialScope::default())
+            .await
+            .unwrap();
+        write.write_all(b"x").await.unwrap();
+        let (_, mut read) = answer.await.unwrap();
+        let mut back = [0u8; 1];
+        read.read_exact(&mut back).await.unwrap();
+        manager.reset();
+        let end = tokio::time::timeout(Duration::from_secs(5), read.read(&mut back)).await;
+        assert!(!matches!(
+            end.expect("the stream outlived the reset"),
+            Ok(1)
+        ));
+    }
+
+    #[tokio::test]
+    async fn h2_reuse_opens_another_transport_at_peer_stream_limit() {
+        use tokio::io::AsyncWriteExt;
+
+        let connections = Arc::new(AtomicUsize::new(0));
+        let manager = echoing(connections.clone());
+        let req = upload();
         let mut held = Vec::new();
         for idx in 0..3u8 {
             let (lease, wr, rd) = tokio::time::timeout(Duration::from_secs(2), async {
@@ -774,9 +891,11 @@ mod tests {
             Transport::within(
                 false,
                 dial.clone(),
-                0,
+                keep_alive(None),
                 concord_common::Tasks::current(Default::default(), Default::default()),
                 None,
+                0,
+                Arc::default(),
             )
         });
         let manager = ReuseManager::new(&XhttpReuse::default(), maker).unwrap();
@@ -804,7 +923,7 @@ mod tests {
         dl_rd1.read_exact(&mut mark).await.unwrap();
         assert_eq!(&mark, b"d");
 
-        let upload1 = Lease::owned(lease1.shared());
+        let upload1 = lease1.companion();
         let (mut up_wr1, up_pending1) = upload1
             .stream(&post, &crate::DialScope::default())
             .await
@@ -897,9 +1016,11 @@ mod tests {
             Transport::within(
                 false,
                 dial.clone(),
-                0,
+                keep_alive(None),
                 concord_common::Tasks::current(Default::default(), Default::default()),
                 None,
+                0,
+                Arc::default(),
             )
         });
         let manager = ReuseManager::new(&XhttpReuse::default(), maker).unwrap();
@@ -938,7 +1059,7 @@ mod tests {
         assert_eq!(&mark, b"d");
         assert_eq!(connections.load(Ordering::SeqCst), 2);
 
-        let upload1 = Lease::owned(lease1.shared());
+        let upload1 = lease1.companion();
         let post_status = tokio::time::timeout(
             Duration::from_secs(2),
             upload1.fixed(&post, b"p".to_vec(), &crate::DialScope::default()),
@@ -1021,9 +1142,11 @@ mod tests {
             Transport::within(
                 false,
                 dial.clone(),
-                0,
+                keep_alive(None),
                 concord_common::Tasks::current(Default::default(), Default::default()),
                 None,
+                0,
+                Arc::default(),
             )
         });
         let manager = ReuseManager::new(&XhttpReuse::default(), maker).unwrap();

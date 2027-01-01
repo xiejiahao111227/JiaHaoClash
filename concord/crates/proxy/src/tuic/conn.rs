@@ -4,13 +4,14 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use concord_common::serve::HANDSHAKE_TIMEOUT;
-use concord_common::{Address, DialCx, Tasks};
+use concord_common::session_slot::SessionSlot;
+use concord_common::{Address, DialCx, IdleConnections, Tasks};
 use concord_quic::{Inbox, QuicConn, Sessions, io_error};
 use tokio::task::JoinHandle;
 
 use super::Shared;
 use super::udp::UdpMode;
-use super::wire::{self, CMD_PACKET, Command, Incoming, Version};
+use super::wire::{self, CMD_PACKET, Incoming, Version};
 use crate::util::lock;
 
 const IDLE_CLOSE: Duration = Duration::from_secs(30 * 60);
@@ -61,8 +62,12 @@ impl Drop for Live {
 }
 
 impl Live {
-    pub(super) fn alive(&self) -> bool {
+    fn alive(&self) -> bool {
         self.quic.conn.close_reason().is_none()
+    }
+
+    fn close(&self) {
+        self.quic.conn.close(quinn::VarInt::from_u32(0), b"");
     }
 
     #[cfg(test)]
@@ -92,9 +97,9 @@ async fn authenticate(shared: &Shared, conn: &quinn::Connection) -> io::Result<(
 
 async fn read_datagrams(version: Version, conn: quinn::Connection, hub: Arc<Hub>) {
     while let Ok(datagram) = conn.read_datagram().await {
-        match wire::parse_command(version, &datagram) {
-            Ok(Command::Packet(part)) => hub.deliver(part),
-            Ok(_) => {}
+        match wire::parse_datagram(version, &datagram) {
+            Ok(Some(part)) => hub.deliver(part),
+            Ok(None) => {}
             Err(_) => break,
         }
     }
@@ -153,15 +158,36 @@ impl Live {
 }
 
 /// One connection slot of a pool. It reconnects when its connection is gone.
-pub(super) struct Slot {
-    udp: bool,
-    live: tokio::sync::Mutex<Option<Arc<Live>>>,
+struct Slot {
+    conn: SessionSlot<Live>,
     open: AtomicI64,
     visited: Mutex<Instant>,
 }
 
-/// Counts a stream or association against its slot while it exists.
+impl Slot {
+    fn new() -> Arc<Slot> {
+        Arc::new(Slot {
+            conn: SessionSlot::default(),
+            open: AtomicI64::new(0),
+            visited: Mutex::new(Instant::now()),
+        })
+    }
+
+    fn close(&self) {
+        if let Some(live) = self.conn.reset() {
+            live.close();
+        }
+    }
+}
+
 pub(super) struct Counted(Arc<Slot>);
+
+impl Counted {
+    fn new(slot: Arc<Slot>) -> Counted {
+        slot.open.fetch_add(1, Ordering::AcqRel);
+        Counted(slot)
+    }
+}
 
 impl Drop for Counted {
     fn drop(&mut self) {
@@ -169,64 +195,71 @@ impl Drop for Counted {
     }
 }
 
-impl Slot {
-    pub(super) fn new(udp: bool) -> Arc<Slot> {
-        Arc::new(Slot {
-            udp,
-            live: tokio::sync::Mutex::new(None),
-            open: AtomicI64::new(0),
-            visited: Mutex::new(Instant::now()),
-        })
-    }
-
-    pub(super) fn count(self: &Arc<Self>) -> Counted {
-        self.open.fetch_add(1, Ordering::AcqRel);
-        Counted(self.clone())
-    }
-
-    pub(super) async fn live(&self, shared: &Shared, cx: &DialCx<'_>) -> io::Result<Arc<Live>> {
-        let mut live = self.live.lock().await;
-        if let Some(current) = live.as_ref().filter(|current| current.alive()) {
-            return Ok(current.clone());
-        }
-        let fresh = Arc::new(Live::establish(shared, cx, self.udp).await?);
-        *live = Some(fresh.clone());
-        Ok(fresh)
-    }
-
-    fn close(&self) {
-        if let Ok(mut live) = self.live.try_lock()
-            && let Some(live) = live.take()
-        {
-            live.quic.conn.close(quinn::VarInt::from_u32(0), b"");
-        }
-    }
-}
-
 /// TCP and UDP use separate pools, as in mihomo, and each grows by one
 /// connection when its least busy one is full.
-#[derive(Default)]
 pub(super) struct Pool {
-    slots: Mutex<Vec<Arc<Slot>>>,
+    udp: bool,
+    max_open: i64,
+    slots: Mutex<Slots>,
+}
+
+struct Slots {
+    all: Vec<Arc<Slot>>,
+    keep: bool,
 }
 
 impl Pool {
-    pub(super) fn pick(&self, udp: bool, max_open: i64) -> Arc<Slot> {
+    pub(super) fn new(udp: bool, max_open: i64) -> Pool {
+        let all = Vec::new();
+        Pool {
+            udp,
+            max_open,
+            slots: Mutex::new(Slots { all, keep: true }),
+        }
+    }
+
+    /// The stream counts from before the connection is up, so calls during a handshake keep the limit.
+    pub(super) async fn live(
+        &self,
+        shared: &Shared,
+        cx: &DialCx<'_>,
+    ) -> io::Result<(Arc<Live>, Counted)> {
+        let counted = if cx.barred().is_some() {
+            Counted::new(Slot::new())
+        } else {
+            self.pick()
+        };
+        let live = counted
+            .0
+            .conn
+            .offer(
+                cx,
+                Live::alive,
+                async |cx| Ok(Arc::new(Live::establish(shared, cx, self.udp).await?)),
+                |live| live.close(),
+            )
+            .await?;
+        Ok((live, counted))
+    }
+
+    pub(super) fn pick(&self) -> Counted {
         let mut slots = lock(&self.slots);
         let best = slots
+            .all
             .iter()
             .min_by_key(|slot| slot.open.load(Ordering::Acquire))
             .cloned();
         let chosen = match best {
-            Some(best) if best.open.load(Ordering::Acquire) + 1 < max_open => best,
+            Some(best) if best.open.load(Ordering::Acquire) + 1 < self.max_open => best,
             _ => {
-                let fresh = Slot::new(udp);
-                slots.push(fresh.clone());
+                let fresh = Slot::new();
+                fresh.conn.keep(slots.keep);
+                slots.all.push(fresh.clone());
                 fresh
             }
         };
         let now = Instant::now();
-        slots.retain(|slot| {
+        slots.all.retain(|slot| {
             let idle = slot.open.load(Ordering::Acquire) == 0
                 && now.duration_since(*lock(&slot.visited)) > IDLE_CLOSE;
             let keep = Arc::ptr_eq(slot, &chosen) || !idle;
@@ -236,13 +269,29 @@ impl Pool {
             keep
         });
         *lock(&chosen.visited) = now;
-        chosen
+        Counted::new(chosen)
     }
 
+    /// The slots stay, so that a call waiting its turn to dial in one is not left with a
+    /// connection the next reset cannot reach.
     pub(super) fn close(&self) {
-        for slot in lock(&self.slots).drain(..) {
+        for slot in &lock(&self.slots).all {
             slot.close();
         }
+    }
+
+    pub(super) fn keep(&self, keep: bool) {
+        let mut slots = lock(&self.slots);
+        slots.keep = keep;
+        for slot in &slots.all {
+            slot.conn.keep(keep);
+        }
+    }
+
+    pub(super) fn held(&self) -> Vec<Arc<Live>> {
+        let slots = lock(&self.slots);
+        let held = slots.all.iter().filter_map(|slot| slot.conn.get(|_| true));
+        held.collect()
     }
 }
 
@@ -452,5 +501,13 @@ mod tests {
                 .signature_verification_algorithms
                 .supported_schemes()
         }
+    }
+
+    #[test]
+    fn streams_asked_for_during_a_handshake_spread_over_connections() {
+        let pool = Pool::new(false, 3);
+        let waiting: Vec<Counted> = (0..6).map(|_| pool.pick()).collect();
+        assert_eq!(lock(&pool.slots).all.len(), 3);
+        drop(waiting);
     }
 }

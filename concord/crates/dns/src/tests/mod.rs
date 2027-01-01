@@ -1,4 +1,5 @@
 mod alloc;
+mod deadline;
 mod hardening;
 mod mesh;
 pub(super) mod scripts;
@@ -7,6 +8,7 @@ pub(super) mod support;
 
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use concord_common::dns_relay::DnsHijack;
@@ -25,6 +27,10 @@ use hickory_proto::rr::{Name, RData, Record, RecordType};
 use support::*;
 
 impl crate::Resolver {
+    fn find_host_by_ip(&self, ip: IpAddr) -> Option<concord_common::Host> {
+        self.host_for(ip).map(|(host, _)| host)
+    }
+
     fn is_exist_fake_ip(&self, ip: IpAddr) -> bool {
         self.enhancer.fake_ip_enabled() && self.enhancer.pools().any(|pool| pool.exists(ip))
     }
@@ -107,6 +113,32 @@ async fn a_doq_upstream_answers_over_one_connection() {
         vec![ip("10.0.0.7")]
     );
     assert_eq!(server.hits(), 2);
+}
+
+#[tokio::test]
+async fn an_ipv4_mapped_upstream_literal_answers_over_udp_and_quic() {
+    let udp = serve_udp(answer_with(Ipv4Addr::new(10, 0, 0, 11)), Duration::ZERO).await;
+    let quic = serve_quic(answer_with(Ipv4Addr::new(10, 0, 0, 12))).await;
+    for (url, want) in [
+        (
+            format!("udp://[::ffff:127.0.0.1]:{}", udp.addr.port()),
+            "10.0.0.11",
+        ),
+        (
+            format!(
+                "quic://[::ffff:127.0.0.1]:{}#skip-cert-verify=true",
+                quic.addr.port()
+            ),
+            "10.0.0.12",
+        ),
+    ] {
+        let (resolver, _) = build(&config(std::slice::from_ref(&url)));
+        assert_eq!(
+            lookup_v4(&resolver, "mapped.test").await.unwrap(),
+            vec![ip(want)],
+            "{url}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -253,6 +285,38 @@ async fn a_tcp_upstream_by_name_gives_an_outbound_that_needs_one_an_address() {
 }
 
 #[tokio::test]
+async fn an_upstream_by_name_resolves_by_the_ipv6_switch_as_it_is_now() {
+    let server = serve_udp(answer_with(Ipv4Addr::new(10, 0, 0, 1)), Duration::ZERO).await;
+    for on in [false, true] {
+        let asked_v6 = Arc::new(AtomicBool::new(false));
+        let note = asked_v6.clone();
+        let bootstrap: Handler = Arc::new(move |req| {
+            if req.queries.first()?.query_type == RecordType::AAAA {
+                note.store(true, Ordering::SeqCst);
+            }
+            answer_with(Ipv4Addr::LOCALHOST)(req)
+        });
+        let bootstrap = serve_udp(bootstrap, Duration::ZERO).await;
+        let mut cfg = config(&[format!("udp://upstream.test:{}", server.addr.port())]);
+        cfg.default_nameserver = vec![up(&bootstrap.udp_url())];
+        let mut deps = deps(&Arc::new(Sink::default()));
+        deps.ipv6 = !on;
+        let resolver = crate::Resolver::new(&cfg, &HostsConfig::default(), deps).unwrap();
+        resolver.set_ipv6(on);
+        assert_eq!(
+            lookup_v4(&resolver, "one.test").await.unwrap(),
+            vec![ip("10.0.0.1")]
+        );
+        let asked = || asked_v6.load(Ordering::SeqCst);
+        if on {
+            assert!(concord_test_support::eventually(asked).await);
+        } else {
+            assert!(!asked());
+        }
+    }
+}
+
+#[tokio::test]
 async fn doq_through_an_outbound_without_udp_fails_with_its_error() {
     let quic = serve_quic(answer_with(Ipv4Addr::new(10, 0, 1, 3))).await;
     let dialer = Arc::new(NodeDialer {
@@ -305,6 +369,23 @@ async fn a_doh_upstream_answers() {
 }
 
 #[tokio::test]
+async fn a_query_names_its_code_and_types() {
+    let handler: Handler = Arc::new(|req| {
+        let mut resp = crate::msg::error_reply(req, ResponseCode::YXDomain);
+        let name = &req.queries.first()?.name;
+        let owner = Ipv4Addr::new(10, 0, 0, 5);
+        resp.answers.push(crate::msg::a_record(name, 60, owner));
+        Some(resp)
+    });
+    let server = serve_udp(handler, Duration::ZERO).await;
+    let (resolver, _) = build(&config(&[server.udp_url()]));
+    let found = resolver.query("named.test", "A").await.unwrap();
+    assert_eq!((found.rcode, found.rcode_name.as_str()), (6, "YXDOMAIN"));
+    let types = found.answers.iter().map(|it| (it.rtype, &*it.type_name));
+    assert_eq!(types.collect::<Vec<_>>(), [(1, "A")]);
+}
+
+#[tokio::test]
 async fn a_silent_upstream_times_out() {
     let server = serve_udp(silent(), Duration::ZERO).await;
     let (resolver, sink) = build(&config(&[server.udp_url()]));
@@ -312,7 +393,9 @@ async fn a_silent_upstream_times_out() {
     let err = lookup_v4(&resolver, "silent.test").await.unwrap_err();
     assert_eq!(err.kind(), std::io::ErrorKind::TimedOut, "{err}");
     assert!(start.elapsed() >= Duration::from_secs(4));
-    assert!(sink.records().iter().all(|r| !r.error.is_empty()));
+    let records = sink.records();
+    assert!(!records.is_empty());
+    assert!(records.iter().all(|r| r.timed_out && !r.error.is_empty()));
 }
 
 #[tokio::test]
@@ -554,8 +637,7 @@ async fn hosts_win_over_upstreams_and_literals_are_not_asked() {
             .is_err()
     );
     assert_eq!(server.hits(), 0);
-    let (value, ok) = resolver.hosts().search("alias.test", true);
-    assert!(ok && value.unwrap().domain == "pinned.test");
+    assert_eq!(resolver.hosts().alias("alias.test"), Some("pinned.test"));
 }
 
 #[tokio::test]
@@ -900,7 +982,7 @@ fn a_disabled_dns_hands_out_no_fake_ips() {
     let mut cfg = fake_ip_config("udp://127.0.0.1:53".to_string());
     cfg.enable = false;
     let (resolver, _) = build(&cfg);
-    assert!(!resolver.fake_ip_enabled());
+    assert!(!resolver.enhancer.fake_ip_enabled());
     assert!(!resolver.mapping_enabled());
     assert!(!resolver.is_fake_ip(ip("198.18.0.5")));
 }
@@ -911,7 +993,7 @@ async fn fake_ip_allocates_in_order_and_reverses() {
     let mut cfg = fake_ip_config(server.udp_url());
     cfg.ipv6 = false;
     let (resolver, sink) = build(&cfg);
-    assert_eq!(resolver.mode(), concord_common::DnsMode::FakeIp);
+    assert_eq!(resolver.enhancer.mode, concord_common::DnsMode::FakeIp);
     let first = ask_a(&resolver, "a.fake.test").await;
     assert_eq!(first_a(&first), Some(ip("198.18.0.4")));
     assert_eq!(first.answers[0].ttl, 1);
@@ -924,7 +1006,7 @@ async fn fake_ip_allocates_in_order_and_reverses() {
         Some(ip("198.18.0.5"))
     );
     assert_eq!(
-        resolver.fake_ip_reverse(ip("198.18.0.5")).as_deref(),
+        resolver.fake_ip_host(ip("198.18.0.5")).as_deref(),
         Some("b.fake.test")
     );
     assert_eq!(
@@ -946,7 +1028,7 @@ async fn fake_ip_allocates_in_order_and_reverses() {
         .unwrap();
     assert!(parse(&aaaa).answers.is_empty());
     resolver.flush_fake_ip();
-    assert!(resolver.fake_ip_reverse(ip("198.18.0.4")).is_none());
+    assert!(resolver.fake_ip_host(ip("198.18.0.4")).is_none());
 }
 
 #[tokio::test]
@@ -981,10 +1063,7 @@ async fn a_burst_of_fake_ips_is_one_snapshot_that_keeps_every_mapping() {
         }
     }
     for (host, addr) in &mapped {
-        assert_eq!(
-            restored.fake_ip_reverse(*addr).as_deref(),
-            Some(host.as_str())
-        );
+        assert_eq!(restored.fake_ip_host(*addr).as_deref(), Some(host.as_str()));
     }
 }
 
@@ -1193,11 +1272,51 @@ async fn redir_host_remembers_answers_and_hosts_answer_the_server_path() {
         Some(sink.records()[0].id),
         "the address keeps the record that gave it out"
     );
-    assert!(resolver.fake_ip_reverse(ip("93.184.216.34")).is_none());
+    assert!(resolver.fake_ip_host(ip("93.184.216.34")).is_none());
     assert!(!resolver.is_fake_ip(ip("93.184.216.34")));
     let pinned = ask_a(&resolver, "pinned.test").await;
     assert_eq!(first_a(&pinned), Some(ip("192.0.2.9")));
     assert_eq!(server.hits(), 1);
+}
+
+#[tokio::test]
+async fn a_disabled_fake_ip_mapping_forgets_answers_but_not_hosts() {
+    let server = serve_udp(answer_with(Ipv4Addr::new(93, 184, 216, 34)), Duration::ZERO).await;
+    let hosts = HostsConfig {
+        entries: vec![HostEntry {
+            domain: "pinned.test".into(),
+            value: ConfigHostValue::Ips(vec![ip("192.0.2.9")]),
+        }],
+    };
+    for (mode, disabled, remembered) in [
+        (EnhancedMode::FakeIp, false, true),
+        (EnhancedMode::FakeIp, true, false),
+        (EnhancedMode::RedirHost, true, true),
+    ] {
+        let mut cfg = config(&[server.udp_url()]);
+        cfg.enhanced_mode = mode;
+        cfg.fake_ip_range = IpCidr::parse("198.18.0.1/16");
+        cfg.fake_ip_filter = vec!["+.site.test".into()];
+        cfg.fake_ip_disable_mapping = disabled;
+        cfg.use_hosts = true;
+        let (resolver, _) = build_with_hosts(&cfg, &hosts);
+        let reply = ask_a(&resolver, "site.test").await;
+        assert_eq!(first_a(&reply), Some(ip("93.184.216.34")));
+        let found = resolver.find_host_by_ip(ip("93.184.216.34"));
+        assert_eq!(found.is_some(), remembered, "{mode:?} {disabled}");
+        ask_a(&resolver, "pinned.test").await;
+        assert_eq!(
+            resolver.find_host_by_ip(ip("192.0.2.9")).as_deref(),
+            Some("pinned.test")
+        );
+        if mode == EnhancedMode::FakeIp {
+            let fake = first_a(&ask_a(&resolver, "other.test").await).unwrap();
+            assert_eq!(
+                resolver.find_host_by_ip(fake).as_deref(),
+                Some("other.test")
+            );
+        }
+    }
 }
 
 #[tokio::test]
@@ -1493,7 +1612,6 @@ async fn dns_memory_counts_distinct_caches_and_pools_once() {
     let (mut own, _) = build(&cfg);
     let inner = Arc::get_mut(&mut own).unwrap();
     inner.main = resolver.main.clone();
-    inner.enhancer.pool4 = resolver.enhancer.pool4.clone();
     Arc::get_mut(&mut resolver).unwrap().own = Some(own);
     assert_eq!(resolver.memory_usage(), single);
     resolver.clear_cache();

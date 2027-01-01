@@ -88,9 +88,9 @@ fn client_with_pool(h1: Vec<http1::SendRequest<Body>>, h2: Option<H2Sender>) -> 
         )),
         tls: None,
         pool: Mutex::new(SenderPool {
-            h1,
+            h1: h1.into_iter().map(|h1| (Instant::now(), h1)).collect(),
             h2,
-            resets: Resets::new(),
+            resets: Resets::default(),
         }),
     }
 }
@@ -132,7 +132,7 @@ async fn immediate_http1_reuse_waits_for_the_same_connection() {
         .await
         .unwrap()
         .unwrap();
-    assert!(!lock(&client.pool).h1.last().unwrap().is_ready());
+    assert!(!lock(&client.pool).h1.last().unwrap().1.is_ready());
     let next = client.exchange(&second, cx);
     tokio::pin!(next);
     let waiting = poll!(&mut next);
@@ -167,9 +167,8 @@ async fn reset_cannot_publish_with_old_h1_available() {
     let (sender, _connection) = http1::handshake(TokioIo::new(socket)).await.unwrap();
     let client = client_with_pool(vec![sender], None);
     let observer = Arc::new(Observer(client, AtomicBool::new(false)));
-    let resets = lock(&observer.0.pool).resets.clone();
-    let mut dial =
-        std::pin::pin!(resets.dial(resets.ticket(), std::future::pending::<io::Result<()>>()));
+    let ticket = lock(&observer.0.pool).resets.ticket();
+    let mut dial = std::pin::pin!(ticket.dial(std::future::pending::<io::Result<()>>()));
     let waker = Waker::from(observer.clone());
     let state = dial.as_mut().poll(&mut Context::from_waker(&waker));
     assert!(state.is_pending());

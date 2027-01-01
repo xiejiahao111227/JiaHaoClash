@@ -1,5 +1,6 @@
 use serde_json::{Value, json};
 
+use super::decode::decode_subscription_text;
 use super::*;
 use crate::lenient::scalar_text;
 
@@ -37,7 +38,7 @@ fn check(proxy: Value, prefix: &str, want: &[(&str, &str)]) {
         link.starts_with(prefix),
         "link {link:?} does not start with {prefix:?}"
     );
-    let read = decode_subscription(&link).unwrap_or_default();
+    let read = decode_subscription_text(&link).unwrap_or_default();
     assert_eq!(read.len(), 1, "link {link:?} read back as {read:?}");
     for (path, expected) in want {
         let got = go_sprint(lookup(&read[0], path));
@@ -185,7 +186,7 @@ fn vless_links_read_back() {
 fn trojan_and_quic_links_read_back() {
     check(
         json!({"name": "trojan", "type": "trojan", "server": "e.example", "port": 443,
-            "password": "pass word", "sni": "sni.example", "skip-cert-verify": true,
+            "password": "pass word", "sni": "sni.example", "skip-cert-verify": 1,
             "alpn": ["h2", "http/1.1"], "network": "grpc", "grpc-opts": {"grpc-service-name": "g"}}),
         "",
         &[
@@ -231,6 +232,17 @@ fn trojan_and_quic_links_read_back() {
             ("obfs-password", "op"),
             ("sni", "hy2.example"),
             ("skip-cert-verify", "true"),
+        ],
+    );
+    check(
+        json!({"name": "hy2-v6", "type": "hysteria2", "server": "2001:db8::1", "port": 443,
+            "ports": "443,20000-30000", "password": "p@ss:w/%"}),
+        "",
+        &[
+            ("server", "2001:db8::1"),
+            ("port", "443"),
+            ("ports", "443,20000-30000"),
+            ("password", "p@ss:w/%"),
         ],
     );
     check(
@@ -366,13 +378,13 @@ fn decoding_answers_each_line_on_its_own() {
 #[test]
 fn subscriptions_dedupe_names_and_accept_base64() {
     let text = "trojan://a@x.example:443#n\ntrojan://b@y.example:443#n\n";
-    let proxies = decode_subscription(text).unwrap();
+    let proxies = decode_subscription_text(text).unwrap();
     assert_eq!(proxies[0]["name"], "n");
     assert_eq!(proxies[1]["name"], "n-01");
     use base64::Engine as _;
     let encoded = base64::engine::general_purpose::STANDARD.encode(text);
-    assert_eq!(decode_subscription(&encoded).unwrap().len(), 2);
-    assert!(decode_subscription("nothing here").is_err());
+    assert_eq!(decode_subscription_text(&encoded).unwrap().len(), 2);
+    assert!(decode_subscription_text("nothing here").is_err());
 }
 
 const GBK_COMMENT: &[u8] = b"# \xb6\xa9\xd4\xc4\xd0\xc5\xcf\xa2\n";
@@ -437,7 +449,7 @@ fn subscriptions_accept_url_safe_base64() {
     let url = base64::engine::general_purpose::URL_SAFE.encode(text);
     assert!(std.contains(['+', '/']) && url.contains(['-', '_']));
     for encoded in [url.clone(), url.trim_end_matches('=').to_string()] {
-        let proxies = decode_subscription(&encoded).unwrap();
+        let proxies = decode_subscription_text(&encoded).unwrap();
         assert_eq!(proxies.len(), 2);
         assert_eq!(proxies[0]["server"], "x.example");
         assert_eq!(proxies[1]["server"], "y.example");
@@ -448,16 +460,43 @@ fn subscriptions_accept_url_safe_base64() {
         .map(|c| std::str::from_utf8(c).unwrap())
         .collect::<Vec<_>>()
         .join("\r\n");
-    assert_eq!(decode_subscription(&wrapped).unwrap().len(), 2);
+    assert_eq!(decode_subscription_text(&wrapped).unwrap().len(), 2);
 }
 
 #[test]
 fn hysteria2_port_hopping_links() {
     let proxies =
-        decode_subscription("hysteria2://pw@h.example:443,20000-30000/?sni=s#hop").unwrap();
+        decode_subscription_text("hysteria2://pw@h.example:443,20000-30000/?sni=s#hop").unwrap();
     assert_eq!(proxies[0]["port"], "443");
     assert_eq!(proxies[0]["ports"], "443,20000-30000");
     assert_eq!(proxies[0]["password"], "pw");
+    for (link, server, port, ports) in [
+        (
+            "hysteria2://pw@[2001:db8::1]:20000-30000/?sni=s#v6",
+            "2001:db8::1",
+            "20000",
+            "20000-30000",
+        ),
+        (
+            "hy2://pw@[2001:db8::1]:443,20000-30000#v6",
+            "2001:db8::1",
+            "443",
+            "443,20000-30000",
+        ),
+    ] {
+        let read = decode_link(link);
+        assert_eq!(read[0]["server"], server, "{link}");
+        assert_eq!(read[0]["port"], port, "{link}");
+        assert_eq!(read[0]["ports"], ports, "{link}");
+    }
+    for (link, port) in [
+        ("hysteria2://pw@[2001:db8::1]:8443#v6", "8443"),
+        ("hysteria2://pw@[2001:db8::1]#v6", "443"),
+    ] {
+        let read = decode_link(link);
+        assert_eq!(read[0]["port"], port, "{link}");
+        assert!(read[0].get("ports").is_none(), "{link}");
+    }
 }
 
 #[test]
@@ -658,9 +697,9 @@ fn protocol_line_decoders_cover_realm_tuic_socks_ss_and_mieru_variants() {
         })
     );
     let hy2_escaped = decode_link("hysteria2://p%40ss@h.example:443#esc");
-    assert_eq!(hy2_escaped[0]["password"], "p%40ss");
+    assert_eq!(hy2_escaped[0]["password"], "p@ss");
     let hy2_canonical = decode_link("hysteria2://p%61ss:w%3a1@h.example:443#canon");
-    assert_eq!(hy2_canonical[0]["password"], "pass:w%3A1");
+    assert_eq!(hy2_canonical[0]["password"], "pass:w:1");
     assert!(decode_link("hysteria2://p%zz@h.example:443#bad").is_empty());
 
     let tuic = decode_link("tuic://tok@t.example:443?disable_sni=1#tv4");
@@ -777,4 +816,139 @@ fn a_bad_query_pair_is_skipped_or_refuses_the_link_as_mihomo_reads_that_query() 
     };
     assert_eq!(ssr("remarks=bm9kZQ")[0]["name"], "node");
     assert!(ssr("remarks=bm9kZQ&bad=%zz").is_empty());
+}
+
+#[test]
+fn a_node_whose_protection_no_link_carries_has_no_link() {
+    let trojan =
+        json!({"name": "t", "type": "trojan", "server": "a.example", "port": 443, "password": "p"});
+    let socks = json!({"name": "s", "type": "socks5", "server": "a.example", "port": 443,
+        "username": "u", "password": "p"});
+    let with = |node: &Value, key: &str, value: Value| {
+        let mut node = object(node.clone());
+        node.insert(key.to_owned(), value);
+        encode_link(&node)
+    };
+    for (node, key, value) in [
+        (&socks, "tls", json!(true)),
+        (&socks, "TLS", json!(true)),
+        (&trojan, "reality-opts", json!({"public-key": "pk"})),
+        (&trojan, "reality_opts", json!({"Public_Key": "pk"})),
+        (&trojan, "ss-opts", json!({"enabled": true})),
+        (&trojan, "ss_opts", json!({"Enabled": true})),
+    ] {
+        assert_eq!(with(node, key, value), "", "{key}");
+    }
+    for (node, key, value) in [
+        (&socks, "tls", json!(false)),
+        (&trojan, "reality-opts", json!({"public-key": ""})),
+        (&trojan, "ss-opts", json!({"enabled": false})),
+    ] {
+        assert_eq!(with(node, key, value), encode_link(&object(node.clone())));
+    }
+    // REALITY is not used over WebSocket.
+    let mut ws = object(trojan);
+    ws.insert("network".into(), json!("ws"));
+    let plain = encode_link(&ws);
+    ws.insert("reality-opts".into(), json!({"public-key": "pk"}));
+    assert_eq!(encode_link(&ws), plain);
+    assert!(plain.starts_with("trojan://"), "{plain}");
+}
+
+#[test]
+fn a_link_reads_the_keys_as_the_core_does() {
+    let link = |node: Value| encode_link(&object(node));
+    let https =
+        link(json!({"name": "h", "type": "http", "server": "a.example", "port": 443, "TLS": true}));
+    assert_eq!(https, "https://a.example:443#h");
+    let as_written = json!({"name": "v", "type": "vless", "server": "a.example", "port": 443, "uuid": "u",
+        "tls": true, "servername": "s.example", "client-fingerprint": "chrome", "packet-addr": true,
+        "reality-opts": {"public-key": "pk", "short-id": "ab"},
+        "network": "ws", "ws-opts": {"path": "/p", "headers": {"Host": "h.example"}, "max-early-data": 2048}});
+    let otherwise = json!({"Name": "v", "type": "vless", "SERVER": "a.example", "Port": 443, "UUID": "u",
+        "TLS": true, "ServerName": "s.example", "client_fingerprint": "chrome", "Packet_Addr": true,
+        "reality_opts": {"Public_Key": "pk", "short_id": "ab"},
+        "Network": "WS", "ws_opts": {"Path": "/p", "Headers": {"host": "h.example"}, "max_early_data": 2048}});
+    assert_eq!(link(otherwise), link(as_written));
+    // HTTP obfuscation sends only a header spelled `Host`.
+    let http = |host: &str| {
+        link(
+            json!({"name": "v", "type": "vless", "server": "a.example", "port": 80, "uuid": "u",
+            "network": "http", "http-opts": {"path": ["/p"], "headers": {host: ["h.example"]}}}),
+        )
+    };
+    assert!(http("Host").contains("host=h.example"));
+    assert!(!http("host").contains("h.example"));
+}
+
+#[test]
+fn the_type_of_a_link_is_the_key_the_core_reads() {
+    let mut node = object(json!({"Type": "http", "name": "s", "server": "a.example", "port": 443}));
+    assert_eq!(encode_link(&node), "");
+    node.insert("type".into(), json!("socks5"));
+    assert_eq!(encode_link(&node), "socks5://a.example:443#s");
+    node.insert("tls".into(), json!(true));
+    assert_eq!(encode_link(&node), "");
+}
+
+#[test]
+fn a_link_reads_back_with_the_udp_wrapping_the_node_dials_with() {
+    use crate::proxy::PacketEncoding;
+
+    let udp = |node: &Map| {
+        let flag = |key: &str| node.get(key) == Some(&json!(true));
+        let encoding = node.get("packet-encoding").and_then(Value::as_str);
+        let (packet_addr, xudp, encoding) = (
+            flag("packet-addr"),
+            flag("xudp"),
+            encoding.unwrap_or_default(),
+        );
+        if node["type"] == "vmess" {
+            PacketEncoding::of_vmess(packet_addr, xudp, encoding)
+        } else {
+            Some(PacketEncoding::of_vless(packet_addr, xudp, encoding))
+        }
+    };
+    for kind in ["vmess", "vless"] {
+        for encoding in ["", "packet", "packetaddr", "xudp", "other"] {
+            for (packet_addr, xudp) in [(false, false), (true, false), (false, true), (true, true)]
+            {
+                let node = object(
+                    json!({"name": "n", "type": kind, "server": "a.example", "port": 443,
+                    "uuid": "u", "cipher": "auto", "packet-addr": packet_addr, "xudp": xudp,
+                    "packet-encoding": encoding}),
+                );
+                let link = encode_link(&node);
+                let read = decode_subscription_text(&link).unwrap();
+                assert_eq!(udp(&read[0]), udp(&node), "{node:?} as {link}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_colon_in_the_credentials_of_a_proxy_link_is_kept() {
+    use base64::Engine as _;
+
+    let encoded = |text: &str| base64::engine::general_purpose::STANDARD.encode(text);
+    for scheme in ["http", "https", "socks", "socks5"] {
+        for (user, username, password) in [
+            ("a%3Ab:c%3Ad".to_owned(), "a:b", "c:d"),
+            ("me:p:q".to_owned(), "me", "p:q"),
+            (encoded("me:p:q"), "me", "p:q"),
+            (encoded("me:secret"), "me", "secret"),
+            (encoded("me"), "me", ""),
+            ("me".to_owned(), "me", ""),
+        ] {
+            let node = decode_link(&format!("{scheme}://{user}@a.example:1080#n"));
+            assert_eq!(node[0]["username"], username, "{scheme} {user}");
+            assert_eq!(node[0]["password"], password, "{scheme} {user}");
+        }
+    }
+    check(
+        json!({"name": "s", "type": "socks5", "server": "a.example", "port": 1080, "username": "a:b",
+            "password": "c:d"}),
+        "socks5://",
+        &[("username", "a:b"), ("password", "c:d")],
+    );
 }

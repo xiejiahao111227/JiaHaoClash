@@ -2,8 +2,6 @@ import 'dart:async';
 import 'dart:math';
 
 import 'package:fl_clash/common/common.dart';
-import 'package:fl_clash/common/theme_tokens.dart';
-import 'package:fl_clash/enum/enum.dart';
 import 'package:fl_clash/models/models.dart';
 import 'package:fl_clash/providers/config.dart';
 import 'package:fl_clash/providers/state.dart';
@@ -13,14 +11,7 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'theme_preview.dart';
-
-final themeFloatingBarProvider = appSettingProvider.select(
-  (state) => state.floatingNavigationBar,
-);
-
-final themeLiquidGlassProvider = themeSettingProvider.select(
-  (state) => state.liquidGlass != LiquidGlassMode.none,
-);
+import 'theme_section.dart';
 
 IconButtonData themeResetAction(
   BuildContext context, {
@@ -44,11 +35,10 @@ class ThemePrimaryColorItem extends ConsumerWidget {
       return;
     }
     ref.read(themeSettingProvider.notifier).update((state) {
-      final tokens = AppThemeTokens.of(state.skin);
       return state.copyWith(
-        primaryColors: tokens.primaryColors,
-        primaryColor: tokens.primaryColor,
-        colorStyle: tokens.colorStyle,
+        primaryColors: defaultPrimaryColors,
+        primaryColor: defaultPrimaryColor,
+        colorStyle: ColorStyle.vivid,
       );
     });
   }
@@ -59,23 +49,18 @@ class ThemePrimaryColorItem extends ConsumerWidget {
     int color,
   ) async {
     final appLocalizations = context.appLocalizations;
-    final res = await dialogs.showMessage(
-      message: TextSpan(
-        text: appLocalizations.deleteTip(appLocalizations.color),
-      ),
-      destructive: true,
-      confirmText: appLocalizations.delete,
+    final confirmed = await dialogs.confirmDelete(
+      appLocalizations.deleteTip(appLocalizations.color),
     );
-    if (res != true || !context.mounted) {
+    if (!confirmed || !context.mounted) {
       return;
     }
     ref.read(themeSettingProvider.notifier).update((state) {
-      final tokens = AppThemeTokens.of(state.skin);
       final primaryColors = List<int>.from(state.primaryColors)..remove(color);
       var primaryColor = state.primaryColor;
       if (primaryColor == color) {
-        primaryColor = primaryColors.contains(tokens.primaryColor)
-            ? tokens.primaryColor
+        primaryColor = primaryColors.contains(defaultPrimaryColor)
+            ? defaultPrimaryColor
             : null;
       }
       return state.copyWith(
@@ -156,71 +141,55 @@ class ThemePrimaryColorItem extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final appLocalizations = context.appLocalizations;
     final themeColors = ref.watch(
-      themeSettingProvider.select((state) {
-        final tokens = AppThemeTokens.of(state.skin);
-        return ThemeColorsSelectorState(
+      themeSettingProvider.select(
+        (state) => ThemeColorsSelectorState(
           primaryColor: state.primaryColor,
           primaryColors: state.primaryColors,
           colorStyle: state.colorStyle,
           isDefault:
-              state.primaryColor == tokens.primaryColor &&
+              state.primaryColor == defaultPrimaryColor &&
               intListEquality.equals(
                 state.primaryColors,
-                tokens.primaryColors,
+                defaultPrimaryColors,
               ) &&
-              state.colorStyle == tokens.colorStyle,
-        );
-      }),
+              state.colorStyle == ColorStyle.vivid,
+        ),
+      ),
     );
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        InfoHeader(
-          info: Info(
-            label: appLocalizations.themeColor,
-            glyph: AppGlyphs.palette,
+    return InfoSection(
+      info: Info(label: appLocalizations.themeColor, glyph: AppGlyphs.palette),
+      actions: [
+        if (!themeColors.isDefault)
+          themeResetAction(
+            context,
+            onPressed: () => _handleReset(context, ref),
           ),
-          actions: [
-            if (!themeColors.isDefault)
-              themeResetAction(
-                context,
-                onPressed: () => _handleReset(context, ref),
-              ),
-          ],
-        ),
-        Padding(
-          padding: context.listInsets.page(top: infoSectionContentGap),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            spacing: 8,
-            children: [
-              _ColorSwatches(
-                colors: [null, ...themeColors.primaryColors],
-                selected: themeColors.primaryColor,
-                onSelect: (color) => _update(
-                  ref,
-                  (state) => state.copyWith(primaryColor: color),
-                ),
-                onEdit: (color) => _handleEdit(context, ref, color),
-                onDelete: (color) => _handleDelete(context, ref, color),
-                onAdd: () => _handleAdd(context, ref),
-              ),
-              generateGroup([
-                ListItem<ColorStyle>.options(
-                  title: Text(appLocalizations.colorStyle),
-                  options: ColorStyle.values,
-                  value: themeColors.colorStyle,
-                  textBuilder: (style) => style.label,
-                  onChanged: (style) => _update(
-                    ref,
-                    (state) => state.copyWith(colorStyle: style),
-                  ),
-                ),
-              ]),
-            ],
-          ),
-        ),
       ],
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        spacing: 8,
+        children: [
+          _ColorSwatches(
+            colors: [null, ...themeColors.primaryColors],
+            selected: themeColors.primaryColor,
+            onSelect: (color) =>
+                _update(ref, (state) => state.copyWith(primaryColor: color)),
+            onEdit: (color) => _handleEdit(context, ref, color),
+            onDelete: (color) => _handleDelete(context, ref, color),
+            onAdd: () => _handleAdd(context, ref),
+          ),
+          generateGroup([
+            ListItem<ColorStyle>.options(
+              title: Text(appLocalizations.colorStyle),
+              options: ColorStyle.values,
+              value: themeColors.colorStyle,
+              textBuilder: (style) => style.label,
+              onChanged: (style) =>
+                  _update(ref, (state) => state.copyWith(colorStyle: style)),
+            ),
+          ]),
+        ],
+      ),
     );
   }
 }
@@ -259,7 +228,7 @@ class _ColorSwatches extends ConsumerWidget {
       padding: EdgeInsets.all(context.listInsets.leading - _ring),
       decoration: ShapeDecoration(
         color: level.colorOf(colorScheme),
-        shape: AppShape.xl,
+        shape: AppShape.all(AppCorner.listGroup),
       ),
       child: SurfaceScope(
         level: level,
@@ -562,8 +531,8 @@ class _CustomColorPreview extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final floatingBar = ref.watch(themeFloatingBarProvider);
-    final liquidGlass = ref.watch(themeLiquidGlassProvider);
+    final floatingBar = ref.watch(floatingBarProvider);
+    final liquidGlass = ref.watch(hasLiquidGlassProvider);
     final level = context.raisedSurfaceLevel;
     Widget screen(Brightness brightness) => ExcludeSemantics(
       child: SizedBox.fromSize(
@@ -589,7 +558,7 @@ class _CustomColorPreview extends ConsumerWidget {
       padding: EdgeInsets.all(context.listInsets.leading),
       decoration: ShapeDecoration(
         color: level.colorOf(context.colorScheme),
-        shape: AppShape.xl,
+        shape: AppShape.all(AppCorner.listGroup),
       ),
       child: SurfaceScope(
         level: level,

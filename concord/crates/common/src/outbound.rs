@@ -1,3 +1,4 @@
+use std::any::Any;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, OnceLock};
@@ -10,123 +11,10 @@ use crate::addr::{Address, IpVersion, Network};
 use crate::dns_relay::DnsHijack;
 use crate::error::CoreError;
 use crate::event::{EventSink, Initiator};
+use crate::outbound_kind::{OutboundKind, Unavailable};
 use crate::packet::{PacketSession, UdpIp, UdpTarget};
 use crate::stream::BoxStream;
-use crate::stream::RawSocket;
 use crate::timing::{ConnStep, ConnTiming};
-
-/// `wire_name` is mihomo's `AdapterType.String()`, which Dart compares literally.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum OutboundKind {
-    Direct,
-    Reject,
-    RejectDrop,
-    Compatible,
-    Pass,
-    PassRule,
-    Dns,
-    Rematch,
-    Shadowsocks,
-    ShadowsocksR,
-    Snell,
-    Socks5,
-    GostRelay,
-    Http,
-    Vmess,
-    Vless,
-    Trojan,
-    Hysteria,
-    Hysteria2,
-    WireGuard,
-    Masque,
-    OpenVpn,
-    Tailscale,
-    Tuic,
-    Ssh,
-    Mieru,
-    AnyTls,
-    ShadowQuic,
-    Naive,
-    EasyTier,
-}
-
-impl OutboundKind {
-    pub fn wire_name(self) -> &'static str {
-        match self {
-            OutboundKind::Direct => "Direct",
-            OutboundKind::Reject => "Reject",
-            OutboundKind::RejectDrop => "RejectDrop",
-            OutboundKind::Compatible => "Compatible",
-            OutboundKind::Pass => "Pass",
-            OutboundKind::PassRule => "PassRule",
-            OutboundKind::Dns => "Dns",
-            OutboundKind::Rematch => "Rematch",
-            OutboundKind::Shadowsocks => "Shadowsocks",
-            OutboundKind::ShadowsocksR => "ShadowsocksR",
-            OutboundKind::Snell => "Snell",
-            OutboundKind::Socks5 => "Socks5",
-            OutboundKind::GostRelay => "GostRelay",
-            OutboundKind::Http => "Http",
-            OutboundKind::Vmess => "Vmess",
-            OutboundKind::Vless => "Vless",
-            OutboundKind::Trojan => "Trojan",
-            OutboundKind::Hysteria => "Hysteria",
-            OutboundKind::Hysteria2 => "Hysteria2",
-            OutboundKind::WireGuard => "WireGuard",
-            OutboundKind::Masque => "Masque",
-            OutboundKind::OpenVpn => "OpenVPN",
-            OutboundKind::Tailscale => "Tailscale",
-            OutboundKind::Tuic => "Tuic",
-            OutboundKind::Ssh => "Ssh",
-            OutboundKind::Mieru => "Mieru",
-            OutboundKind::AnyTls => "AnyTLS",
-            OutboundKind::ShadowQuic => "ShadowQuic",
-            OutboundKind::Naive => "Naive",
-            OutboundKind::EasyTier => "EasyTier",
-        }
-    }
-
-    pub fn is_direct(self) -> bool {
-        matches!(self, OutboundKind::Direct | OutboundKind::Compatible)
-    }
-
-    /// mihomo's `IsL3Protocol`: a DNS upstream's connection through such an outbound is given
-    /// an address, as the outbound would look a name up itself, maybe through that upstream.
-    pub fn is_l3(self) -> bool {
-        match self {
-            OutboundKind::Direct
-            | OutboundKind::Compatible
-            | OutboundKind::WireGuard
-            | OutboundKind::Masque
-            | OutboundKind::OpenVpn
-            | OutboundKind::Tailscale
-            | OutboundKind::EasyTier => true,
-            OutboundKind::Reject
-            | OutboundKind::RejectDrop
-            | OutboundKind::Pass
-            | OutboundKind::PassRule
-            | OutboundKind::Dns
-            | OutboundKind::Rematch
-            | OutboundKind::Shadowsocks
-            | OutboundKind::ShadowsocksR
-            | OutboundKind::Snell
-            | OutboundKind::Socks5
-            | OutboundKind::GostRelay
-            | OutboundKind::Http
-            | OutboundKind::Vmess
-            | OutboundKind::Vless
-            | OutboundKind::Trojan
-            | OutboundKind::Hysteria
-            | OutboundKind::Hysteria2
-            | OutboundKind::Tuic
-            | OutboundKind::Ssh
-            | OutboundKind::Mieru
-            | OutboundKind::AnyTls
-            | OutboundKind::ShadowQuic
-            | OutboundKind::Naive => false,
-        }
-    }
-}
 
 #[derive(Clone, Debug)]
 pub struct OutboundInfo {
@@ -155,7 +43,16 @@ pub enum Underlay<'a> {
     /// A policy by name.
     Policy(&'a str),
     /// A policy by name that carries the node to its server; what it sends counts as the node's.
-    Dialer,
+    Dialer(&'a str),
+}
+
+/// The connections a node keeps open between flows.
+pub trait IdleConnections: Send + Sync {
+    /// Under `false` a connection closes once nothing uses it, at once when nothing does.
+    fn keep(&self, keep: bool);
+
+    /// Keeps the connections open now from closing for as long as it is held, whatever `keep` says.
+    fn hold(&self) -> Option<Arc<dyn Any + Send + Sync>>;
 }
 
 #[async_trait]
@@ -163,6 +60,11 @@ pub trait Outbound: Send + Sync + 'static {
     fn info(&self) -> &OutboundInfo;
 
     fn rematch(&self) -> Option<&Rematch> {
+        None
+    }
+
+    /// Set for a node that fails every dial.
+    fn unavailable(&self) -> Option<&Unavailable> {
         None
     }
 
@@ -199,6 +101,11 @@ pub trait Outbound: Send + Sync + 'static {
     }
 
     fn reset_sessions(&self) {}
+
+    /// `None` for a node that keeps no connection, or does not let go of one when asked.
+    fn idle(&self) -> Option<&dyn IdleConnections> {
+        None
+    }
 
     /// The device's network changed under the core, or the TUN came up and sockets opened before
     /// it would follow its routes. A node that keeps sockets of its own (Tailscale) opens its UDP
@@ -274,20 +181,6 @@ pub trait SocketFactory: Send + Sync {
         Err(io::Error::from(io::ErrorKind::Unsupported))
     }
 
-    /// Routes a socket another library opened the way this factory routes its own: `protect`, the
-    /// interface binding and the routing mark. `dest` is where it connects; a socket bound for
-    /// many peers passes `None` and is routed as for a global address of its family.
-    fn prepare_foreign(
-        &self,
-        socket: RawSocket,
-        ipv6: bool,
-        dest: Option<IpAddr>,
-        opts: &SockOpts,
-    ) -> io::Result<()> {
-        let _ = (socket, ipv6, dest, opts);
-        Err(io::Error::from(io::ErrorKind::Unsupported))
-    }
-
     /// Where a UDP server address really points once `dialer-ip4p-convert` is on.
     fn ip4p(&self, addr: SocketAddr) -> SocketAddr {
         addr
@@ -299,6 +192,9 @@ pub struct LookupIps {
     pub v4: Vec<IpAddr>,
     pub v6: Vec<IpAddr>,
 }
+
+/// What the joined network answered for a name: its addresses, or why there are none.
+pub type NameAnswer = Result<LookupIps, Arc<io::Error>>;
 
 impl LookupIps {
     pub fn first(&self, version: IpVersion) -> Option<IpAddr> {
@@ -500,6 +396,13 @@ impl DialEnv {
     }
 }
 
+#[derive(Clone, Copy)]
+pub struct MeshName<'a> {
+    pub name: &'a str,
+    /// What the network answered for it, when routing asked.
+    pub answer: Option<&'a NameAnswer>,
+}
+
 pub struct DialCx<'a> {
     pub env: &'a DialEnv,
     pub initiator: Initiator,
@@ -510,7 +413,7 @@ pub struct DialCx<'a> {
     barred: Option<&'a str>,
     trace: Option<&'a ConnTiming>,
     found: Option<&'a Found>,
-    mesh_name: Option<&'a str>,
+    mesh_name: Option<MeshName<'a>>,
     /// The inbound's source and arrival address, for DIRECT's own socket to refuse a loop.
     pub inbound: Option<(SocketAddr, Option<SocketAddr>)>,
     /// Where the attempt's target was reached, told by the dialer that reached it; a remote
@@ -574,12 +477,12 @@ impl<'a> DialCx<'a> {
 
     /// The name the joined network claimed when the flow was routed: only the network may
     /// answer it, so a dial that finds the claim withdrawn fails instead of asking elsewhere.
-    pub fn with_mesh_name(mut self, name: Option<&'a str>) -> Self {
+    pub fn with_mesh_name(mut self, name: Option<MeshName<'a>>) -> Self {
         self.mesh_name = name;
         self
     }
 
-    pub fn mesh_name(&self) -> Option<&'a str> {
+    pub fn mesh_name(&self) -> Option<MeshName<'a>> {
         self.mesh_name
     }
 

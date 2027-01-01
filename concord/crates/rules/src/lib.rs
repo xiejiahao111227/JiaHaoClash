@@ -7,8 +7,8 @@ pub mod error;
 mod eval;
 pub mod geo;
 mod index;
-mod kind;
 pub mod mrs;
+mod need;
 mod observed;
 mod payload;
 mod prog;
@@ -20,16 +20,14 @@ mod stats;
 mod table;
 mod text;
 
-pub use kind::RuleKind;
+pub use need::{Need, Undecided};
 pub use observed::Observed;
 pub use program::{
-    CompileEnv, CompileError, Cond, Demands, MatchCtx, RouteProgram, RuleDef, RuleInfo, RuleRef,
-    Step,
+    CompileEnv, CompileError, Cond, MatchCtx, RouteProgram, RuleDef, RuleInfo, RuleRef, Step,
 };
 pub use ruleset::{
-    Behavior, CompileSetError, CompiledRuleSet, Format, GeoFault, ParsedRuleSet, RuleSet,
-    RuleSetError, RuleSetHandle, RuleSetStore, SetInfo, compile_rule_set, dump_mrs,
-    inspect_rule_set,
+    Behavior, CompileSetError, Format, GeoFault, ParsedRuleSet, RuleSet, RuleSetError,
+    RuleSetHandle, RuleSetStore, SetInfo, dump_mrs, inspect_rule_set,
 };
 pub use run::Run;
 pub use stats::RuleActivity;

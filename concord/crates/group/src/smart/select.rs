@@ -2,10 +2,10 @@ use indexmap::IndexMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use super::latency::{Tails, higher};
 use super::node::NodeState;
 use super::site::Site;
-use super::{CandidateView, Settings, Stamp};
+use super::wait::{Level, Scale};
+use super::{CandidateView, Stamp};
 
 #[cfg(test)]
 std::thread_local! {
@@ -17,6 +17,8 @@ std::thread_local! {
 pub(crate) fn take_row_allocs() -> usize {
     ROW_ALLOCS.with(|allocs| allocs.replace(0))
 }
+
+type Nodes = IndexMap<Arc<str>, NodeState>;
 
 pub(super) struct Row<'a> {
     pub name: &'a Arc<str>,
@@ -31,54 +33,12 @@ pub(super) struct Summary {
     pub global: usize,
     pub runner_up: Option<usize>,
     pub stable: bool,
-}
-
-fn base_score(
-    candidates: &CandidateView<'_>,
-    index: usize,
-    state: Option<&NodeState>,
-    now: Stamp,
-    interval: Duration,
-) -> Option<(f64, Option<Duration>)> {
-    let tails = state.map(|s| &s.tails);
-    let members = candidates.learning_id(index);
-    let base = if tails.is_some_and(|t: &Tails| t.outweighs_tests(members)) {
-        candidates.median_score(index)?
-    } else {
-        candidates.base_score(index)?
-    };
-    let floor = higher(
-        state
-            .and_then(|s| s.slow_dials.as_deref())
-            .and_then(|s| s.floor(members, now, interval)),
-        tails.and_then(|t| t.floor(members, now, interval)),
-    );
-    if let Some((ms, left)) = floor {
-        let adjusted = ms / candidates.factor(index);
-        if adjusted > base {
-            return Some((adjusted, Some(left)));
-        }
-    }
-    Some((base, None))
-}
-
-fn score(
-    candidates: &CandidateView<'_>,
-    index: usize,
-    state: Option<&NodeState>,
-    now: Stamp,
-    half_life: Duration,
-) -> (Option<f64>, bool) {
-    let Some((base, expires)) = base_score(candidates, index, state, now, half_life) else {
-        return (None, true);
-    };
-    let penalty = state.map_or(0.0, |s| s.penalty_ms(now, half_life));
-    (Some(base + penalty), expires.is_none() && penalty == 0.0)
+    scale: Scale,
 }
 
 /// The state of the member at `index`, read by position while the table is in member order, and whether it was.
 pub(super) fn state_of<'n>(
-    nodes: &'n IndexMap<Arc<str>, NodeState>,
+    nodes: &'n Nodes,
     index: usize,
     name: &Arc<str>,
 ) -> (Option<&'n NodeState>, bool) {
@@ -91,79 +51,121 @@ pub(super) fn state_of<'n>(
     }
 }
 
-fn state_at<'n>(
-    nodes: &'n IndexMap<Arc<str>, NodeState>,
-    aligned: bool,
-    index: usize,
-    name: &Arc<str>,
-) -> Option<&'n NodeState> {
-    if aligned {
-        nodes.get_index(index).map(|(_, state)| state)
-    } else {
-        state_of(nodes, index, name).0
+pub(super) struct Move {
+    pub to: usize,
+    /// The wait that sent it there, when it never went through that member before.
+    pub trial: Option<f32>,
+}
+
+impl Move {
+    pub fn to(to: usize) -> Move {
+        Move { to, trial: None }
     }
 }
 
-pub(super) fn is_ejected(
-    nodes: &IndexMap<Arc<str>, NodeState>,
-    aligned: bool,
-    index: usize,
-    name: Option<&Arc<str>>,
-    now: Stamp,
-) -> bool {
-    name.and_then(|name| state_at(nodes, aligned, index, name))
-        .is_some_and(|state| state.ejected(now))
+pub(super) struct Scorer<'a, 'm> {
+    pub nodes: &'a Nodes,
+    /// `nodes` is in member order.
+    pub aligned: bool,
+    pub view: &'a CandidateView<'m>,
+    pub now: Stamp,
+    pub half_life: Duration,
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "single-pass summary keeps all inputs explicit without allocating an intermediate Row buffer"
-)]
-pub(super) fn summarize(
-    nodes: &IndexMap<Arc<str>, NodeState>,
-    aligned: bool,
-    now: Stamp,
-    candidates: &CandidateView<'_>,
-    half_life: Duration,
-    previous: Option<&str>,
-    tolerance: f64,
-    need_runner_up: bool,
-) -> Summary {
-    #[cfg(test)]
-    SUMMARIES.with(|count| count.set(count.get() + 1));
-    let mut first_live: Option<usize> = None;
-    let mut best_scored: Option<(usize, f64)> = None;
-    let mut prev_default: Option<(usize, Option<f64>)> = None;
-    let mut soonest: Option<(usize, Duration)> = None;
-    let mut top1: Option<(usize, f64)> = None;
-    let mut top2: Option<(usize, f64)> = None;
-    let mut stable = true;
+impl<'a, 'm> Scorer<'a, 'm> {
+    fn state(&self, index: usize) -> Option<&'a NodeState> {
+        if self.aligned {
+            return self.nodes.get_index(index).map(|(_, state)| state);
+        }
+        state_of(self.nodes, index, self.view.name(index)?).0
+    }
 
-    for index in 0..candidates.len() {
-        let Some(name) = candidates.name(index) else {
-            continue;
+    pub fn ejected(&self, index: usize) -> bool {
+        self.ejection(index).0
+    }
+
+    /// An unavailable member stays ejected for good.
+    fn ejection(&self, index: usize) -> (bool, Duration) {
+        if self.view.is_unavailable(index) {
+            return (true, Duration::MAX);
+        }
+        self.state(index)
+            .map_or((false, Duration::ZERO), |state| state.ejection(self.now))
+    }
+
+    fn level(&self, index: usize) -> Option<&'a Level> {
+        if self.view.is_ambiguous(index) {
+            return None;
+        }
+        self.state(index)?.level.as_deref()
+    }
+
+    pub fn scale(&self) -> Scale {
+        Scale::of(
+            (0..self.view.len())
+                .filter_map(|index| Some((self.level(index)?, self.view.probe_ms(index)?))),
+        )
+    }
+
+    /// What the member's tests say, or its waits when they are clearly longer than that. Waits over a full
+    /// window that are not outweigh slow tests.
+    fn base(&self, index: usize, scale: Scale) -> Option<f64> {
+        let ranked = self.view.base_score(index)?;
+        let Some(level) = self.level(index) else {
+            return Some(ranked);
         };
-        let state = state_at(nodes, aligned, index, name);
-        let (ejected, left) = state.map_or((false, Duration::ZERO), |s| s.ejection(now));
-        if ejected {
-            stable = false;
-            if soonest.is_none_or(|(_, least)| left < least) {
-                soonest = Some((index, left));
+        match scale.corrected(level, self.view.probe_ms(index)?) {
+            Some(ms) => Some(ms / self.view.factor(index)),
+            None if level.is_full() => self.view.median_score(index),
+            None => Some(ranked),
+        }
+    }
+
+    /// The score, and whether time alone leaves it as it is.
+    fn score(&self, index: usize, scale: Scale) -> (Option<f64>, bool) {
+        let Some(base) = self.base(index, scale) else {
+            return (None, true);
+        };
+        let penalty = self
+            .state(index)
+            .map_or(0.0, |state| state.penalty_ms(self.now, self.half_life));
+        (Some(base + penalty), penalty == 0.0)
+    }
+
+    /// What a site the member has not carried should wait through it.
+    fn usual(&self, index: usize, scale: Scale) -> Option<f64> {
+        let tested = scale.waited(self.score(index, scale).0?);
+        let level = self.level(index).and_then(Level::ms);
+        Some(level.map_or(tested, |ms| {
+            tested.max(f64::from(ms) / self.view.factor(index))
+        }))
+    }
+
+    pub fn summarize(&self, previous: Option<&str>, tolerance: f64) -> Summary {
+        #[cfg(test)]
+        SUMMARIES.with(|count| count.set(count.get() + 1));
+        let scale = self.scale();
+        let mut default = DefaultRule::new(previous, tolerance);
+        let mut soonest: Option<(usize, Duration)> = None;
+        let mut top1: Option<(usize, f64)> = None;
+        let mut top2: Option<(usize, f64)> = None;
+        let mut stable = true;
+
+        for index in 0..self.view.len() {
+            let Some(name) = self.view.name(index) else {
+                continue;
+            };
+            let (ejected, left) = self.ejection(index);
+            if ejected {
+                stable &= left == Duration::MAX;
+                if soonest.is_none_or(|(_, least)| left < least) {
+                    soonest = Some((index, left));
+                }
+                continue;
             }
-            continue;
-        }
-        first_live.get_or_insert(index);
-        let (score, fixed) = score(candidates, index, state, now, half_life);
-        stable &= fixed;
-        if let Some(score) = score
-            && best_scored.is_none_or(|(_, least)| score < least)
-        {
-            best_scored = Some((index, score));
-        }
-        if prev_default.is_none() && previous == Some(&**name) {
-            prev_default = Some((index, score));
-        }
-        if need_runner_up {
+            let (score, fixed) = self.score(index, scale);
+            stable &= fixed;
+            default.add(index, name, score);
             let key = score.unwrap_or(f64::INFINITY);
             if top1.is_none_or(|(_, k1)| key.total_cmp(&k1).is_lt()) {
                 top2 = top1;
@@ -172,132 +174,230 @@ pub(super) fn summarize(
                 top2 = Some((index, key));
             }
         }
-    }
 
-    let global = match best_scored {
-        Some((best, least)) => {
-            let kept = prev_default.and_then(|(index, score)| {
-                score
-                    .is_some_and(|score| score <= least + tolerance)
-                    .then_some(index)
-            });
-            kept.unwrap_or(best)
-        }
-        None => first_live
+        let global = default
+            .choice()
             .or_else(|| soonest.map(|(index, _)| index))
-            .unwrap_or(0),
-    };
-    let runner_up = if need_runner_up {
-        match top1 {
+            .unwrap_or(0);
+        let runner_up = match top1 {
             Some((i1, _)) if i1 != global => Some(i1),
             Some(_) => top2.map(|(i2, _)| i2),
             None => None,
+        };
+        Summary {
+            global,
+            runner_up,
+            stable,
+            scale,
         }
-    } else {
-        None
-    };
-    Summary {
-        global,
-        runner_up,
-        stable,
     }
-}
 
-impl Summary {
-    pub fn faster(
-        self,
-        nodes: &IndexMap<Arc<str>, NodeState>,
-        candidates: &CandidateView<'_>,
+    /// The member a site on `current` should try instead: one that carried it before, the default or the
+    /// runner-up, whichever should wait least, as long as the site waits clearly longer now. After trials that
+    /// did not help (`misses`) an untried member has to promise more.
+    pub fn better(
+        &self,
         entry: &Site,
-        now: Stamp,
-        current_ms: f64,
-        settings: &Settings,
-    ) -> Option<usize> {
-        [Some(self.global), self.runner_up]
+        current: usize,
+        summary: Summary,
+        misses: u8,
+        tolerance: f64,
+    ) -> Option<Move> {
+        let slowed = self
+            .state(current)
+            .and_then(|state| state.level.as_deref())
+            .is_some_and(Level::slowed);
+        let waited = entry.waited(slowed)?;
+        let ms = f64::from(waited) / self.view.factor(current);
+        let mut best: Option<(f64, Move)> = None;
+        let mut offer = |to, usual: f64, trial| {
+            if ms - usual > tolerance && best.as_ref().is_none_or(|(least, _)| usual < *least) {
+                best = Some((usual, Move { to, trial }));
+            }
+        };
+        let open = |index: usize, name: &str| {
+            index != current
+                && !self.view.is_ambiguous(index)
+                && !entry.is_demoted(name)
+                && !self.ejected(index)
+        };
+        for wait in entry.waits() {
+            if wait.node == entry.node {
+                continue;
+            }
+            let Some(index) = self.view.index_of(&wait.node) else {
+                continue;
+            };
+            let factor = self.view.factor(index);
+            if ms > f64::from(wait.limit()) / factor
+                && open(index, &wait.node)
+                && (!wait.is_aged() || self.view.is_alive(index))
+            {
+                offer(index, f64::from(wait.ms()) / factor, None);
+            }
+        }
+        let more = if slowed {
+            1.0
+        } else {
+            f64::from(1_u32 << misses.min(super::TRIAL_MISSES))
+        };
+        for index in [Some(summary.global), summary.runner_up]
             .into_iter()
             .flatten()
-            .find(|&index| {
-                let Some(name) = candidates.name(index) else {
-                    return false;
-                };
-                if name == &entry.node
-                    || entry.is_demoted(name)
-                    || candidates.learning_id(index).is_none()
-                {
-                    return false;
-                }
-                let state = state_of(nodes, index, name).0;
-                !state.is_some_and(|s| s.ejected(now))
-                    && score(candidates, index, state, now, settings.half_life)
-                        .0
-                        .is_some_and(|ms| ms + f64::from(settings.tolerance_ms) < current_ms)
+        {
+            let Some(name) = self.view.name(index) else {
+                continue;
+            };
+            if entry.wait(name).is_none()
+                && open(index, name)
+                && let Some(usual) = self.usual(index, summary.scale)
+                && ms > summary.scale.limit(usual) * more
+            {
+                offer(index, usual, Some(waited));
+            }
+        }
+        best.map(|(_, to)| to)
+    }
+
+    /// Every member, scored by what `site` waited through it where that is known.
+    pub fn rows(&self, site: Option<&Site>) -> Vec<Row<'m>> {
+        #[cfg(test)]
+        ROW_ALLOCS.with(|allocs| allocs.set(allocs.get() + 1));
+        let scale = self.scale();
+        (0..self.view.len())
+            .filter_map(|index| {
+                let name = self.view.name(index)?;
+                let (ejected, left) = self.ejection(index);
+                let waited = site
+                    .and_then(|site| site.wait(name))
+                    .filter(|wait| !wait.is_aged() && !self.view.is_ambiguous(index))
+                    .map(|wait| scale.tested(wait.ms()) / self.view.factor(index));
+                let score = (!ejected)
+                    .then(|| waited.or_else(|| self.score(index, scale).0))
+                    .flatten();
+                Some(Row {
+                    name,
+                    score,
+                    ejected,
+                    left,
+                })
             })
+            .collect()
+    }
+
+    /// How long until `summarize` (with `previous`) or a live pin can give another member with nothing but time
+    /// passing. See `SmartState::next_change`.
+    pub fn next_change(
+        &self,
+        previous: Option<&str>,
+        tolerance: f64,
+        pin: Option<usize>,
+    ) -> Option<Duration> {
+        let scale = self.scale();
+        let mut soonest: Option<Duration> = None;
+        let mut live = Vec::new();
+        let mut kept = None;
+        let mut previous_seen = false;
+        for index in 0..self.view.len() {
+            let Some(name) = self.view.name(index) else {
+                continue;
+            };
+            let state = self.state(index);
+            let (ejected, left) = self.ejection(index);
+            if ejected && left == Duration::MAX {
+                continue;
+            }
+            if ejected {
+                soonest = Some(soonest.map_or(left, |least| least.min(left)));
+                continue;
+            }
+            if pin == Some(index) {
+                return None;
+            }
+            let first_previous = !previous_seen && previous == Some(&**name);
+            previous_seen |= first_previous;
+            let Some(base) = self.base(index, scale) else {
+                continue;
+            };
+            let (a, b) = state.map_or((0.0, 0.0), |s| s.curve(self.now, self.half_life));
+            let curve = Curve { index, base, a, b };
+            if first_previous {
+                kept = Some(curve);
+            }
+            live.push(curve);
+        }
+        let decayed = (!self.half_life.is_zero())
+            .then(|| crossing(&live, kept.as_ref(), tolerance))
+            .flatten()
+            .and_then(|u| {
+                Duration::try_from_secs_f64(self.half_life.as_secs_f64() * u.log2()).ok()
+            });
+        match (soonest, decayed) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
 }
 
-pub(super) fn rows<'a>(
-    nodes: &IndexMap<Arc<str>, NodeState>,
-    now: Stamp,
-    candidates: &CandidateView<'a>,
-    half_life: Duration,
-) -> Vec<Row<'a>> {
-    #[cfg(test)]
-    ROW_ALLOCS.with(|allocs| allocs.set(allocs.get() + 1));
-    (0..candidates.len())
-        .filter_map(|index| {
-            let name = candidates.name(index)?;
-            let (state, _) = state_of(nodes, index, name);
-            let (ejected, left) = state.map_or((false, Duration::ZERO), |s| s.ejection(now));
-            let score = (!ejected)
-                .then(|| score(candidates, index, state, now, half_life).0)
-                .flatten();
-            Some(Row {
-                name,
-                score,
-                ejected,
-                left,
-            })
-        })
-        .collect()
+/// The least score among the members added, which are neither ejected nor barred, keeping `previous` while it is
+/// within `tolerance` of the best (url-test's hysteresis). With no score anywhere, the first one added.
+struct DefaultRule<'a> {
+    previous: Option<&'a str>,
+    tolerance: f64,
+    first: Option<usize>,
+    best: Option<(usize, f64)>,
+    kept: Option<(usize, Option<f64>)>,
 }
 
-/// The least score among the allowed, non-ejected rows with a delay, keeping `previous` while it is within
-/// `tolerance` of the best (url-test's hysteresis). With no delay anywhere, the first allowed row.
+impl<'a> DefaultRule<'a> {
+    fn new(previous: Option<&'a str>, tolerance: f64) -> Self {
+        DefaultRule {
+            previous,
+            tolerance,
+            first: None,
+            best: None,
+            kept: None,
+        }
+    }
+
+    fn add(&mut self, index: usize, name: &str, score: Option<f64>) {
+        self.first.get_or_insert(index);
+        if let Some(score) = score
+            && self.best.is_none_or(|(_, least)| score < least)
+        {
+            self.best = Some((index, score));
+        }
+        if self.kept.is_none() && self.previous == Some(name) {
+            self.kept = Some((index, score));
+        }
+    }
+
+    fn choice(&self) -> Option<usize> {
+        let Some((best, least)) = self.best else {
+            return self.first;
+        };
+        match self.kept {
+            Some((kept, Some(score))) if score <= least + self.tolerance => Some(kept),
+            _ => Some(best),
+        }
+    }
+}
+
 pub(super) fn default_of(
     rows: &[Row<'_>],
     previous: Option<&str>,
     tolerance: f64,
     allowed: impl Fn(&Row<'_>) -> bool,
 ) -> Option<usize> {
-    let mut best: Option<(usize, f64)> = None;
-    let mut first = None;
+    let mut default = DefaultRule::new(previous, tolerance);
     for (index, row) in rows
         .iter()
         .enumerate()
         .filter(|(_, row)| !row.ejected && allowed(row))
     {
-        first.get_or_insert(index);
-        if let Some(score) = row.score
-            && best.is_none_or(|(_, least)| score < least)
-        {
-            best = Some((index, score));
-        }
+        default.add(index, row.name, row.score);
     }
-    let (best, least) = best.map_or((None, 0.0), |(index, score)| (Some(index), score));
-    let Some(best) = best else {
-        return first;
-    };
-    let kept = previous
-        .and_then(|name| {
-            rows.iter()
-                .position(|row| &**row.name == name && !row.ejected && allowed(row))
-        })
-        .filter(|&index| {
-            rows.get(index)
-                .and_then(|row| row.score)
-                .is_some_and(|score| score <= least + tolerance)
-        });
-    Some(kept.unwrap_or(best))
+    default.choice()
 }
 
 pub(super) fn soonest_ejected(
@@ -306,16 +406,16 @@ pub(super) fn soonest_ejected(
 ) -> Option<usize> {
     rows.iter()
         .enumerate()
-        .filter(|(_, row)| row.ejected && allowed(row))
+        .filter(|(_, row)| row.ejected && row.left < Duration::MAX && allowed(row))
         .min_by_key(|(_, row)| row.left)
         .map(|(index, _)| index)
 }
 
-fn least_srtt(rows: &[Row<'_>], site: &Site, allowed: impl Fn(&Row<'_>) -> bool) -> Option<usize> {
+fn least_wait(rows: &[Row<'_>], site: &Site, allowed: impl Fn(&Row<'_>) -> bool) -> Option<usize> {
     rows.iter()
         .enumerate()
         .filter(|(_, row)| allowed(row))
-        .filter_map(|(index, row)| site.srtt(row.name).map(|srtt| (index, srtt)))
+        .filter_map(|(index, row)| site.wait(row.name).map(|wait| (index, wait.ms())))
         .min_by(|a, b| a.1.total_cmp(&b.1))
         .map(|(index, _)| index)
 }
@@ -324,9 +424,9 @@ fn position(rows: &[Row<'_>], node: &str) -> Option<usize> {
     rows.iter().position(|row| &**row.name == node)
 }
 
-/// What a TCP flow to a site with a live entry uses. A node that failed for the site is skipped; a site that
+/// What a flow to a site with a live entry uses. A node that failed for the site is skipped; a site that
 /// has demoted every node, or that is a problem, stays where it is; with every node ejected the one whose
-/// ejection ends first serves.
+/// ejection ends first serves, and an unavailable one only when nothing else is left.
 pub(super) fn site_choice(
     rows: &[Row<'_>],
     entry: &Site,
@@ -336,9 +436,9 @@ pub(super) fn site_choice(
 ) -> usize {
     let current = position(rows, &entry.node)
         .filter(|&index| rows.get(index).is_some_and(|row| !row.ejected));
-    if entry.problem {
+    if entry.is_problem() {
         return current
-            .or_else(|| least_srtt(rows, entry, |row| !row.ejected))
+            .or_else(|| least_wait(rows, entry, |row| !row.ejected))
             .unwrap_or(global);
     }
     if let Some(index) = current
@@ -351,7 +451,7 @@ pub(super) fn site_choice(
         return index;
     }
     soonest_ejected(rows, open)
-        .or_else(|| least_srtt(rows, entry, |row| !row.ejected))
+        .or_else(|| least_wait(rows, entry, |row| !row.ejected))
         .or(current)
         .unwrap_or(global)
 }
@@ -418,58 +518,5 @@ fn crossing(live: &[Curve], previous: Option<&Curve>, tolerance: f64) -> Option<
             .filter_map(|other| meets(other, best, 0.0))
             .chain(previous.and_then(|previous| meets(previous, best, tolerance)))
             .min_by(f64::total_cmp),
-    }
-}
-
-/// How long until `summarize` (with `previous` and no site) or a live pin can give another member with nothing
-/// but time passing. See `SmartState::next_change`.
-pub(super) fn next_change(
-    nodes: &IndexMap<Arc<str>, NodeState>,
-    now: Stamp,
-    candidates: &CandidateView<'_>,
-    half_life: Duration,
-    previous: Option<&str>,
-    tolerance: f64,
-    pin: Option<usize>,
-) -> Option<Duration> {
-    let mut soonest: Option<Duration> = None;
-    let mut live = Vec::new();
-    let mut kept = None;
-    let mut previous_seen = false;
-    for index in 0..candidates.len() {
-        let Some(name) = candidates.name(index) else {
-            continue;
-        };
-        let state = state_of(nodes, index, name).0;
-        let (ejected, left) = state.map_or((false, Duration::ZERO), |s| s.ejection(now));
-        if ejected {
-            soonest = Some(soonest.map_or(left, |least| least.min(left)));
-            continue;
-        }
-        if pin == Some(index) {
-            return None;
-        }
-        let first_previous = !previous_seen && previous == Some(&**name);
-        previous_seen |= first_previous;
-        let Some((base, expires)) = base_score(candidates, index, state, now, half_life) else {
-            continue;
-        };
-        if let Some(left) = expires {
-            soonest = Some(soonest.map_or(left, |least| least.min(left)));
-        }
-        let (a, b) = state.map_or((0.0, 0.0), |s| s.curve(now, half_life));
-        let curve = Curve { index, base, a, b };
-        if first_previous {
-            kept = Some(curve);
-        }
-        live.push(curve);
-    }
-    let decayed = (!half_life.is_zero())
-        .then(|| crossing(&live, kept.as_ref(), tolerance))
-        .flatten()
-        .and_then(|u| Duration::try_from_secs_f64(half_life.as_secs_f64() * u.log2()).ok());
-    match (soonest, decayed) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        (a, b) => a.or(b),
     }
 }

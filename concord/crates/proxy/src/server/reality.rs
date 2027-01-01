@@ -8,7 +8,7 @@ use std::sync::Arc;
 use concord_common::serve::{HANDSHAKE_TIMEOUT, InboundCx, ServeFuture};
 use concord_common::{Address, ClockOffset, addr::split_inner_host_port};
 use concord_config::listener::{RealityLimit, RealityServer as RealityDef};
-use concord_tls::Tls13Stream;
+use concord_tls::RecordStream;
 use concord_tls::server::{FallbackLimit, RealityReplays, RealityServer, RealityServerOptions};
 use tokio::net::TcpStream;
 use tokio::sync::oneshot;
@@ -60,7 +60,7 @@ impl RealityFront {
         then: F,
     ) -> ServeFuture
     where
-        F: FnOnce(Tls13Stream, Arc<InboundCx>) -> Fut + Send + 'static,
+        F: FnOnce(RecordStream, Arc<InboundCx>) -> Fut + Send + 'static,
         Fut: Future<Output = ()> + Send + 'static,
     {
         let (decided, settled) = oneshot::channel();
@@ -205,6 +205,7 @@ mod tests {
             clock: &Arc::new(ClockOffset::default()),
             resolver: None,
             trust: None,
+            tunnels: None,
         };
         let kind = vless(def(dest.local_addr().unwrap().to_string()));
         let service = build(&kind, &mut env).unwrap().unwrap().stream.unwrap();
@@ -264,6 +265,7 @@ mod tests {
             clock: &Arc::new(ClockOffset::default()),
             resolver: None,
             trust: None,
+            tunnels: None,
         };
         let kind = vless(def("a.test:443".into()));
         let first = build(&kind, &mut env).unwrap();

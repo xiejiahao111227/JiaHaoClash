@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::ops::Range;
 use std::time::{Duration, Instant};
 
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -11,7 +12,7 @@ use sha2::Sha256;
 
 type Blake2b256 = Blake2b<U32>;
 
-const SALT_LEN: usize = 8;
+pub(crate) const SALT_LEN: usize = 8;
 const MASK_LEN: usize = 32;
 
 const FRAGMENT_FLAG: u8 = 0x80;
@@ -26,9 +27,50 @@ const MAX_PER_SOURCE: usize = 8;
 pub(crate) const GECKO_DEFAULT_MIN: usize = 512;
 pub(crate) const GECKO_DEFAULT_MAX: usize = 1200;
 
+/// The two ranges may overlap: `to` is not past the packet's start, and each block is read first.
+fn unmask(
+    data: &mut [u8],
+    packet: Range<usize>,
+    to: usize,
+    mask: &[u8; MASK_LEN],
+) -> Option<usize> {
+    let shift = packet.start.checked_sub(to)?;
+    for start in packet.clone().step_by(MASK_LEN) {
+        let end = (start + MASK_LEN).min(packet.end);
+        let mut block = [0u8; MASK_LEN];
+        let block = block.get_mut(..end - start)?;
+        block.copy_from_slice(data.get(start..end)?);
+        for (byte, key) in block.iter_mut().zip(mask) {
+            *byte ^= key;
+        }
+        data.get_mut(start - shift..end - shift)?
+            .copy_from_slice(block);
+    }
+    Some(packet.len())
+}
+
 #[derive(Debug, thiserror::Error)]
 #[error("gecko: invalid packet size range")]
 pub struct GeckoRange;
+
+#[derive(Clone)]
+pub struct GeckoOptions {
+    password: Vec<u8>,
+    min: usize,
+    max: usize,
+}
+
+impl GeckoOptions {
+    /// A size of 0 is the default one.
+    pub fn new(password: Vec<u8>, min: usize, max: usize) -> Result<Self, GeckoRange> {
+        let min = if min == 0 { GECKO_DEFAULT_MIN } else { min };
+        let max = if max == 0 { GECKO_DEFAULT_MAX } else { max };
+        if min > max || max > GECKO_MAX_ON_WIRE {
+            return Err(GeckoRange);
+        }
+        Ok(GeckoOptions { password, min, max })
+    }
+}
 
 #[derive(Clone)]
 pub(crate) struct Salamander {
@@ -62,24 +104,13 @@ impl Salamander {
         );
     }
 
-    /// Decodes in place and moves the payload to the front; `None` for a packet
-    /// too short to carry one.
-    pub(crate) fn open(&self, packet: &mut [u8]) -> Option<usize> {
+    pub(crate) fn open(&self, data: &mut [u8], packet: Range<usize>, to: usize) -> Option<usize> {
         if packet.len() <= SALT_LEN {
             return None;
         }
-        let mut salt = [0u8; SALT_LEN];
-        salt.copy_from_slice(packet.get(..SALT_LEN)?);
-        let mask = self.mask(&salt);
-        for (byte, key) in packet
-            .get_mut(SALT_LEN..)?
-            .iter_mut()
-            .zip(mask.iter().cycle())
-        {
-            *byte ^= key;
-        }
-        packet.copy_within(SALT_LEN.., 0);
-        Some(packet.len() - SALT_LEN)
+        let payload = packet.start + SALT_LEN..packet.end;
+        let mask = self.mask(data.get(packet.start..payload.start)?);
+        unmask(data, payload, to, &mask)
     }
 }
 
@@ -87,8 +118,8 @@ impl Salamander {
 pub(crate) trait Seal: Send + Sync {
     fn overhead(&self) -> usize;
     fn seal(&self, payload: &[u8], out: &mut Vec<u8>);
-    /// Decodes in place and moves the payload to the front.
-    fn open(&self, packet: &mut [u8]) -> Option<usize>;
+    /// Decodes `data[packet]` to `data[to..]`, `to` at most `packet.start`; `None` if too short.
+    fn open(&self, data: &mut [u8], packet: Range<usize>, to: usize) -> Option<usize>;
 }
 
 impl Seal for Salamander {
@@ -100,8 +131,8 @@ impl Seal for Salamander {
         Salamander::seal(self, payload, out);
     }
 
-    fn open(&self, packet: &mut [u8]) -> Option<usize> {
-        Salamander::open(self, packet)
+    fn open(&self, data: &mut [u8], packet: Range<usize>, to: usize) -> Option<usize> {
+        Salamander::open(self, data, packet, to)
     }
 }
 
@@ -147,20 +178,13 @@ impl Seal for XPlus {
         );
     }
 
-    fn open(&self, packet: &mut [u8]) -> Option<usize> {
+    fn open(&self, data: &mut [u8], packet: Range<usize>, to: usize) -> Option<usize> {
         if packet.len() <= XPLUS_SALT {
             return None;
         }
-        let mask = self.mask(packet.get(..XPLUS_SALT)?);
-        for (byte, key) in packet
-            .get_mut(XPLUS_SALT..)?
-            .iter_mut()
-            .zip(mask.iter().cycle())
-        {
-            *byte ^= key;
-        }
-        packet.copy_within(XPLUS_SALT.., 0);
-        Some(packet.len() - XPLUS_SALT)
+        let payload = packet.start + XPLUS_SALT..packet.end;
+        let mask = self.mask(data.get(packet.start..payload.start)?);
+        unmask(data, payload, to, &mask)
     }
 }
 
@@ -198,20 +222,21 @@ impl Seal for WeChat {
         }
     }
 
-    fn open(&self, packet: &mut [u8]) -> Option<usize> {
-        let body = packet.get_mut(WECHAT_HEADER.len()..)?;
-        let len = match &self.inner {
-            Some(inner) => inner.open(body)?,
-            None if body.is_empty() => return None,
-            None => body.len(),
-        };
-        packet.copy_within(WECHAT_HEADER.len()..WECHAT_HEADER.len() + len, 0);
+    fn open(&self, data: &mut [u8], packet: Range<usize>, to: usize) -> Option<usize> {
+        let body = packet.start + WECHAT_HEADER.len()..packet.end;
+        if body.is_empty() {
+            return None;
+        }
+        if let Some(inner) = &self.inner {
+            return inner.open(data, body, to);
+        }
+        let len = body.len();
+        data.copy_within(body, to);
         Some(len)
     }
 }
 
 pub(crate) enum Opened {
-    /// A packet that now sits at the front of the datagram, of this length.
     Whole(usize),
     Joined(Vec<u8>),
     Dropped,
@@ -236,21 +261,16 @@ pub(crate) struct Gecko {
 }
 
 impl Gecko {
-    pub(crate) fn new(password: &[u8], min: usize, max: usize) -> Result<Self, GeckoRange> {
-        let min = if min == 0 { GECKO_DEFAULT_MIN } else { min };
-        let max = if max == 0 { GECKO_DEFAULT_MAX } else { max };
-        if min > max || max > GECKO_MAX_ON_WIRE {
-            return Err(GeckoRange);
-        }
-        Ok(Gecko {
-            salamander: Salamander::new(password),
-            min,
-            max,
+    pub(crate) fn new(options: &GeckoOptions) -> Self {
+        Gecko {
+            salamander: Salamander::new(&options.password),
+            min: options.min,
+            max: options.max,
             next_id: 0,
             pending: HashMap::new(),
             per_source: HashMap::new(),
             last_sweep: Instant::now(),
-        })
+        }
     }
 
     /// Appends the datagrams that carry `packet`, each one sealed.
@@ -302,13 +322,19 @@ impl Gecko {
         low - base + rand::rng().random_range(0..=self.max - low)
     }
 
-    /// Opens one received datagram in place. A fragment that completes a packet
+    /// Opens one received datagram as [`Seal::open`] does. A fragment that completes a packet
     /// returns the whole of it, which is longer than the datagram it arrived in.
-    pub(crate) fn open(&mut self, packet: &mut [u8], from: SocketAddr) -> Opened {
-        let Some(len) = self.salamander.open(packet) else {
+    pub(crate) fn open(
+        &mut self,
+        data: &mut [u8],
+        packet: Range<usize>,
+        to: usize,
+        from: SocketAddr,
+    ) -> Opened {
+        let Some(len) = self.salamander.open(data, packet, to) else {
             return Opened::Dropped;
         };
-        let Some(frame) = packet.get(..len) else {
+        let Some(frame) = data.get(to..to + len) else {
             return Opened::Dropped;
         };
         match frame.first() {
@@ -424,13 +450,21 @@ mod tests {
         "127.0.0.1:9".parse().unwrap()
     }
 
+    fn open(seal: &dyn Seal, packet: &mut [u8]) -> Option<usize> {
+        seal.open(packet, 0..packet.len(), 0)
+    }
+
+    fn open_gecko(gecko: &mut Gecko, packet: &mut [u8]) -> Opened {
+        gecko.open(packet, 0..packet.len(), 0, peer())
+    }
+
     #[test]
     fn salamander_seals_and_opens() {
         let salamander = Salamander::new(b"obfs-password");
         let mut sealed = Vec::new();
         salamander.seal(b"hello quic", &mut sealed);
         assert_eq!(sealed.len(), 18);
-        let len = salamander.open(&mut sealed).unwrap();
+        let len = open(&salamander, &mut sealed).unwrap();
         assert_eq!(&sealed[..len], b"hello quic");
     }
 
@@ -444,7 +478,7 @@ mod tests {
         let mask: [u8; 32] = hasher.finalize().into();
         let mut packet = salt.to_vec();
         packet.extend(b"abc".iter().zip(mask).map(|(a, b)| a ^ b));
-        let len = salamander.open(&mut packet).unwrap();
+        let len = open(&salamander, &mut packet).unwrap();
         assert_eq!(&packet[..len], b"abc");
     }
 
@@ -460,9 +494,9 @@ mod tests {
         let mask: [u8; 32] = sha2::Digest::finalize(hasher).into();
         let expected: Vec<u8> = b"HelloWorld".iter().zip(mask).map(|(a, b)| a ^ b).collect();
         assert_eq!(&sealed[16..], &expected[..]);
-        let len = xplus.open(&mut sealed).unwrap();
+        let len = open(&xplus, &mut sealed).unwrap();
         assert_eq!(&sealed[..len], b"HelloWorld");
-        assert!(xplus.open(&mut [0u8; 16]).is_none());
+        assert!(open(&xplus, &mut [0u8; 16]).is_none());
     }
 
     #[test]
@@ -477,25 +511,29 @@ mod tests {
             assert_eq!(&first[6..13], &WECHAT_HEADER[6..]);
             let count = |packet: &[u8]| u32::from_be_bytes(packet[2..6].try_into().unwrap());
             assert_eq!(count(&second), count(&first) + 1);
-            let len = wechat.open(&mut first).unwrap();
+            let len = open(&wechat, &mut first).unwrap();
             assert_eq!(&first[..len], b"payload");
         }
-        assert!(WeChat::new(None).open(&mut [0u8; 13]).is_none());
+        assert!(open(&WeChat::new(None), &mut [0u8; 13]).is_none());
     }
 
     #[test]
     fn a_short_packet_is_dropped() {
-        assert!(Salamander::new(b"x").open(&mut [0u8; 8]).is_none());
+        assert!(open(&Salamander::new(b"x"), &mut [0u8; 8]).is_none());
+    }
+
+    fn gecko_with(password: &[u8], min: usize, max: usize) -> Gecko {
+        Gecko::new(&GeckoOptions::new(password.to_vec(), min, max).unwrap())
     }
 
     #[test]
     fn gecko_passes_short_header_packets_whole() {
-        let mut gecko = Gecko::new(b"pw", 0, 0).unwrap();
+        let mut gecko = gecko_with(b"pw", 0, 0);
         let mut datagrams = Vec::new();
         gecko.seal(&[0x41, 1, 2, 3], &mut datagrams);
         assert_eq!(datagrams.len(), 1);
         let mut datagram = datagrams.remove(0);
-        let Opened::Whole(len) = gecko.open(&mut datagram, peer()) else {
+        let Opened::Whole(len) = open_gecko(&mut gecko, &mut datagram) else {
             panic!("expected a whole packet");
         };
         assert_eq!(&datagram[..len], &[0x41, 1, 2, 3]);
@@ -503,7 +541,7 @@ mod tests {
 
     #[test]
     fn gecko_fragments_long_header_packets_and_reassembles_them() {
-        let mut gecko = Gecko::new(b"pw", 512, 1200).unwrap();
+        let mut gecko = gecko_with(b"pw", 512, 1200);
         let packet: Vec<u8> = std::iter::once(0xc0)
             .chain((0..1100u32).map(|i| (i % 251) as u8))
             .collect();
@@ -518,7 +556,7 @@ mod tests {
         let mut whole = None;
         datagrams.reverse();
         for mut datagram in datagrams {
-            if let Opened::Joined(joined) = gecko.open(&mut datagram, peer()) {
+            if let Opened::Joined(joined) = open_gecko(&mut gecko, &mut datagram) {
                 whole = Some(joined);
             }
         }
@@ -527,17 +565,20 @@ mod tests {
 
     #[test]
     fn gecko_rejects_a_bad_size_range() {
-        assert!(Gecko::new(b"pw", 900, 800).is_err());
-        assert!(Gecko::new(b"pw", 10, 4096).is_err());
+        assert!(GeckoOptions::new(b"pw".to_vec(), 900, 800).is_err());
+        assert!(GeckoOptions::new(b"pw".to_vec(), 10, 4096).is_err());
     }
 
     #[test]
     fn a_fragment_with_an_impossible_header_is_dropped() {
-        let mut gecko = Gecko::new(b"pw", 0, 0).unwrap();
+        let mut gecko = gecko_with(b"pw", 0, 0);
         let salamander = Salamander::new(b"pw");
         let mut datagram = Vec::new();
         salamander.seal(&[FRAGMENT_FLAG, 1, 0x91, 0, 0, 7], &mut datagram);
-        assert!(matches!(gecko.open(&mut datagram, peer()), Opened::Dropped));
+        assert!(matches!(
+            open_gecko(&mut gecko, &mut datagram),
+            Opened::Dropped
+        ));
     }
 
     #[test]
@@ -551,11 +592,11 @@ mod tests {
             "a587111e36de7dc40eb22f72ef179b7a652ad0fdc768c7c60e4bfc1758",
             "32a712bdc1b863c7f7b2e16380c6269285a150240c9c4370ccf55e3f8e5c1b3dbd1b68d33f61dd495497a345b1",
         ];
-        let mut gecko = Gecko::new(b"gecko-pw", 1, 64).unwrap();
+        let mut gecko = gecko_with(b"gecko-pw", 1, 64);
         let mut whole = None;
         for datagram in wire {
             let mut bytes = hex::decode(datagram).unwrap();
-            if let Opened::Joined(joined) = gecko.open(&mut bytes, peer()) {
+            if let Opened::Joined(joined) = open_gecko(&mut gecko, &mut bytes) {
                 whole = Some(joined);
             }
         }

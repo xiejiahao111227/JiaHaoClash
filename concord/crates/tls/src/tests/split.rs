@@ -541,7 +541,7 @@ impl AsyncWrite for SplitObserved {
 impl concord_common::Stream for SplitObserved {
     concord_common::stream_policy!(own: into_split;
         default: read_requirements, write_requirements, poll_read_buffer, poll_write_buffer,
-            tcp, peer_addr, needs_handshake, direct, into_tcp);
+            tcp, peer_addr, needs_handshake, direct, into_tcp, write_closed);
     fn into_split(self: Box<Self>) -> (BoxRead, BoxWrite) {
         self.splits.fetch_add(1, Ordering::Relaxed);
         let (read, write) = self.io.into_split();
@@ -673,7 +673,7 @@ async fn read_half_and_server_records(
     let suite = server.get_ref().1.negotiated_cipher_suite().unwrap();
     let (tcp, conn) = server.into_inner();
     let (seq, secrets) = conn.dangerous_extract_secrets().unwrap().tx;
-    let encrypter = crate::record::test_encrypter(suite, secrets, seq).unwrap();
+    let encrypter = crate::record::keys::encrypter(suite, secrets, seq).unwrap();
     (read, write, tcp, Sealer { encrypter, seq })
 }
 
@@ -923,14 +923,9 @@ async fn splitting_during_shutdown_keeps_the_pending_close_and_reader() {
 }
 
 #[tokio::test]
-async fn reality_record_owner_keeps_cached_plaintext_and_key_update_on_late_split() {
-    let (client, mut server, splits) = observed(None, true, false).await;
-    let crate::TlsConn::Record(record) = client else {
-        panic!("aligned TLS must own its records");
-    };
-    let mut client = crate::TlsConn::Tls13(Box::new(crate::tls13::stream::Tls13Stream::new(
-        *record, 29,
-    )));
+async fn record_owner_keeps_cached_plaintext_and_key_update_on_late_split() {
+    let (mut client, mut server, splits) = observed(None, true, false).await;
+    assert!(matches!(client, crate::TlsConn::Record(_)));
     server.get_mut().1.refresh_traffic_keys().unwrap();
     let expected = vec![43; 32768];
     server.write_all(&expected).await.unwrap();

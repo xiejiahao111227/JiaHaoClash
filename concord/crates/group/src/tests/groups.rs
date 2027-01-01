@@ -70,11 +70,11 @@ async fn select_refuses_a_missing_group_or_proxy_and_a_group_without_picks() {
 }
 
 #[tokio::test]
-async fn clearing_a_selector_stores_an_empty_pick_and_lands_on_the_first_member() {
+async fn clearing_a_selector_forgets_its_pick_and_lands_on_the_first_member() {
     let rig = Rig::new(&config("  - {name: g, type: select, proxies: [a, b]}\n"));
     rig.out.select("g", "b").await.unwrap();
     assert_eq!(rig.out.select("g", "").await, Ok(true));
-    assert_eq!(rig.store.get("g").as_deref(), Some(""));
+    assert_eq!(rig.store.get("g"), None);
     assert_eq!(rig.leaf("g"), "a");
 }
 
@@ -147,6 +147,22 @@ async fn a_pinned_fallback_member_is_dropped_once_it_dies() {
     assert_eq!(rig.leaf("f"), "a");
     assert_eq!(rig.store.get("f"), None);
     assert!(rig.moved.count() > before);
+}
+
+#[tokio::test]
+async fn peeking_steers_around_a_dead_pin_and_leaves_dropping_it_to_a_connection() {
+    let rig = Rig::new(&config(&format!(
+        "  - {{name: f, type: fallback, proxies: [a, b], url: '{TEST_URL}'}}\n"
+    )));
+    rig.out.select("f", "b").await.unwrap();
+    rig.book.get("b").fail.store(true, Ordering::SeqCst);
+    rig.test("b").await;
+    let before = rig.moved.count();
+    assert_eq!(rig.peek("f", "example.com"), "a");
+    assert_eq!(rig.store.get("f").as_deref(), Some("b"));
+    assert_eq!(rig.moved.count(), before);
+    assert_eq!(rig.leaf("f"), "a");
+    assert_eq!(rig.store.get("f"), None);
 }
 
 struct Carried(concord_common::OutboundInfo, &'static str);
@@ -306,6 +322,27 @@ async fn routing_before_the_probe_of_a_dead_pick_leaves_the_pick_to_the_probe() 
 }
 
 #[tokio::test(start_paused = true)]
+async fn the_probe_of_an_earlier_pick_leaves_the_later_one_alone() {
+    let rig = Rig::new(&config(&format!(
+        "  - {{name: f, type: fallback, proxies: [c, a, b], url: '{TEST_URL}'}}\n"
+    )));
+    for name in ["a", "b"] {
+        let node = rig.out.node(name).unwrap();
+        node.health()
+            .record(History::Configured, &key(TEST_URL), ProbeResult::Failed);
+    }
+    let earlier = rig.out.stage_selection("f", "a").unwrap();
+    let later = rig.out.stage_selection("f", "b").unwrap();
+    rig.out.probe_selection(&earlier).await;
+    rig.out.settle_selection(earlier);
+    assert_eq!(rig.leaf("f"), "c");
+    assert_eq!(rig.store.get("f").as_deref(), Some("b"));
+    rig.out.probe_selection(&later).await;
+    assert!(rig.out.settle_selection(later));
+    assert_eq!(rig.leaf("f"), "b");
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_url_test_group_picks_the_fastest_and_keeps_it_within_tolerance() {
     let rig = Rig::new(&config(&format!(
         "  - {{name: wide, type: url-test, proxies: [a, b], url: '{TEST_URL}', tolerance: 100}}\n  - {{name: tight, type: url-test, proxies: [a, b], url: '{TEST_URL}', tolerance: 10}}\n"
@@ -350,7 +387,8 @@ async fn a_url_test_group_skips_dead_members_and_honors_a_pin() {
     assert_eq!(rig.leaf("u"), "c");
     rig.out.select("u", "b").await.unwrap();
     assert_eq!(rig.leaf("u"), "b");
-    assert_eq!(rig.out.group("u").unwrap().fixed(), "b");
+    let group = rig.out.group("u").unwrap();
+    assert_eq!(group.fixed(&group.members()), "b");
 }
 
 #[tokio::test]
@@ -375,7 +413,7 @@ async fn consistent_hashing_sticks_to_the_host_and_prefers_the_override() {
         host,
         Touch::Yes,
     ) {
-        Resolved::Route { leaf, .. } => leaf.info().name.to_string(),
+        Resolved::Route(Route { leaf, .. }) => leaf.info().name.to_string(),
         _ => String::new(),
     };
     let first = at("www.example.com", None);
@@ -393,9 +431,9 @@ async fn a_load_balancer_is_its_own_exit_identity_and_stops_udp_consulting() {
         "  - {name: lb, type: load-balance, proxies: [a, b]}\n  - {name: s, type: select, proxies: [lb]}\n",
     ));
     let resolved = rig.resolve("s");
-    let Resolved::Route {
+    let Resolved::Route(Route {
         exit_group, udp, ..
-    } = &resolved
+    }) = &resolved
     else {
         panic!("route");
     };
@@ -412,7 +450,7 @@ async fn disable_udp_on_a_group_blocks_udp_below_it() {
     let rig = Rig::new(&config(
         "  - {name: g, type: select, disable-udp: true, proxies: [a]}\n  - {name: h, type: select, proxies: [a]}\n",
     ));
-    let udp = |name: &str| matches!(rig.resolve(name), Resolved::Route { udp: true, .. });
+    let udp = |name: &str| matches!(rig.resolve(name), Resolved::Route(Route { udp: true, .. }));
     assert!(!udp("g"));
     assert!(udp("h"));
 }
@@ -422,7 +460,7 @@ async fn udp_support_stops_at_a_load_balancer_and_follows_the_pick_elsewhere() {
     let rig = Rig::new(&config(
         "  - {name: off, type: select, disable-udp: true, proxies: [a]}\n  - {name: lb, type: load-balance, proxies: [off]}\n  - {name: lbo, type: load-balance, disable-udp: true, proxies: [a]}\n  - {name: top, type: select, proxies: [lb]}\n  - {name: fb, type: fallback, proxies: [off], url: 'http://t.test/'}\n",
     ));
-    let udp = |name: &str| matches!(rig.resolve(name), Resolved::Route { udp: true, .. });
+    let udp = |name: &str| matches!(rig.resolve(name), Resolved::Route(Route { udp: true, .. }));
     assert!(udp("lb"));
     assert!(udp("top"));
     assert!(!udp("lbo"));
@@ -455,53 +493,125 @@ async fn use_position_orders_provider_nodes_among_the_group_proxies() {
     assert_eq!(members(&rig, "g"), ["a", "HK-01", "HK-02", "b"]);
 }
 
-#[tokio::test]
-async fn a_quarantined_provider_node_is_rejected_when_selected() {
-    let rig = Rig::new(
-        "proxy-providers:
-  p:
-    type: inline
-    payload:
-      - {name: good, type: direct}
-      - {name: ts, type: zerotier}
-proxy-groups:
-  - {name: g, type: select, use: [p]}
-",
-    );
-    assert_eq!(members(&rig, "g"), ["good"]);
-    assert_eq!(rig.leaf("ts"), "<rejected>");
-    rig.store.set("g", "ts");
-    assert_eq!(rig.leaf("g"), "<rejected>");
-}
-
-#[tokio::test]
-async fn a_selector_pinned_on_a_node_the_config_dropped_is_rejected() {
-    let rig = Rig::new(
-        "proxies:
+/// `a` works and `ts` does not, each on its own and from the provider `p`.
+const HALF: &str = "proxies:
   - {name: a, type: direct}
   - {name: ts, type: zerotier}
-proxy-groups:
-  - {name: g, type: select, proxies: [a, ts]}
-",
-    );
-    assert_eq!(rig.leaf("g"), "a");
-    rig.store.set("g", "ts");
-    assert_eq!(rig.leaf("g"), "<rejected>");
-}
-
-#[tokio::test]
-async fn a_group_whose_only_members_are_quarantined_is_rejected_unless_it_says_otherwise() {
-    let payload = "proxy-providers:
+  - {name: via, type: socks5, server: 127.0.0.1, port: 1, dialer-proxy: ts}
+proxy-providers:
   p:
     type: inline
     payload:
-      - {name: ts, type: zerotier}
+      - {name: pts, type: sudoku}
+      - {name: pa, type: direct}
 ";
+
+/// The error of a connection and of a UDP session through `name`, which must take UDP.
+async fn refusals(rig: &Rig, name: &str) -> [String; 2] {
+    let Resolved::Route(route) = rig.resolve(name) else {
+        panic!("{name} leads nowhere");
+    };
+    assert!(route.udp, "the next rule would take the UDP flow of {name}");
+    let env = rig.out.env();
+    let cx = DialCx::new(&env, Initiator::Other, None);
+    let dst = Address::new("a.test", 80);
+    let tcp = env.nodes.dial_via(name, &cx, &dst).await.err();
+    let udp = env.nodes.associate_via(name, &cx, &dst).await.err();
+    [tcp, udp].map(|err| err.expect("the dial must fail").to_string())
+}
+
+#[tokio::test]
+async fn an_unavailable_node_refuses_both_networks_wherever_it_is_named() {
     let rig = Rig::new(&format!(
-        "{payload}proxy-groups:\n  - {{name: g, type: select, use: [p]}}\n  - {{name: kept, type: select, use: [p], empty-fallback: DIRECT}}\n"
+        "{HALF}proxy-groups:
+  - {{name: picked, type: select, proxies: [ts, a]}}
+  - {{name: only, type: url-test, proxies: [ts]}}
+  - {{name: emptied, type: select, use: [p], filter: none, empty-fallback: ts}}
+  - {{name: nested, type: fallback, proxies: [only]}}
+"
     ));
-    assert_eq!(rig.leaf("g"), "<rejected>");
-    assert_eq!(rig.leaf("kept"), "DIRECT");
+    let direct = |rig: &Rig| rig.book.get("DIRECT").connects.load(Ordering::SeqCst);
+    for name in ["ts", "picked", "only", "emptied", "nested"] {
+        for refusal in refusals(&rig, name).await {
+            assert_eq!(
+                refusal,
+                "proxy ts is unavailable: proxy type 'zerotier' is not supported by this core",
+                "{name}"
+            );
+        }
+    }
+    assert!(refusals(&rig, "pts").await[0].contains("'sudoku'"));
+    assert_eq!(direct(&rig), 0);
+}
+
+#[tokio::test]
+async fn a_node_whose_dialer_is_unavailable_fails_without_being_marked() {
+    let rig = Rig::new(HALF);
+    let env = rig.out.env();
+    let cx = DialCx::new(&env, Initiator::Other, None);
+    let target = Address::new("a.test", 80);
+    let dialed = env.nodes.dial_via("via", &cx, &target).await;
+    let err = dialed.err().expect("the dialer cannot be used");
+    assert!(err.to_string().contains("proxy ts is unavailable"), "{err}");
+    assert_eq!(rig.book.get("DIRECT").connects.load(Ordering::SeqCst), 0);
+    assert!(!rig.out.node("via").unwrap().is_unavailable());
+}
+
+#[tokio::test]
+async fn a_select_group_takes_an_unavailable_node_first_picked_or_restored() {
+    let rig = Rig::new(&format!(
+        "{HALF}proxy-groups:
+  - {{name: first, type: select, proxies: [ts, a]}}
+  - {{name: g, type: select, proxies: [a, ts], use: [p]}}
+"
+    ));
+    assert_eq!(rig.leaf("first"), "ts");
+    assert_eq!(members(&rig, "g"), ["a", "ts", "pts", "pa"]);
+    assert_eq!(rig.leaf("g"), "a");
+    rig.out.select("g", "ts").await.unwrap();
+    assert_eq!(rig.leaf("g"), "ts");
+    rig.out.restore_selections([("g".into(), "pts".into())]);
+    assert_eq!(rig.leaf("g"), "pts");
+}
+
+#[tokio::test]
+async fn groups_that_choose_by_tests_avoid_an_unavailable_node_from_the_start() {
+    let kinds = ["url-test", "fallback", "smart", "load-balance"];
+    let mut yaml = format!("{HALF}proxy-groups:\n");
+    for kind in kinds {
+        yaml.push_str(&format!(
+            "  - {{name: {kind}, type: {kind}, proxies: [ts, a], url: '{TEST_URL}'}}\n"
+        ));
+    }
+    let rig = Rig::new(&yaml);
+    for tested in [false, true] {
+        if tested {
+            assert_eq!(rig.test("ts").await, -2);
+            rig.test("a").await;
+        }
+        for kind in kinds {
+            for host in ["a.test", "b.test", "c.test", "d.test"] {
+                assert_eq!(rig.leaf_at(kind, host), "a", "{kind}, tested: {tested}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn filters_read_the_type_an_unavailable_node_was_given() {
+    let rig = Rig::new(&format!(
+        "{HALF}  odd:
+    type: inline
+    payload:
+      - {{name: x, type: abc}}
+      - {{name: k, type: vmess, server: x, port: 1, uuid: u, cipher: auto, network: mkcp}}
+proxy-groups:
+  - {{name: typed, type: select, include-all: true, exclude-type: 'ZeroTier|abc|vmess'}}
+  - {{name: named, type: select, include-all: true, filter: '^ts$|^x$'}}
+"
+    ));
+    assert_eq!(members(&rig, "typed"), ["a", "via", "pts", "pa"]);
+    assert_eq!(members(&rig, "named"), ["ts", "x"]);
 }
 
 #[tokio::test]
@@ -582,7 +692,7 @@ async fn udp_state_and_smart_retry_follow_the_outermost_udp_decision() {
     for (name, expected) in [("off", false), ("lb", true), ("top", true), ("s", false)] {
         let states = rig.out.node_states(Some(&[name.to_string()]));
         assert_eq!(states[0].udp, expected, "{name}");
-        let Resolved::Route { chain, udp, .. } = rig.resolve(name) else {
+        let Resolved::Route(Route { chain, udp, .. }) = rig.resolve(name) else {
             panic!("no route through {name}");
         };
         assert_eq!(udp, expected, "{name}");
@@ -591,15 +701,12 @@ async fn udp_state_and_smart_retry_follow_the_outermost_udp_decision() {
             .out
             .smart_retry(&chain, &Rig::flow("example.com"), None, &[member])
             .unwrap();
-        assert!(
-            matches!(retry, Resolved::Route { udp, .. } if udp == expected),
-            "{name}"
-        );
+        assert!(retry.udp == expected, "{name}");
     }
 }
 
 #[tokio::test]
-async fn smart_retry_keeps_the_outer_group_when_a_provider_shadows_it() {
+async fn smart_retry_keeps_the_outer_group_when_a_provider_has_its_name() {
     let rig = Rig::new(&format!(
         "{NODES}proxy-providers:
   p: {{type: file, path: p.yaml}}
@@ -610,9 +717,9 @@ proxy-groups:
     ));
     let first = rig.resolve("lb");
     let expected_exit = rig.out.exit_identity(&first).unwrap();
-    let Resolved::Route {
+    let Resolved::Route(Route {
         chain, udp: true, ..
-    } = first
+    }) = first
     else {
         panic!("expected a UDP-capable route");
     };
@@ -621,7 +728,7 @@ proxy-groups:
     for kind in ["direct", "zerotier"] {
         let body = format!("proxies: [{{name: lb, type: {kind}}}]");
         provider.side_load(body.into_bytes()).await.unwrap();
-        assert!(rig.out.group("lb").is_none());
+        assert!(rig.out.group("lb").is_some());
         let (retry, _) = rig
             .out
             .smart_retry(
@@ -631,15 +738,12 @@ proxy-groups:
                 std::slice::from_ref(&member),
             )
             .unwrap();
-        let Resolved::Route {
+        let Route {
             chain: retried,
             udp,
             exit_group,
             ..
-        } = retry
-        else {
-            panic!("expected a retry");
-        };
+        } = retry;
         let names: Vec<_> = retried.iter().map(ToString::to_string).collect();
         assert_eq!(
             (udp, exit_group.as_deref(), rig.out.exit_of_chains(&names)),

@@ -7,13 +7,15 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE;
 use concord_common::BoxStream;
-use concord_common::layered::{Layered, ReadLayer, WriteLayer};
+use concord_common::layered::{InPlace, Layered, ReadLayer, WriteLayer};
+use concord_common::plugin::SimpleObfsMode;
 use rand::RngExt;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use crate::http_obfs::wrap_with;
-use crate::http1::HeaderMap;
+use crate::http1::{Framing, HeaderMap, write_request_head};
 use crate::outgoing::Outgoing;
+use crate::read_byte::{poll_fill, poll_within};
 
 const CHUNK: usize = 1 << 14;
 const SERVER_HELLO_PREFIX: usize = 105;
@@ -22,15 +24,14 @@ const SNI_HEADER: usize = 7;
 const EXT_TAIL: usize = 4 * 16 + 2;
 const RECORD_HEAD: usize = 3;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ObfsMode {
-    Http,
-    Tls,
+fn record_header(len: usize) -> [u8; 5] {
+    let [high, low] = (len as u16).to_be_bytes();
+    [0x17, 0x03, 0x03, high, low]
 }
 
 #[derive(Clone)]
 pub struct ObfsOptions {
-    pub mode: ObfsMode,
+    pub mode: SimpleObfsMode,
     /// The `host` plugin option, `bing.com` unless set.
     pub host: String,
     /// The node's port as text, which decides whether the `Host` header carries it.
@@ -51,12 +52,12 @@ impl std::fmt::Debug for ObfsOptions {
 
 pub(crate) fn wrap(io: BoxStream, opts: &ObfsOptions) -> BoxStream {
     match opts.mode {
-        ObfsMode::Http => {
+        SimpleObfsMode::Http => {
             let host = opts.host.clone();
             let port = opts.port.clone();
             wrap_with(io, Box::new(move |body| http_request(&host, &port, body)))
         }
-        ObfsMode::Tls => tls_obfs(io, opts.host.clone(), (opts.clock)()),
+        SimpleObfsMode::Tls => tls_obfs(io, opts.host.clone(), (opts.clock)()),
     }
 }
 
@@ -80,17 +81,9 @@ fn http_request(host: &str, port: &str, body: &[u8]) -> Vec<u8> {
     } else {
         format!("{host}:{port}")
     };
-    let user_agent = headers.get("User-Agent").unwrap_or_default().to_string();
     let mut out = Vec::with_capacity(body.len() + 256);
-    out.extend_from_slice(
-        format!(
-            "GET / HTTP/1.1\r\nHost: {authority}\r\nUser-Agent: {user_agent}\r\nContent-Length: {}\r\n",
-            body.len()
-        )
-        .as_bytes(),
-    );
-    headers.write_sorted(&mut out, &["User-Agent"]);
-    out.extend_from_slice(b"\r\n");
+    let framing = Framing::Length(body.len());
+    write_request_head(&mut out, "GET", "/", &authority, &headers, framing);
     out.extend_from_slice(body);
     out
 }
@@ -331,40 +324,18 @@ impl ReadLayer for TlsRead {
                     have,
                     then,
                 } => {
-                    let Some(window) = raw.get_mut(*have..) else {
-                        return Poll::Ready(Err(io::ErrorKind::InvalidData.into()));
-                    };
-                    let mut window = ReadBuf::new(window);
-                    ready!(Pin::new(&mut *io).poll_read(cx, &mut window))?;
-                    let got = window.filled().len();
-                    if got == 0 {
+                    if !ready!(poll_fill(io, cx, raw, have))? {
                         return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
                     }
-                    *have += got;
-                    if *have == 2 {
-                        let len = usize::from(u16::from_be_bytes(*raw));
-                        self.0 = then.next(len);
-                    }
+                    let len = usize::from(u16::from_be_bytes(*raw));
+                    self.0 = then.next(len);
                 }
                 TlsReadState::Data { left, then } => {
                     if *left == 0 {
                         self.0 = then.next();
                         continue;
                     }
-                    let take = (*left).min(buf.remaining());
-                    if take == 0 {
-                        return Poll::Ready(Ok(()));
-                    }
-                    let target = buf.initialize_unfilled_to(take);
-                    let mut window = ReadBuf::new(target);
-                    ready!(Pin::new(&mut *io).poll_read(cx, &mut window))?;
-                    let got = window.filled().len();
-                    if got == 0 {
-                        return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
-                    }
-                    buf.advance(got);
-                    *left -= got;
-                    return Poll::Ready(Ok(()));
+                    return poll_within(io, cx, buf, left);
                 }
             }
         }
@@ -384,11 +355,29 @@ impl WriteLayer for TlsWrite {
                 if let Some(build) = first.take() {
                     *out = build(chunk);
                 } else {
-                    out.extend_from_slice(&[0x17, 0x03, 0x03]);
-                    out.extend_from_slice(&(chunk.len() as u16).to_be_bytes());
+                    out.extend_from_slice(&record_header(chunk.len()));
                     out.extend_from_slice(chunk);
                 }
             })
+    }
+
+    fn in_place(&self) -> Option<InPlace> {
+        self.first.is_none().then_some(InPlace {
+            head: RECORD_HEAD + 2,
+            max_payload: CHUNK,
+        })
+    }
+
+    fn poll_queued<W: AsyncWrite + Unpin + ?Sized>(
+        &mut self,
+        io: &mut W,
+        cx: &mut Context<'_>,
+    ) -> Poll<io::Result<()>> {
+        self.out.poll_drain(io, cx)
+    }
+
+    fn put_head(&mut self, head: &mut [u8], payload: &[u8]) {
+        head.copy_from_slice(&record_header(payload.len()));
     }
 
     fn poll_flush<W: AsyncWrite + Unpin + ?Sized>(
@@ -396,8 +385,7 @@ impl WriteLayer for TlsWrite {
         io: &mut W,
         cx: &mut Context<'_>,
     ) -> Poll<io::Result<()>> {
-        ready!(self.out.poll_drain(io, cx))?;
-        Pin::new(io).poll_flush(cx)
+        self.out.poll_flush(io, cx)
     }
 
     fn poll_shutdown<W: AsyncWrite + Unpin + ?Sized>(
@@ -415,6 +403,7 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
 
     use super::*;
+    use crate::wire_gate::{WireGate, flush, payload, relay_buffer, write, write_buffer};
 
     #[test]
     fn client_hello_lengths_are_self_consistent() {
@@ -447,7 +436,7 @@ mod tests {
         let mut conn = wrap(
             Box::new(client),
             &ObfsOptions {
-                mode: ObfsMode::Tls,
+                mode: SimpleObfsMode::Tls,
                 host: "bing.com".into(),
                 port: "443".into(),
                 clock: Arc::new(SystemTime::now),
@@ -495,7 +484,7 @@ mod tests {
         let mut conn = wrap(
             Box::new(client),
             &ObfsOptions {
-                mode: ObfsMode::Tls,
+                mode: SimpleObfsMode::Tls,
                 host: "bing.com".into(),
                 port: "443".into(),
                 clock: Arc::new(SystemTime::now),
@@ -524,7 +513,7 @@ mod tests {
         let mut conn = wrap(
             Box::new(client),
             &ObfsOptions {
-                mode: ObfsMode::Http,
+                mode: SimpleObfsMode::Http,
                 host: "bing.com".into(),
                 port: "8388".into(),
                 clock: Arc::new(SystemTime::now),
@@ -619,11 +608,50 @@ mod tests {
             write.poll_flush(&mut io, &mut cx),
             Poll::Ready(Ok(()))
         ));
+        assert_eq!(write.out.capacity(), 0);
 
         let mut want = vec![0x16, 0x03, 0x01, 0, 10];
         want.extend_from_slice(b"FIRST-LONG");
         want.extend_from_slice(&[0x17, 0x03, 0x03, 0, 2]);
         want.extend_from_slice(b"HI");
         assert_eq!(io.written, want);
+    }
+
+    #[test]
+    fn an_owned_record_is_sent_from_the_relays_buffer_and_waits_untouched() {
+        let gate = WireGate::default();
+        let options = ObfsOptions {
+            mode: SimpleObfsMode::Tls,
+            host: "bing.com".into(),
+            port: "443".into(),
+            clock: Arc::new(SystemTime::now),
+        };
+        let mut conn = wrap(Box::new(gate.clone()), &options);
+        assert!(write(&mut conn, b"first").is_ready());
+        let hello = gate.lock().written.len();
+        gate.lock().writes.clear();
+
+        let data = payload(32 * 1024);
+        let (mut buffer, at) = relay_buffer(&*conn, &data);
+        gate.turns(&[100, 0, 0]);
+        let sent = write_buffer(&mut *conn, &mut buffer);
+        assert!(matches!(sent, Poll::Ready(Ok(n)) if n == data.len()));
+        let (mut short, _) = relay_buffer(&*conn, b"short");
+        assert!(write_buffer(&mut *conn, &mut short).is_pending());
+        assert_eq!(short.as_slice(), b"short");
+        gate.turns(&[]);
+        assert!(write_buffer(&mut *conn, &mut short).is_ready());
+        assert!(flush(&mut conn).is_ready());
+
+        let wire = gate.lock();
+        let places: Vec<_> = wire.writes.iter().take(3).map(|w| w.at).collect();
+        assert_eq!(places, [at - 5, at + 95, at + CHUNK - 5], "copied");
+        assert_eq!(wire.writes.len(), 4);
+        let mut want = Vec::new();
+        for body in [&data[..CHUNK], &data[CHUNK..], b"short"] {
+            want.extend_from_slice(&record_header(body.len()));
+            want.extend_from_slice(body);
+        }
+        assert!(wire.written[hello..] == want);
     }
 }

@@ -12,7 +12,6 @@ mod summary;
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::{Duration, Instant};
@@ -51,8 +50,8 @@ pub struct GroupFaultArgs {
     #[arg(long, default_value = "url-test")]
     group_type: String,
     #[arg(help = "An extra `key=value` in the group, repeatable.")]
-    #[arg(long = "group-key")]
-    group_keys: Vec<String>,
+    #[arg(long = "group-key", value_name = "KEY=VALUE", value_parser = group_key)]
+    group_keys: Vec<(String, String)>,
     #[arg(help = "The group's `interval`, in seconds.")]
     #[arg(long, default_value_t = 60)]
     interval: u32,
@@ -111,6 +110,11 @@ impl GroupFaultArgs {
     }
 }
 
+fn group_key(text: &str) -> Result<(String, String), &'static str> {
+    let (key, value) = text.split_once('=').ok_or("expected KEY=VALUE")?;
+    Ok((key.into(), value.into()))
+}
+
 pub fn run(args: GroupFaultArgs) -> Result<bool, String> {
     let scenario = scenario::find(&args.scenario)?;
     if !(cfg!(target_os = "linux") && env::is_root()) {
@@ -118,6 +122,9 @@ pub fn run(args: GroupFaultArgs) -> Result<bool, String> {
     }
     if args.delays.len() < 2 || args.rate <= 0.0 || args.timeout <= 0.0 {
         return Err("--delays names at least two nodes; --rate and --timeout are positive".into());
+    }
+    if !(1..=net::SITES).contains(&args.reject_site) {
+        return Err(format!("--reject-site is 1 to {}", net::SITES));
     }
     for tool in [("ip", "-V"), ("tc", "-V"), ("iptables", "-V")] {
         std::process::Command::new(tool.0)
@@ -138,13 +145,9 @@ pub fn run(args: GroupFaultArgs) -> Result<bool, String> {
         .build()
         .map_err(|e| e.to_string())?;
     let outcome = runtime.block_on(async {
-        let mut terminate =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-                .map_err(|e| e.to_string())?;
         tokio::select! {
             r = measure(&args, scenario, &topology, &work) => r,
-            _ = tokio::signal::ctrl_c() => Err("interrupted".to_string()),
-            _ = terminate.recv() => Err("terminated".to_string()),
+            reason = env::shutdown_signal() => Err(reason),
         }
     });
     drop(runtime);
@@ -176,8 +179,7 @@ async fn start_nodes(
         let config = home.join("config.yaml");
         std::fs::write(&config, node_config(node.address, &args.log_level))
             .map_err(|e| e.to_string())?;
-        let log = std::fs::File::create(args.out.join(format!("logs/node{}.log", node.index)))
-            .map_err(|e| e.to_string())?;
+        let log = args.out.join(format!("logs/node{}.log", node.index));
         let placement = Placement {
             cpus: None,
             netns: Some(node.ns.clone()),
@@ -188,12 +190,9 @@ async fn start_nodes(
             .arg(&home)
             .arg("-f")
             .arg(&config)
-            .env("DISABLE_LOOPBACK_DETECTOR", "true")
-            .stdin(Stdio::null())
-            .stdout(log.try_clone().map_err(|e| e.to_string())?)
-            .stderr(log);
+            .env("DISABLE_LOOPBACK_DETECTOR", "true");
         children.push(
-            isolate::spawn(&mut command, &placement)
+            isolate::spawn_logged(&mut command, &log, &placement)
                 .map_err(|e| format!("spawn node {}: {e}", node.index))?,
         );
     }
@@ -235,10 +234,8 @@ fn profile(args: &GroupFaultArgs, topo: &Topology, tolerance: Option<u32>) -> St
     if let Some(tolerance) = tolerance.or(args.tolerance) {
         text.push_str(&format!("    tolerance: {tolerance}\n"));
     }
-    for key in &args.group_keys {
-        if let Some((k, v)) = key.split_once('=') {
-            text.push_str(&format!("    {k}: {v}\n"));
-        }
+    for (key, value) in &args.group_keys {
+        text.push_str(&format!("    {key}: {value}\n"));
     }
     text.push_str(&format!("rules:\n  - MATCH,{GROUP}\n"));
     text
@@ -299,7 +296,6 @@ async fn measure(
     let spec = CoreSpec::parse(
         &format!("subject=concord:{}", args.concord.display()),
         &work.join("bin"),
-        false,
     )?;
     let proxy = SocketAddr::from((Ipv4Addr::LOCALHOST, MIXED_PORT));
     let core = Running::start(Launch {
@@ -325,7 +321,7 @@ async fn measure(
     let watcher = watch_group(clock.clone(), recorder.clone());
     let load = Arc::new(driver::Load {
         proxy,
-        tls: driver::client_config(&authority.cert)?,
+        tls: mitm::Clients::new(&authority)?.h1(),
         timeout: Duration::from_secs_f64(args.timeout),
         nodes: topo.nodes.clone(),
     });
@@ -381,4 +377,15 @@ fn write_results(
         args.out.join("results.json"),
         serde_json::to_string_pretty(&results)?,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::group_key;
+
+    #[test]
+    fn a_group_key_needs_a_value() {
+        assert_eq!(group_key("a=b=c"), Ok(("a".into(), "b=c".into())));
+        assert_eq!(group_key("strategy"), Err("expected KEY=VALUE"));
+    }
 }

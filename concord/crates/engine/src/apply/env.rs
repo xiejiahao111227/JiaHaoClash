@@ -7,11 +7,11 @@ use concord_config::mesh::TailscaleMesh;
 use concord_config::{ConfigError, Profile};
 use concord_dns::Resolver;
 use concord_group::EnvFactory;
-use concord_mesh::{SUFFIXES_FILE, StagedToken, TailscaleSpec};
+use concord_mesh::{NodeHost, SUFFIXES_FILE, StagedToken, TailscaleSpec};
 use concord_platform::HomeDir;
 use concord_tls::TrustStore;
 
-use super::{ApplyError, Globals, Shared, sock_opts};
+use super::{ApplyError, BuildEnv, Globals, sock_opts};
 use crate::mesh_state::HomeFile;
 
 pub(super) struct StagedMesh {
@@ -25,7 +25,7 @@ pub(super) type StagedClaims = (Option<StagedMesh>, Option<Arc<dyn MeshClaims>>)
 /// the active runtime's claims. Tests using `Engine::with_mesh` may stand in when `mesh.tailscale`
 /// is absent and a `TAILSCALE` policy is present.
 pub(super) async fn stage_mesh(
-    shared: &Shared,
+    env: &BuildEnv,
     home: &Arc<HomeDir>,
     profile: &Profile,
     trust: &TrustStore,
@@ -45,7 +45,7 @@ pub(super) async fn stage_mesh(
             let path = state_dir.join(SUFFIXES_FILE);
             Arc::new(HomeFile::new(home.clone(), path)) as Arc<dyn StateFile>
         });
-        let staged = shared
+        let staged = env
             .mesh
             .stage(ts, &state_dir, &custom_root_cas, remembered)
             .await
@@ -61,9 +61,11 @@ pub(super) async fn stage_mesh(
         ));
     }
     let named = |name: &String| name == TAILSCALE;
-    let carried = profile.proxies.iter().map(|proxy| &proxy.name).any(named)
-        || profile.groups.iter().map(|group| &group.name).any(named);
-    Ok((None, shared.test_mesh.clone().filter(|_| carried)))
+    let carried = |_: &Arc<dyn MeshClaims>| {
+        profile.proxies.iter().map(|proxy| &proxy.name).any(named)
+            || profile.groups.iter().map(|group| &group.name).any(named)
+    };
+    Ok((None, env.test_mesh.clone().filter(carried)))
 }
 
 pub(super) fn mesh_sock_opts(general: &General, ts: &TailscaleMesh) -> SockOpts {
@@ -78,12 +80,13 @@ pub(super) fn mesh_sock_opts(general: &General, ts: &TailscaleMesh) -> SockOpts 
 }
 
 pub(super) fn tailscale_spec(
-    shared: &Shared,
+    env: &BuildEnv,
     home: &Arc<HomeDir>,
     profile: &Profile,
     staged: Option<StagedMesh>,
     dns: &Arc<Resolver>,
     nodes: Arc<dyn NodeDialer>,
+    trust: &Arc<TrustStore>,
 ) -> Result<Option<TailscaleSpec>, ApplyError> {
     let (Some(ts), Some(staged)) = (profile.mesh.tailscale.as_ref(), staged) else {
         return Ok(None);
@@ -92,30 +95,34 @@ pub(super) fn tailscale_spec(
         .map_err(|err| {
             ApplyError::Config(ConfigError::new(format!("mesh.tailscale.state-dir: {err}")))
         })?;
-    let opts = mesh_sock_opts(&profile.general, ts);
-    let env = DialEnv {
-        sockets: shared.sockets.clone(),
+    let dial = DialEnv {
+        sockets: env.sockets.clone(),
         resolver: dns.outside_mesh(),
         nodes,
-        events: shared.events.clone(),
-        sock_opts: opts.clone(),
+        events: env.events.clone(),
+        sock_opts: mesh_sock_opts(&profile.general, ts),
         tcp_concurrent: profile.general.tcp_concurrent,
         ipv6: profile.general.ipv6,
         mesh: None,
     };
-    Ok(Some(staged.token.into_spec(env, opts)))
+    let host = NodeHost {
+        home: home.clone(),
+        trust: trust.clone(),
+        sockets: env.sockets.clone(),
+    };
+    Ok(Some(staged.token.into_spec(dial, host)))
 }
 
 pub(super) fn dial_env(
-    shared: &Shared,
+    env: &BuildEnv,
     globals: &Globals,
     profile: &Profile,
     dns: &Arc<Resolver>,
     opts: &SockOpts,
 ) -> EnvFactory {
-    let sockets = shared.sockets.clone();
-    let resolver = dns.for_dial(Some(shared.tunnel.live_dns()));
-    let events = shared.events.clone();
+    let sockets = env.sockets.clone();
+    let resolver = dns.for_dial(Some(env.tunnel.live_dns()));
+    let events = env.events.clone();
     let opts = opts.clone();
     let mesh = globals.mesh.clone();
     let (tcp_concurrent, ipv6) = (profile.general.tcp_concurrent, profile.general.ipv6);

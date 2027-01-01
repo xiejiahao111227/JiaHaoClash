@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -11,22 +12,24 @@ pub use concord_proto::types::{
 };
 
 use crate::hostlist::{HostList, hosts_view};
-use crate::limits::{Limits, script_slot_bytes};
+use crate::limits::{HostCeilings, LimitError, Limits, Lowered, resolve_limits, script_slot_bytes};
+use crate::regexes::Regexes;
 use crate::rules::{
-    FileRecord, PreparedResources, ResourceDir, Rules, compile_body_rewrite,
+    FileRecord, PreparedResources, ResourceDir, Rules, UsedFiles, compile_body_rewrite,
     compile_header_rewrite, compile_map_local, compile_url_rewrite,
 };
 use crate::script::{CheckedScript, NewPrograms, ScriptHost};
-use crate::sources::SourceList;
-use crate::view::{LineView, SourcesView};
+use crate::sources::{SourceList, sources_view};
+use crate::view::LineView;
 
 pub struct ParseEnv {
     pub resources: ResourceDir,
     pub scripts: Arc<ScriptHost>,
+    pub ceilings: Option<HostCeilings>,
+    pub(crate) regexes: Arc<Regexes>,
 }
 
 pub struct Config {
-    pub enable: bool,
     pub decrypt_tls: bool,
     pub ca_fingerprint: String,
     pub hosts: HostList,
@@ -51,20 +54,39 @@ struct LineIssue {
 
 /// An error a section reports for one of its lines, with the module and the line number in it
 /// when the line is a module's.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct SectionError {
-    pub text: String,
-    pub message: String,
-    pub module: Option<Arc<str>>,
+    list: &'static str,
     pub line: usize,
+    pub module: Option<Arc<str>>,
+    /// See [MitmLine::text].
+    text: Arc<str>,
+    pub error: LineError,
 }
 
-/// What the files a section consulted in the resources directory held as compiling read them,
-/// and the script runtime generation that compiled its scripts.
+impl SectionError {
+    fn at(&self) -> String {
+        match &self.module {
+            Some(module) => format!("module {module} line {}: {}", self.line, self.list),
+            None => format!("{}[{}]", self.list, self.line),
+        }
+    }
+
+    fn follows(&self, earlier: &SectionError) -> bool {
+        self.module.is_some() && self.module == earlier.module && self.line == earlier.line
+    }
+}
+
+impl fmt::Display for SectionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} {}: {}", self.at(), quote(&self.text), self.error)
+    }
+}
+
+/// What the files a section consulted in the resources directory held as compiling read them.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Resources {
     dir: PathBuf,
-    runtime: u64,
     files: Vec<FileRecord>,
 }
 
@@ -85,26 +107,30 @@ impl Applied {
         self.def.written_the_same(def) && self.resources.still_matches(env, prepared)
     }
 
+    /// A module's line may give many errors, and only the first of those told quotes it.
     pub(crate) fn errors(&self, unread: bool) -> Vec<String> {
+        let mut told: Option<&SectionError> = None;
         self.errors
             .iter()
             .filter(|issue| unread || !issue.unread)
-            .map(|issue| issue.error.text.clone())
+            .map(|LineIssue { error, .. }| {
+                let follows = told.replace(error).is_some_and(|last| error.follows(last));
+                match follows {
+                    true => format!("{}: {}", error.at(), error.error),
+                    false => error.to_string(),
+                }
+            })
             .collect()
     }
 
-    pub(crate) fn section_errors(&self) -> Vec<SectionError> {
-        self.errors
-            .iter()
-            .map(|issue| issue.error.clone())
-            .collect()
+    pub(crate) fn section_errors(&self) -> impl Iterator<Item = &SectionError> {
+        self.errors.iter().map(|issue| &issue.error)
     }
 }
 
 impl Resources {
     pub(crate) fn still_matches(&self, env: &ParseEnv, prepared: &PreparedResources) -> bool {
         self.dir == env.resources.path()
-            && self.runtime == env.scripts.generation()
             && self.files.iter().all(|record| {
                 prepared
                     .seen(&record.file)
@@ -123,7 +149,7 @@ struct LineRead {
 }
 
 /// The list, then the line's index, text and module.
-type Visit<'a> = dyn FnMut(&'static str, usize, &str, Option<&str>, LineRead) + 'a;
+type Visit<'a> = dyn FnMut(&'static str, usize, &Arc<str>, Option<&Arc<str>>, LineRead) + 'a;
 
 fn items<T>(read: &Items<T>, view: Option<LineView>) -> LineRead {
     LineRead {
@@ -161,7 +187,7 @@ fn each<T>(
             key,
             line.index,
             &line.text,
-            line.origin.as_deref(),
+            line.origin.as_ref(),
             read(&line.read, line.origin.as_ref()),
         );
     }
@@ -181,7 +207,6 @@ pub(crate) struct CompiledSection {
 impl Config {
     fn from_limits(def: &MitmDef, limits: Limits) -> Config {
         Config {
-            enable: def.enable,
             decrypt_tls: def.decrypt_tls.unwrap_or(true),
             ca_fingerprint: normalize_fingerprint(&def.ca_fingerprint),
             hosts: HostList::default(),
@@ -208,7 +233,6 @@ impl Config {
         newly_compiled: &mut NewPrograms,
         visit: &mut Visit<'_>,
     ) -> Resources {
-        let runtime = env.scripts.generation();
         each("hostname", &def.hostname, visit, |read, _| {
             read_hosts(&mut self.hosts, read)
         });
@@ -233,14 +257,14 @@ impl Config {
             "client-source-address",
             &def.client_source_address,
             visit,
-            |read, _| {
-                let entries = self.sources.add(&read.items);
-                let view =
-                    (!entries.is_empty()).then_some(LineView::Sources(SourcesView { entries }));
-                items(read, view)
-            },
+            |read, _| items(read, sources_view(read)),
         );
-        let mut files = self.add_rules(def, prepared, visit);
+        self.sources = SourceList::new(
+            def.client_source_address
+                .iter()
+                .flat_map(|line| &line.read.items),
+        );
+        let mut files = self.add_rules(def, prepared, &env.regexes, visit);
         files.extend(self.add_scripts(
             &def.script,
             env,
@@ -251,7 +275,6 @@ impl Config {
         ));
         Resources {
             dir: env.resources.path().to_path_buf(),
-            runtime,
             files,
         }
     }
@@ -260,35 +283,44 @@ impl Config {
         &mut self,
         def: &MitmDef,
         prepared: &PreparedResources,
+        regexes: &Arc<Regexes>,
         visit: &mut Visit<'_>,
     ) -> Vec<FileRecord> {
         let rules = &mut self.rules;
-        let mut files = Vec::new();
+        let mut files = UsedFiles::default();
         each("url-rewrite", &def.url_rewrite, visit, |read, module| {
-            compiled(read, compile_url_rewrite, |mut rule| {
-                rule.module = module.cloned();
-                let view = rule.view();
-                rules.url_rewrites.push(rule);
-                view
-            })
+            compiled(
+                read,
+                |def| compile_url_rewrite(def, regexes),
+                |mut rule| {
+                    rule.module = module.cloned();
+                    let view = rule.view();
+                    rules.url_rewrites.push(rule);
+                    view
+                },
+            )
         });
         each(
             "header-rewrite",
             &def.header_rewrite,
             visit,
             |read, module| {
-                compiled(read, compile_header_rewrite, |mut rule| {
-                    rule.module = module.cloned();
-                    let view = rule.view();
-                    rules.header_rewrites.push(rule);
-                    view
-                })
+                compiled(
+                    read,
+                    |def| compile_header_rewrite(def, regexes),
+                    |mut rule| {
+                        rule.module = module.cloned();
+                        let view = rule.view();
+                        rules.header_rewrites.push(rule);
+                        view
+                    },
+                )
             },
         );
         each("body-rewrite", &def.body_rewrite, visit, |read, module| {
             compiled(
                 read,
-                |def| compile_body_rewrite(def, prepared, &mut files),
+                |def| compile_body_rewrite(def, prepared, &mut files, regexes),
                 |mut rule| {
                     rule.module = module.cloned();
                     let view = rule.view();
@@ -300,7 +332,7 @@ impl Config {
         each("map-local", &def.map_local, visit, |read, module| {
             compiled(
                 read,
-                |def| compile_map_local(def, prepared, &mut files),
+                |def| compile_map_local(def, prepared, &mut files, regexes),
                 |(mut rule, view)| {
                     rule.module = module.cloned();
                     rules.map_locals.push(rule);
@@ -315,7 +347,7 @@ impl Config {
             |read, module| {
                 compiled(
                     read,
-                    |def| compile_map_local(def, prepared, &mut files),
+                    |def| compile_map_local(def, prepared, &mut files, regexes),
                     |(mut rule, view)| {
                         rule.module = module.cloned();
                         rules.request_mocks.push(rule);
@@ -324,7 +356,7 @@ impl Config {
                 )
             },
         );
-        files
+        files.records
     }
 
     /// Checks every line before compiling any file, so that the files of the lines that pass
@@ -341,7 +373,7 @@ impl Config {
         let checked: Vec<_> = lines
             .iter()
             .map(|line| match &line.read {
-                Read::Ok(def) => CheckedScript::new(def).map_err(|err| (err, false)),
+                Read::Ok(def) => CheckedScript::new(def, &env.regexes).map_err(|err| (err, false)),
                 Read::Err(err) => Err((err.clone(), true)),
             })
             .collect();
@@ -385,7 +417,7 @@ impl Config {
                 "script",
                 line.index,
                 &line.text,
-                line.origin.as_deref(),
+                line.origin.as_ref(),
                 line_read,
             );
         }
@@ -396,20 +428,10 @@ impl Config {
     pub fn same(&self, other: &Config) -> bool {
         self.def.reads_the_same(&other.def) && self.resources == other.resources
     }
-
-    pub fn script_names(&self) -> Vec<&str> {
-        self.rules
-            .scripts
-            .iter()
-            .map(|script| script.name.as_str())
-            .collect()
-    }
 }
 
-/// Single candidate preparation object carrying resolved limits, single-read resources, compiled
-/// section artifacts, and validation diagnostics. Both `validate` and `apply` consume from this
-/// same object so their limit resolution, resource reads, and QuickJS compile slot limits cannot
-/// diverge.
+/// A section compiled from one read of its resources, and what checking it reports. An apply
+/// brings the limits it resolved with the rest of the profile; `validate` resolves its own.
 pub(crate) struct PreparedCandidate {
     pub(crate) compiled: CompiledSection,
     pub(crate) validation: Validation,
@@ -421,15 +443,28 @@ impl PreparedCandidate {
         env: &ParseEnv,
         inline_files: &std::collections::HashMap<String, Vec<u8>>,
     ) -> Self {
-        let resolved = crate::limits::resolve_limits(def.limits);
+        let (resolved, lowered) = resolve_limits(def.limits, env.ceilings.as_ref()).map_or_else(
+            |err| (Err(err), Vec::new()),
+            |(limits, lowered)| (Ok(limits), lowered),
+        );
         let pins = crate::rules::Pins::default();
         let prepared = PreparedResources::read(&def, &env.resources, inline_files, &pins);
-        Self::prepare_with_resolved(def, resolved, env, &prepared)
+        let mut candidate = Self::prepare_with_resolved(def, resolved, env, &prepared);
+        if !lowered.is_empty() {
+            let issue = |limit: Lowered| Issue {
+                index: 0,
+                kind: MitmIssueKind::Unsupported,
+                message: format!("{}: {limit}", limit.field),
+            };
+            let listed = candidate.validation.issues.entry("limits".to_string());
+            listed.or_default().extend(lowered.into_iter().map(issue));
+        }
+        candidate
     }
 
     pub(crate) fn prepare_with_resolved(
         def: MitmDef,
-        resolved: Result<Limits, crate::limits::LimitError>,
+        resolved: Result<Limits, LimitError>,
         env: &ParseEnv,
         prepared: &PreparedResources,
     ) -> Self {
@@ -458,7 +493,7 @@ impl PreparedCandidate {
             config.limits.script_concurrency,
         );
         let mut errors = Vec::new();
-        let mut newly_compiled = Vec::new();
+        let mut newly_compiled = NewPrograms::new();
         let resources = Arc::new(config.add_lines(
             &def,
             env,
@@ -468,18 +503,13 @@ impl PreparedCandidate {
             &mut |key, index, text, origin, read| {
                 let wire_index = u32::try_from(index).unwrap_or(u32::MAX);
                 if let Some(err) = read.error {
-                    let quoted = quote(text);
                     errors.push(LineIssue {
                         error: SectionError {
-                            text: match origin {
-                                Some(module) => {
-                                    format!("module {module} line {index}: {key} {quoted}: {err}")
-                                }
-                                None => format!("{key}[{index}] {quoted}: {err}"),
-                            },
-                            message: err.message.clone(),
-                            module: origin.map(Arc::from),
+                            list: key,
                             line: index,
+                            module: origin.cloned(),
+                            text: text.clone(),
+                            error: err.clone(),
                         },
                         unread: read.unread,
                     });
@@ -489,7 +519,7 @@ impl PreparedCandidate {
                         .or_default()
                         .push(Issue {
                             index: wire_index,
-                            kind: crate::view::issue_kind(err.kind),
+                            kind: err.kind,
                             message: err.message,
                         });
                 }
@@ -559,6 +589,8 @@ mod tests {
         let env = ParseEnv {
             resources: ResourceDir::from_dir(home.path().join("resources")),
             scripts: Arc::new(ScriptHost::default()),
+            ceilings: None,
+            regexes: Arc::default(),
         };
         (home, env)
     }
@@ -601,8 +633,7 @@ mod tests {
         let candidate =
             PreparedCandidate::prepare(MitmDef::read(&raw), env, &std::collections::HashMap::new());
         if let Some(issues) = candidate.validation.issues.get("limits") {
-            let mut config = Config::from_limits(&MitmDef::default(), Limits::defaults());
-            config.enable = false;
+            let config = Config::from_limits(&MitmDef::default(), Limits::defaults());
             return (
                 config,
                 issues.iter().map(|issue| issue.message.clone()).collect(),
@@ -632,7 +663,7 @@ mod tests {
         };
         let (mut expected, _) = HostList::parse(&raw.hostname);
         for line in &raw.hostname_disabled {
-            expected.remove(&HostList::parse(std::slice::from_ref(line)).0);
+            expected.remove_entries(&concord_config::mitm::parse_host_line(line).0);
         }
         let (config, errors) = parse_candidate(raw, &env);
         assert_eq!(config.hosts, expected);
@@ -677,16 +708,10 @@ mod tests {
         assert_eq!(errors.len(), 2, "{errors:?}");
     }
 
-    #[test]
-    fn module_errors_name_their_source_lines_and_missing_files() {
+    fn module_section(text: &str) -> MitmDef {
         use concord_config::mitm::module::{Environment, ModuleInput, read_module};
 
-        let (_home, env) = env();
-        let text = r#"[Map Local]
-^https://a\.test/ data-type=file data="https://alice:secret@cdn.test:8443/private?key=value#fragment"
-# same host, different file
-^https://a\.test/ data-type=file data="https://cdn.test:8443/other""#;
-        let mut def = read_module(
+        read_module(
             text,
             &ModuleInput {
                 arguments: &BTreeMap::new(),
@@ -694,13 +719,39 @@ mod tests {
                 environment: &Environment {
                     system: String::new(),
                     language: String::new(),
+                    system_version: String::new(),
                 },
+                limit: concord_config::mitm::module::ModuleLimit::default(),
             },
         )
-        .section(text);
+        .unwrap()
+        .section(text)
+    }
+
+    #[test]
+    fn the_errors_of_one_line_share_the_start_of_it() {
+        let (_home, env) = env();
+        let items = vec![r#""( - reject""#; 5_000].join(",");
+        let def = module_section(&format!("http: {{url-rewrite: [{items}]}}\n"));
+        let candidate = PreparedCandidate::prepare(def, &env, &std::collections::HashMap::new());
+        let errors: Vec<_> = candidate.compiled.applied.section_errors().collect();
+        assert_eq!(errors.len(), 5_000);
+        let first = &errors[0].text;
+        assert_eq!(first.chars().count(), 201);
+        assert!(errors.iter().all(|error| Arc::ptr_eq(&error.text, first)));
+    }
+
+    #[test]
+    fn module_errors_name_their_source_lines_and_missing_files() {
+        let (_home, env) = env();
+        let text = r#"[Map Local]
+^https://a\.test/ data-type=file data="https://alice:secret@cdn.test:8443/private?key=value#fragment"
+# same host, different file
+^https://a\.test/ data-type=file data="https://cdn.test:8443/other""#;
+        let mut def = module_section(text);
         def.mark_origin(&"Sample".into());
         let candidate = PreparedCandidate::prepare(def, &env, &std::collections::HashMap::new());
-        let errors = candidate.compiled.applied.section_errors();
+        let errors: Vec<_> = candidate.compiled.applied.section_errors().collect();
         assert_eq!(errors.len(), 2, "{errors:?}");
         let files = [
             "https://alice:secret@cdn.test:8443/private?key=value#fragment",
@@ -710,20 +761,47 @@ mod tests {
             assert_eq!(error.line, number);
             assert!(
                 error
-                    .text
+                    .to_string()
                     .starts_with(&format!("module Sample line {number}: map-local")),
                 "{error:?}"
             );
             assert_eq!(
-                error.message,
+                error.error.message,
                 format!(r#"data "{file}" has not been downloaded"#)
             );
-            assert!(error.text.contains(&error.message), "{error:?}");
+            assert!(
+                error.to_string().contains(&error.error.message),
+                "{error:?}"
+            );
         }
         assert_eq!(
             candidate.validation.issues["map-local"][0].message,
-            errors[0].message
+            errors[0].error.message
         );
+    }
+
+    #[test]
+    fn the_first_error_told_of_a_module_line_quotes_it() {
+        let (_home, env) = env();
+        let raw = RawConfig {
+            enable: true,
+            url_rewrite: lines(&["broken"]),
+            map_local: lines(&["^x data=missing.json", "^y data=missing.json"]),
+            ..RawConfig::default()
+        };
+        let mut def = MitmDef::read(&raw);
+        def.mark_origin(&"Sample".into());
+        for line in &mut def.map_local {
+            line.index = 0;
+        }
+        let candidate = PreparedCandidate::prepare(def, &env, &std::collections::HashMap::new());
+        let shown = candidate.compiled.applied.errors(false);
+        assert_eq!(shown.len(), 2, "{shown:?}");
+        assert!(shown[0].contains("map-local \"^x"), "{shown:?}");
+        assert!(!shown[1].contains("^y"), "{shown:?}");
+        let all = candidate.compiled.applied.errors(true);
+        assert_eq!(all.len(), 3, "{all:?}");
+        assert!(all[0].contains("url-rewrite \"broken\""), "{all:?}");
     }
 
     #[test]
@@ -841,7 +919,7 @@ mod tests {
         .unwrap();
         let (config, errors) = parse_candidate(raw, &env);
         assert_eq!(errors.len(), 1, "{errors:?}");
-        assert!(config.enable && config.auto_quic_block);
+        assert!(config.auto_quic_block);
         assert!(config.hosts.matches("x.a.test", 443) && !config.hosts.matches("skip.a.test", 443));
 
         let raw: RawConfig = serde_json::from_value(serde_json::json!({

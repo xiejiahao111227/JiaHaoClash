@@ -1,3 +1,4 @@
+use crate::bbr::CaState;
 use crate::buffer::ChunkPool;
 use crate::cc::CLOCK_GRANULARITY;
 use crate::seq::Seq;
@@ -5,20 +6,12 @@ use crate::stream::SharedState;
 use crate::wire::{FLAG_FIN, TcpSegment};
 
 use super::rate::Acked;
-use super::{AckOutcome, ORPHAN_TIMEOUT, Phase, Sent, State, TIME_WAIT, Tcb, Wakes};
+use super::{AckOutcome, ORPHAN_TIMEOUT, Sent, State, TIME_WAIT, Tcb, Wakes};
 
 const REO_PERSIST: u32 = 16;
 const MAX_REO_MULT: u32 = 255;
 
 impl Tcb {
-    /// Whether `ack` acknowledges data never sent; such a segment is dropped whole after an ACK
-    /// (RFC 793 p.72), and must not reach the socket inline either.
-    pub fn acks_unsent(&self, ack: u32) -> bool {
-        // Both offsets from SND.UNA, as sing-tun counts them (`stack_go_tcp_ack.go:100-102`).
-        let offset = |seq: u32| seq.wrapping_sub(self.snd_una.0) as i32;
-        offset(ack) > offset(self.snd_nxt.0)
-    }
-
     fn update_window(&mut self, seq: Seq, ack: Seq, window: u32) -> bool {
         // The window counts from SEG.ACK, so an ACK that moves SND.UNA always brings its
         // window, even on a retransmission whose sequence is behind SND.WL1.
@@ -37,20 +30,18 @@ impl Tcb {
         changed
     }
 
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "input's arguments plus receive payload fact"
-    )]
     pub(super) fn process_ack(
         &mut self,
         seg: &TcpSegment<'_>,
-        payload: super::RecvPayload<'_>,
         now: u64,
         state: &mut SharedState,
         pool: &ChunkPool,
         wakes: &mut Wakes,
     ) -> AckOutcome {
-        if self.acks_unsent(seg.ack) {
+        // An ACK of data never sent drops the segment whole after an ACK (RFC 793 p.72). Both
+        // offsets from SND.UNA, as sing-tun counts them (`stack_go_tcp_ack.go:100-102`).
+        let offset = |seq: u32| seq.wrapping_sub(self.snd_una.0) as i32;
+        if offset(seg.ack) > offset(self.snd_nxt.0) {
             self.ack_now = true;
             return AckOutcome::DropSegment;
         }
@@ -101,7 +92,7 @@ impl Tcb {
             self.backoff = 0;
             self.retries = 0;
             self.dupacks = 0;
-        } else if payload.is_empty()
+        } else if seg.payload.is_empty()
             && !window_changed
             && self.snd_una != self.snd_nxt
             && !seg.has(FLAG_FIN)
@@ -115,26 +106,26 @@ impl Tcb {
             && ack.ge(probe.end)
         {
             self.probe = None;
-            if probe.retrans && !dsack && self.phase == Phase::Open {
+            if probe.retrans && !dsack && self.phase == CaState::Open {
                 self.cc.on_probe_loss();
             }
         }
         self.detect_losses(now, advanced);
-        if self.phase == Phase::Open && self.lost_bytes > 0 {
+        if self.phase == CaState::Open && self.lost_bytes > 0 {
             self.enter_recovery(prior_inflight);
         }
         match self.phase {
-            Phase::Recovery | Phase::Loss if self.snd_una.ge(self.recover) => {
-                if self.phase == Phase::Recovery {
+            CaState::Recovery | CaState::Loss if self.snd_una.ge(self.recover) => {
+                if self.phase == CaState::Recovery {
                     self.cc.end_recovery();
                     self.rack.reo_persist = self.rack.reo_persist.saturating_sub(1);
                     if self.rack.reo_persist == 0 {
                         self.rack.reo_mult = 1;
                     }
                 }
-                self.phase = Phase::Open;
+                self.phase = CaState::Open;
             }
-            Phase::Recovery => self.prr_update(delivered),
+            CaState::Recovery => self.prr_update(delivered),
             _ => {}
         }
         self.on_delivery(delivered, prior_inflight, &acked, now);
@@ -183,7 +174,7 @@ impl Tcb {
 
     fn on_delivery(&mut self, delivered: u32, prior_inflight: u32, acked: &Acked, now: u64) {
         if !self.cc.paced() {
-            if self.phase != Phase::Recovery && delivered > 0 && self.cwnd_limited() {
+            if self.phase != CaState::Recovery && delivered > 0 && self.cwnd_limited() {
                 self.cc.on_ack(delivered, now, self.rtt.smoothed());
             }
             return;
@@ -347,7 +338,7 @@ impl Tcb {
     fn reo_wnd(&self) -> u64 {
         if !self.rack.reordering {
             let sacked_segments = self.sacked_bytes / self.mss.max(1);
-            if self.phase != Phase::Open || sacked_segments >= 3 {
+            if self.phase != CaState::Open || sacked_segments >= 3 {
                 return 0;
             }
         }
@@ -382,9 +373,9 @@ impl Tcb {
 
     fn detect_losses(&mut self, now: u64, advanced: bool) {
         if !self.sack_ok {
-            let third_dupack = self.dupacks == 3 && self.phase == Phase::Open;
+            let third_dupack = self.dupacks == 3 && self.phase == CaState::Open;
             let partial_ack =
-                advanced && self.phase == Phase::Recovery && self.snd_una.lt(self.recover);
+                advanced && self.phase == CaState::Recovery && self.snd_una.lt(self.recover);
             if third_dupack || partial_ack {
                 self.mark_lost_at(0);
             }
@@ -396,7 +387,7 @@ impl Tcb {
     pub(super) fn rack_detect(&mut self, now: u64) {
         self.reorder_at = None;
         if !self.rack.valid
-            || (self.sacked_bytes == 0 && self.phase == Phase::Open && self.retrans_bytes == 0)
+            || (self.sacked_bytes == 0 && self.phase == CaState::Open && self.retrans_bytes == 0)
         {
             return;
         }
@@ -429,7 +420,7 @@ impl Tcb {
     }
 
     pub(super) fn enter_recovery(&mut self, prior_inflight: u32) {
-        self.phase = Phase::Recovery;
+        self.phase = CaState::Recovery;
         self.recover = self.snd_nxt;
         self.recover_fs = prior_inflight.max(self.mss);
         self.prr_delivered = 0;

@@ -12,7 +12,7 @@ use tokio::io::AsyncReadExt;
 
 mod steps;
 mod verify;
-use steps::{ClientAuthOutcome, ClientHelloAuth, Handshake, Hello, HelloMode, JlsFallback};
+use steps::{ClientAuthOutcome, ClientHelloAuth, Handshake, Hello, HelloMode};
 
 use super::auth::{AUTH_KEY_LEN, AuthPayload, SessionIdAuth};
 use super::cert::{hmac_matches, parse_ed25519_cert};
@@ -29,7 +29,6 @@ use crate::tls13::schedule::{
 };
 #[cfg(test)]
 use crate::tls13::share::MLKEM768_CIPHERTEXT_LEN;
-use crate::tls13::stream::Tls13Stream;
 use crate::tls13::wire::{
     Cursor, EXT_ALPN, EXT_EARLY_DATA, EXT_KEY_SHARE, EXT_SERVER_NAME, EXT_SUPPORTED_VERSIONS,
     Extensions, HS_CERTIFICATE, HS_CERTIFICATE_VERIFY, HS_ENCRYPTED_EXTENSIONS, HS_FINISHED,
@@ -80,7 +79,7 @@ enum ClientAuth {
 pub(crate) struct RealityClient {
     auth: ClientAuth,
     core: HandshakeCore,
-    browser: spider::Browser,
+    browser: Option<spider::Browser>,
 }
 
 pub(crate) struct DecoyClient {
@@ -322,19 +321,11 @@ fn decompress_certificate(spec: &FingerprintSpec, body: &[u8]) -> io::Result<Vec
     Ok(out)
 }
 
-fn browser_for(spec: &'static FingerprintSpec, tasks: &Option<Tasks>) -> spider::Browser {
-    let user_agent = match spec.name {
-        "firefox" | "firefox120" => "Firefox",
-        "safari" | "safari16" => "Safari",
-        "ios" => "iOS",
-        "edge" => "Edge",
-        "qq" => "QQBrowser",
-        _ => "Chrome",
-    };
-    spider::Browser {
-        user_agent,
-        tasks: tasks.clone(),
-    }
+fn browser_for(spec: &FingerprintSpec, tasks: &Option<Tasks>) -> Option<spider::Browser> {
+    Some(spider::Browser {
+        user_agent: spec.user_agent?,
+        tasks: tasks.clone()?,
+    })
 }
 
 impl HandshakeCore {
@@ -344,7 +335,6 @@ impl HandshakeCore {
         policy: Arc<CertPolicy>,
     ) -> Result<Self, TlsError> {
         let resolved = fingerprint
-            .filter(|fp| *fp != ClientFingerprint::None)
             .unwrap_or(ClientFingerprint::Chrome)
             .resolve_random();
         let spec = match resolved.spec().and_then(Tls13Fingerprint::new) {
@@ -382,11 +372,7 @@ impl HandshakeCore {
                         self.verify_signature(flight)?;
                         return Ok(ClientAuthOutcome::Authenticated);
                     }
-                    if std::ptr::eq(self.spec.spec(), &crate::jls::NATIVE) {
-                        ClientAuthOutcome::JlsFallback(JlsFallback::Native)
-                    } else {
-                        ClientAuthOutcome::JlsFallback(JlsFallback::Browser)
-                    }
+                    ClientAuthOutcome::JlsFallback
                 }
                 ClientHelloAuth::Reality { auth_key } => {
                     if let Some(cert) = flight
@@ -480,12 +466,13 @@ impl RealityClient {
     pub(crate) fn new(
         options: RealityOptions,
         fingerprint: Option<ClientFingerprint>,
-        alpn: Vec<String>,
         trust: Arc<TrustStore>,
         tasks: &Option<Tasks>,
     ) -> Result<Self, TlsError> {
         let policy = Arc::new(CertPolicy::new(&TlsOptions::default(), trust)?);
-        let core = HandshakeCore::build(fingerprint, alpn, policy)?;
+        // mihomo's REALITY hello carries the uTLS preset's ALPN whatever the node or
+        // its network asks for.
+        let core = HandshakeCore::build(fingerprint, Vec::new(), policy)?;
         let browser = browser_for(core.spec.spec(), tasks);
         Ok(Self {
             auth: ClientAuth::Reality(options),
@@ -542,7 +529,7 @@ impl RealityClient {
         &self,
         io: BoxStream,
         name: &ServerName<'static>,
-    ) -> io::Result<Tls13Stream> {
+    ) -> io::Result<RecordStream> {
         let run = self.connect_tls13(io, name);
         match &self.auth {
             ClientAuth::Jls(_) => tokio::time::timeout(crate::jls::HANDSHAKE_TIMEOUT, run)
@@ -557,14 +544,13 @@ impl RealityClient {
         &self,
         io: BoxStream,
         name: &ServerName<'static>,
-    ) -> io::Result<Tls13Stream> {
+    ) -> io::Result<RecordStream> {
         let hello = self.hello(name, self.core.policy.now().as_secs())?;
         let Handshake {
             io,
             name,
             suite,
             hash,
-            group,
             secrets,
             transcript,
             alpn,
@@ -574,24 +560,23 @@ impl RealityClient {
         let (client_secret, server_secret) =
             application_secrets(hash, &secrets.master, &transcript);
         let keys = crate::ciphers::tls13_keys(suite, client_secret, server_secret, 0, 0)?;
-        let stream = Tls13Stream::new(
-            RecordStream::new(io, keys, alpn, Vec::new(), Vec::new()),
-            group,
-        );
+        let stream = RecordStream::new(io, keys, alpn, Vec::new(), Vec::new());
         match outcome {
             ClientAuthOutcome::Authenticated => Ok(stream),
-            ClientAuthOutcome::JlsFallback(action) => {
-                if action == JlsFallback::Browser {
-                    self.browser.jls_fallback(stream, name).await;
+            ClientAuthOutcome::JlsFallback => {
+                if let Some(browser) = &self.browser {
+                    browser.jls_fallback(stream, name).await;
                 }
                 Err(invalid_data("jls authentication failed"))
             }
             ClientAuthOutcome::RealityFallback => {
-                let sni = match name {
-                    ServerName::DnsName(dns) => dns.as_ref().to_owned(),
-                    _ => String::new(),
-                };
-                self.browser.spawn(stream, sni);
+                if let Some(browser) = &self.browser {
+                    let sni = match name {
+                        ServerName::DnsName(dns) => dns.as_ref().to_owned(),
+                        _ => String::new(),
+                    };
+                    browser.spawn(stream, sni);
+                }
                 Err(invalid_data("REALITY authentication failed"))
             }
         }
@@ -1162,7 +1147,6 @@ mod tests {
                     support_x25519mlkem768: false,
                 },
                 Some(fingerprint),
-                Vec::new(),
                 trust.clone(),
                 &None,
             )
@@ -1176,8 +1160,9 @@ mod tests {
                 ..Default::default()
             };
             let decoy = DecoyClient::new(&options, trust.clone(), HybridShare::Enabled).unwrap();
-            assert_eq!(reality.core.spec.spec().name, "chrome");
-            assert_eq!(decoy.core.spec.spec().name, "chrome");
+            let chrome = ClientFingerprint::Chrome.spec().unwrap();
+            assert!(std::ptr::eq(reality.core.spec.spec(), chrome));
+            assert!(std::ptr::eq(decoy.core.spec.spec(), chrome));
             let reality_hello = reality.hello(&name, 0).unwrap();
             let decoy_hello = decoy
                 .core
@@ -1194,14 +1179,7 @@ mod tests {
                     hello.message(),
                 )
                 .unwrap();
-                assert_eq!(
-                    view.cipher_suites.len(),
-                    2 * ClientFingerprint::Chrome
-                        .spec()
-                        .unwrap()
-                        .cipher_suites
-                        .len()
-                );
+                assert_eq!(view.cipher_suites.len(), 2 * chrome.cipher_suites.len());
             }
             assert!(matches!(
                 RealityClient::jls(&options, trust),

@@ -7,7 +7,6 @@ import android.content.Intent
 import android.os.Build
 import android.os.PowerManager
 import androidx.core.app.NotificationCompat
-import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.getSystemService
 import com.follow.clash.common.Components
 import com.follow.clash.common.GlobalState
@@ -28,55 +27,28 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.launch
-import java.util.Locale
 
 private data class ExtendedNotificationParams(
     val title: String,
     val stopText: String,
     val showStopAction: Boolean,
-    val liveUpdates: Boolean,
-    val exitCountryCode: String,
-    val exitIp: String,
-    val exitNodeName: String,
     val contentText: String,
+    val isPaused: Boolean,
+    val resumeText: String?,
 )
 
 private fun NotificationParams.extended(speedText: String) = ExtendedNotificationParams(
-    title,
-    stopText,
-    showStopAction,
-    liveUpdates,
-    exitCountryCode,
-    exitIp,
-    exitNodeName,
-    speedText,
+    title = pause?.title ?: title,
+    stopText = stopText,
+    showStopAction = showStopAction,
+    contentText = pause?.text ?: speedText,
+    isPaused = pause != null,
+    resumeText = pause?.resumeText,
 )
-
-private fun countryFlag(code: String): String =
-    String(Character.toChars(0x1F1E6 + (code[0] - 'A'))) +
-        String(Character.toChars(0x1F1E6 + (code[1] - 'A')))
-
-private fun ExtendedNotificationParams.regionLabel(): String {
-    val code = exitCountryCode.trim().uppercase(Locale.ROOT)
-    if (code.length != 2 || code.any { it !in 'A'..'Z' }) return ""
-    return "${countryFlag(code)} $code"
-}
-
-internal data class IslandTexts(val content: String, val critical: String)
-
-internal fun islandTexts(node: String, region: String, speed: String): IslandTexts {
-    val nodeLabel = node.trim()
-    val content = listOfNotNull(
-        nodeLabel.takeIf { it.isNotEmpty() },
-        region.takeIf { it.isNotEmpty() },
-        speed,
-    ).joinToString(" · ")
-    val critical = nodeLabel.ifEmpty { region }.ifEmpty { speed }
-    return IslandTexts(content = content, critical = critical)
-}
 
 @OptIn(ExperimentalCoroutinesApi::class)
 internal class NotificationModule(
@@ -102,9 +74,9 @@ internal class NotificationModule(
             }.collectLatest { screenOn ->
                 if (!screenOn) return@collectLatest
                 val params = ServiceConfig.notificationParams
-                params.map { it.onlyStatisticsProxy }
+                params.map { current -> current.onlyStatisticsProxy.takeIf { current.pause == null } }
                     .distinctUntilChanged()
-                    .flatMapLatest(::speedTexts)
+                    .flatMapLatest { of -> of?.let(::speedTexts) ?: flowOf(idleSpeedText) }
                     .combine(params) { speedText, current -> current.extended(speedText) }
                     .distinctUntilChanged()
                     .collect(::update)
@@ -122,8 +94,7 @@ internal class NotificationModule(
             service,
             GlobalState.NOTIFICATION_CHANNEL,
         ).apply {
-            setSmallIcon(R.drawable.ic_service)
-            setContentTitle(service.getString(com.follow.clash.common.R.string.app_name))
+            setContentTitle("FlClash")
             setContentIntent(intent.toPendingIntent)
             setPriority(NotificationCompat.PRIORITY_LOW)
             setCategory(NotificationCompat.CATEGORY_SERVICE)
@@ -136,65 +107,26 @@ internal class NotificationModule(
         }
     }
 
+    private val resumeIntent by lazy { QuickAction.RESUME.quickIntent.toPendingIntent }
     private val stopIntent by lazy { QuickAction.STOP.quickIntent.toPendingIntent }
-    private val liveUpdateStartedAt = System.currentTimeMillis()
-
-    private fun canPostPromotedNotifications(): Boolean =
-        Build.VERSION.SDK_INT >= 36 && runCatching {
-            NotificationManagerCompat.from(service).canPostPromotedNotifications()
-        }.getOrDefault(false)
 
     private fun update(params: ExtendedNotificationParams) {
-        val promoted = params.liveUpdates && canPostPromotedNotifications()
-        val region = params.regionLabel()
-        val island = islandTexts(
-            node = params.exitNodeName,
-            region = region,
-            speed = params.contentText,
-        )
-        val appName = service.getString(com.follow.clash.common.R.string.app_name)
-        val detail = listOfNotNull(
-            appName,
-            params.exitIp.trim().takeIf { it.isNotEmpty() },
-        ).joinToString(" · ")
         service.startForeground(
             with(notificationBuilder) {
+                setSmallIcon(if (params.isPaused) R.drawable.ic_paused else R.drawable.ic_service)
                 setContentTitle(params.title)
                 setContentText(params.contentText)
                 clearActions()
+                params.resumeText?.let { addAction(0, it, resumeIntent) }
                 if (params.showStopAction) {
                     addAction(0, params.stopText, stopIntent)
-                }
-                if (promoted) {
-                    setWhen(liveUpdateStartedAt)
-                    setUsesChronometer(true)
-                    setContentText(island.content)
-                    setSubText(detail)
-                    setShortCriticalText(island.critical)
-                    setStyle(
-                        NotificationCompat.ProgressStyle()
-                            .setProgressIndeterminate(true)
-                            .setStyledByProgress(true),
-                    )
-                    setRequestPromotedOngoing(true)
-                } else {
-                    setUsesChronometer(false)
-                    setSubText(null)
-                    setRequestPromotedOngoing(false)
-                    setStyle(null)
-                    setShortCriticalText("")
                 }
                 build()
             },
         )
     }
 
-    @Suppress("DEPRECATION")
     override fun stop() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-            service.stopForeground(STOP_FOREGROUND_REMOVE)
-        } else {
-            service.stopForeground(true)
-        }
+        service.stopForeground(STOP_FOREGROUND_REMOVE)
     }
 }

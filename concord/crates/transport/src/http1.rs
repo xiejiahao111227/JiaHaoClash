@@ -2,6 +2,8 @@ use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll, ready};
 
+use concord_common::escape::push_escaped;
+use concord_common::http_text::{self, canonical_header};
 use tokio::io::{AsyncRead, ReadBuf};
 
 const MAX_HEAD: usize = 10 << 20;
@@ -87,20 +89,6 @@ pub(crate) fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
 }
 
-pub(crate) fn canonical_key(key: &str) -> String {
-    let mut out = String::with_capacity(key.len());
-    let mut upper = true;
-    for ch in key.chars() {
-        if upper {
-            out.push(ch.to_ascii_uppercase());
-        } else {
-            out.push(ch.to_ascii_lowercase());
-        }
-        upper = ch == '-';
-    }
-    out
-}
-
 /// Headers as `net/http` writes them: canonical keys, sorted, values of one key
 /// in insertion order.
 #[derive(Clone, Debug, Default)]
@@ -110,7 +98,8 @@ pub(crate) struct HeaderMap {
 
 impl HeaderMap {
     pub fn add(&mut self, key: &str, value: &str) {
-        self.entries.push((canonical_key(key), value.to_string()));
+        self.entries
+            .push((canonical_header(key), value.to_string()));
     }
 
     pub fn set(&mut self, key: &str, value: &str) {
@@ -158,6 +147,46 @@ impl HeaderMap {
             out.extend_from_slice(b"\r\n");
         }
     }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Framing {
+    None,
+    Length(usize),
+    Chunked,
+}
+
+/// A request head as `net/http` writes it. `headers` may name the user agent; its `Host` and
+/// framing keys are left out.
+pub(crate) fn write_request_head(
+    out: &mut Vec<u8>,
+    method: &str,
+    target: &str,
+    host: &str,
+    headers: &HeaderMap,
+    framing: Framing,
+) {
+    out.extend_from_slice(format!("{method} {target} HTTP/1.1\r\nHost: {host}\r\n").as_bytes());
+    let user_agent = headers.get("User-Agent").unwrap_or("Go-http-client/1.1");
+    if !user_agent.is_empty() {
+        out.extend_from_slice(format!("User-Agent: {}\r\n", user_agent.trim()).as_bytes());
+    }
+    match framing {
+        Framing::None => {}
+        Framing::Length(n) => out.extend_from_slice(format!("Content-Length: {n}\r\n").as_bytes()),
+        Framing::Chunked => out.extend_from_slice(b"Transfer-Encoding: chunked\r\n"),
+    }
+    headers.write_sorted(
+        out,
+        &[
+            "Host",
+            "User-Agent",
+            "Content-Length",
+            "Transfer-Encoding",
+            "Trailer",
+        ],
+    );
+    out.extend_from_slice(b"\r\n");
 }
 
 fn clean_value(value: &str) -> String {
@@ -221,7 +250,7 @@ pub(crate) type LineCheck = fn(index: usize, line: &[u8], next: Option<u8>) -> i
 
 /// Reads up to the blank line that ends an HTTP head and keeps whatever was read
 /// past it, so a stream can carry on from there.
-pub(crate) struct HeadReader {
+pub struct HeadReader {
     buf: Vec<u8>,
     scan: HeadScan,
     limit: usize,
@@ -235,7 +264,7 @@ impl Default for HeadReader {
 }
 
 impl HeadReader {
-    pub fn with_limit(limit: usize) -> Self {
+    pub(crate) fn with_limit(limit: usize) -> Self {
         HeadReader {
             buf: Vec::new(),
             scan: HeadScan::default(),
@@ -244,29 +273,30 @@ impl HeadReader {
         }
     }
 
-    pub fn with_initial(mut self, rest: Vec<u8>) -> Self {
+    pub(crate) fn with_initial(mut self, rest: Vec<u8>) -> Self {
         self.buf = rest;
         self
     }
 
-    pub fn with_line_check(mut self, check: LineCheck) -> Self {
+    pub(crate) fn with_line_check(mut self, check: LineCheck) -> Self {
         self.line_check = Some(check);
         self
     }
 
-    pub fn poll_head<S: AsyncRead + Unpin + ?Sized>(
+    pub(crate) fn poll_head<S: AsyncRead + Unpin + ?Sized>(
         &mut self,
         cx: &mut Context<'_>,
         io: &mut S,
     ) -> Poll<io::Result<Vec<u8>>> {
         loop {
-            if let Some(end) = self.scan.advance(&self.buf, self.line_check)? {
+            let within = self.buf.get(..self.limit).unwrap_or(&self.buf);
+            if let Some(end) = self.scan.advance(within, self.line_check)? {
                 let rest = self.buf.split_off(end);
                 let head = std::mem::replace(&mut self.buf, rest);
                 self.scan = HeadScan::default();
                 return Poll::Ready(Ok(head));
             }
-            if self.buf.len() > self.limit {
+            if self.buf.len() >= self.limit {
                 return Poll::Ready(Err(invalid("HTTP head too large")));
             }
             let mut chunk = [0u8; READ_CHUNK];
@@ -299,11 +329,12 @@ fn find_head_end(buf: &[u8]) -> Option<usize> {
 struct HeadScan {
     line_start: usize,
     line_index: usize,
+    scanned: usize,
 }
 
 impl HeadScan {
     fn advance(&mut self, buf: &[u8], check: Option<LineCheck>) -> io::Result<Option<usize>> {
-        let from = self.line_start;
+        let from = self.scanned;
         let Some(slice) = buf.get(from..) else {
             return Ok(None);
         };
@@ -321,55 +352,20 @@ impl HeadScan {
                 let next = buf.get(idx + 1).copied();
                 check(self.line_index, line, next)?;
                 if next.is_none() {
+                    self.scanned = idx;
                     return Ok(None);
                 }
             }
             self.line_index += 1;
             self.line_start = idx + 1;
         }
+        self.scanned = buf.len();
         Ok(None)
     }
 }
 
 pub(crate) fn percent_decode(input: &(impl AsRef<[u8]> + ?Sized)) -> io::Result<Vec<u8>> {
-    let bytes = input.as_ref();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut idx = 0;
-    while let Some(&byte) = bytes.get(idx) {
-        if byte == b'%' {
-            let hi = bytes.get(idx + 1).and_then(|b| hex_val(*b));
-            let lo = bytes.get(idx + 2).and_then(|b| hex_val(*b));
-            let (Some(hi), Some(lo)) = (hi, lo) else {
-                return Err(invalid("invalid URL escape"));
-            };
-            out.push((hi << 4) | lo);
-            idx += 3;
-        } else {
-            out.push(byte);
-            idx += 1;
-        }
-    }
-    Ok(out)
-}
-
-fn hex_val(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
-}
-
-fn push_escaped(out: &mut String, byte: u8) {
-    let digit = |n: u8| {
-        char::from_digit(u32::from(n), 16)
-            .unwrap_or('0')
-            .to_ascii_uppercase()
-    };
-    out.push('%');
-    out.push(digit(byte >> 4));
-    out.push(digit(byte & 15));
+    http_text::percent_decode(input.as_ref()).ok_or_else(|| invalid("invalid URL escape"))
 }
 
 /// Go's `url.URL.EscapedPath` for a path that carries no `RawPath`.
@@ -399,20 +395,6 @@ pub(crate) fn escape_path(path: &[u8]) -> String {
     out
 }
 
-pub(crate) fn query_escape(value: &[u8]) -> String {
-    let mut out = String::with_capacity(value.len());
-    for &byte in value {
-        match byte {
-            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(char::from(byte));
-            }
-            b' ' => out.push('+'),
-            _ => push_escaped(&mut out, byte),
-        }
-    }
-    out
-}
-
 pub(crate) fn query_unescape(value: &(impl AsRef<[u8]> + ?Sized)) -> io::Result<Vec<u8>> {
     let spaced: Vec<u8> = value
         .as_ref()
@@ -427,15 +409,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn canonical_keys_follow_mime_rules() {
-        assert_eq!(
-            canonical_key("sec-websocket-protocol"),
-            "Sec-Websocket-Protocol"
-        );
-        assert_eq!(canonical_key("USER-agent"), "User-Agent");
-    }
-
-    #[test]
     fn head_end_accepts_bare_newlines() {
         assert_eq!(
             find_head_end(b"HTTP/1.1 200 OK\r\nA: b\r\n\r\nrest"),
@@ -443,6 +416,49 @@ mod tests {
         );
         assert_eq!(find_head_end(b"HTTP/1.1 200 OK\nA: b\n\nrest"), Some(22));
         assert_eq!(find_head_end(b"HTTP/1.1 200 OK\r\nA: b\r\n"), None);
+    }
+
+    #[tokio::test]
+    async fn the_head_limit_holds_however_the_head_arrives() {
+        let head = b"GET / HTTP/1.1\r\n\r\n";
+        for cut in [1, head.len() - 2, head.len()] {
+            for (limit, fits) in [(head.len(), true), (head.len() - 1, false)] {
+                let (first, last) = head.split_at(cut);
+                let mut io = tokio::io::AsyncReadExt::chain(first, last);
+                let read = HeadReader::with_limit(limit).read_head(&mut io).await;
+                assert_eq!(read.is_ok(), fits, "{cut} of {limit}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_line_that_arrives_byte_by_byte_is_scanned_once() {
+        let mut scan = HeadScan::default();
+        let mut buf = Vec::new();
+        for _ in 0..MAX_HEAD {
+            buf.push(b'a');
+            assert_eq!(scan.advance(&buf, None).unwrap(), None);
+            // A second look at this byte would end the line here.
+            *buf.last_mut().unwrap() = b'\n';
+        }
+        assert_eq!((scan.line_index, scan.scanned), (0, MAX_HEAD));
+        buf.extend_from_slice(b"\r\n\r\n");
+        assert_eq!(scan.advance(&buf, None).unwrap(), Some(buf.len()));
+    }
+
+    #[test]
+    fn a_line_that_ends_a_read_is_judged_again_with_the_byte_that_follows() {
+        let unfolded: LineCheck = |_, _, next| match next {
+            Some(b' ') => Err(invalid("folded")),
+            _ => Ok(()),
+        };
+        let fed = |head: &[u8]| {
+            let mut scan = HeadScan::default();
+            let mut ends = (1..=head.len()).map(|end| scan.advance(&head[..end], Some(unfolded)));
+            ends.find(|end| !matches!(end, Ok(None)))
+        };
+        assert!(matches!(fed(b"A: b\r\nC: d\r\n\r\n"), Some(Ok(Some(14)))));
+        assert!(matches!(fed(b"A: b\r\n c\r\n\r\n"), Some(Err(_))));
     }
 
     #[test]
@@ -460,6 +476,5 @@ mod tests {
         let decoded = percent_decode("/a%20b/%E4%B8%AD").unwrap();
         assert_eq!(escape_path(&decoded), "/a%20b/%E4%B8%AD");
         assert!(percent_decode("/bad%zz").is_err());
-        assert_eq!(query_escape(b"a b&c"), "a+b%26c");
     }
 }

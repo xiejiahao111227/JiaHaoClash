@@ -66,7 +66,8 @@ impl Eq for NameRewrite {}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct OverrideDef {
-    pub expr: bool,
+    /// `override-expr` is set, which nothing here evaluates.
+    pub has_expressions: bool,
     pub tfo: Option<bool>,
     pub mptcp: Option<bool>,
     pub udp: Option<bool>,
@@ -138,6 +139,16 @@ pub enum RuleBehavior {
     Classical,
 }
 
+impl RuleBehavior {
+    pub fn name(self) -> &'static str {
+        match self {
+            RuleBehavior::Domain => "domain",
+            RuleBehavior::IpCidr => "ipcidr",
+            RuleBehavior::Classical => "classical",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RuleFormat {
     Yaml,
@@ -145,6 +156,17 @@ pub enum RuleFormat {
     Mrs,
     /// Surge's DOMAIN-SET, text in which `.example.com` covers `example.com` too; Concord's own.
     DomainSet,
+}
+
+impl RuleFormat {
+    pub fn name(self) -> &'static str {
+        match self {
+            RuleFormat::Yaml => "yaml",
+            RuleFormat::Text => "text",
+            RuleFormat::Mrs => "mrs",
+            RuleFormat::DomainSet => "domain-set",
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -164,8 +186,8 @@ pub struct RuleProviderDef {
     pub interval: u32,
     /// `payload` of a file or http provider: its rules until a load succeeds.
     pub fallback: Vec<String>,
-    /// Where mihomo finds the provider in `BundleMRS.7z` when its local file is missing; never read.
-    pub path_in_bundle: String,
+    /// A MITM module brought it, under a name made up for it.
+    pub from_module: bool,
     pub raw: Map,
 }
 
@@ -183,34 +205,30 @@ fn http_source(f: &mut Fields<'_>) -> Result<HttpSource> {
     })
 }
 
-fn opt_override(f: &mut Fields<'_>, key: &str) -> Result<Option<String>> {
-    f.opt_string(key)
-}
-
 fn parse_override(f: &mut Fields<'_>) -> Result<OverrideDef> {
     let Some(mut o) = f.sub("override")? else {
         return Ok(OverrideDef::default());
     };
     let mut def = OverrideDef {
-        expr: o.has("override-expr"),
+        has_expressions: o.has("override-expr"),
         tfo: o.opt_bool("tfo")?,
         mptcp: o.opt_bool("mptcp")?,
         udp: o.opt_bool("udp")?,
         udp_over_tcp: o.opt_bool("udp-over-tcp")?,
-        up: opt_override(&mut o, "up")?,
-        down: opt_override(&mut o, "down")?,
-        dialer_proxy: opt_override(&mut o, "dialer-proxy")?,
+        up: o.opt_string("up")?,
+        down: o.opt_string("down")?,
+        dialer_proxy: o.opt_string("dialer-proxy")?,
         skip_cert_verify: o.opt_bool("skip-cert-verify")?,
-        name_cert_verify: opt_override(&mut o, "name-cert-verify")?,
-        interface_name: opt_override(&mut o, "interface-name")?,
+        name_cert_verify: o.opt_string("name-cert-verify")?,
+        interface_name: o.opt_string("interface-name")?,
         routing_mark: if o.has("routing-mark") {
             Some(o.mark("routing-mark")?)
         } else {
             None
         },
-        ip_version: opt_override(&mut o, "ip-version")?,
-        additional_prefix: opt_override(&mut o, "additional-prefix")?,
-        additional_suffix: opt_override(&mut o, "additional-suffix")?,
+        ip_version: o.opt_string("ip-version")?,
+        additional_prefix: o.opt_string("additional-prefix")?,
+        additional_suffix: o.opt_string("additional-suffix")?,
         proxy_name: Vec::new(),
     };
     let rewrites = match o.raw("proxy-name") {
@@ -327,6 +345,23 @@ pub(crate) fn read_proxy_provider(
 }
 
 impl ProxyProviderDef {
+    /// Of a file's bytes.
+    pub fn limit(&self) -> u64 {
+        match &self.source {
+            ProxySource::Http(source) => source.limit(),
+            ProxySource::File { .. } | ProxySource::Inline { .. } => None,
+        }
+        .unwrap_or(DEFAULT_RESOURCE_LIMIT)
+    }
+
+    /// Its nodes until a load succeeds.
+    pub fn initial_payload(&self) -> &[Map] {
+        match &self.source {
+            ProxySource::Inline { payload } => payload,
+            _ => &self.fallback,
+        }
+    }
+
     pub fn select_proxies(&self, mut proxies: Vec<Map>) -> Result<Vec<Map>> {
         let excluded_types = (!self.exclude_type.is_empty()).then(|| self.exclude_type.split('|'));
         let mut seen = std::collections::HashSet::new();
@@ -334,12 +369,7 @@ impl ProxyProviderDef {
         // A mapping's latest selection stays in `proxies`, where later segments match and
         // rewrite it; only a second selection needs the first as a copy.
         let mut slots = vec![None; proxies.len()];
-        let limit = match &self.source {
-            ProxySource::Http(source) => source.limit(),
-            ProxySource::File { .. } | ProxySource::Inline { .. } => None,
-        }
-        .unwrap_or(DEFAULT_RESOURCE_LIMIT);
-        let mut name_bytes = ByteBudget::new(limit.min(max_slice_bytes()));
+        let mut name_bytes = ByteBudget::new(self.limit().min(max_slice_bytes()));
         for part in self.filters.include.1.parts() {
             for (mapping, slot) in proxies.iter_mut().zip(&mut slots) {
                 if let Some(mut types) = excluded_types.clone()
@@ -468,7 +498,7 @@ fn read_rule_provider(name: &str, map: Map, report: &mut LoadReport) -> Result<R
     let behavior_text = f.string("behavior")?;
     let format_text = f.string("format")?;
     let interval = f.u32("interval")?;
-    let path_in_bundle = f.string("path-in-bundle")?;
+    let bundled = !f.string("path-in-bundle")?.is_empty();
     let behavior = match behavior_text.as_str() {
         "" => None,
         "domain" => Some(RuleBehavior::Domain),
@@ -522,6 +552,13 @@ fn read_rule_provider(name: &str, map: Map, report: &mut LoadReport) -> Result<R
     f.note_unknown(http_key);
     report.report_ignored(&format!("rule-providers.{name}."), &f.take_ignored());
     f.finish()?;
+    if bundled && !matches!(source, RuleSource::Inline { .. }) {
+        report.info(
+            "not_applied",
+            format!("rule-providers.{name}.path-in-bundle"),
+            "BundleMRS.7z is not read by this core; the provider loads from its path or url",
+        );
+    }
     Ok(RuleProviderDef {
         name: name.to_string(),
         source,
@@ -529,7 +566,7 @@ fn read_rule_provider(name: &str, map: Map, report: &mut LoadReport) -> Result<R
         format,
         interval,
         fallback,
-        path_in_bundle,
+        from_module: false,
         raw: map,
     })
 }
@@ -549,15 +586,6 @@ pub(crate) fn take_rule_providers(
     for (name, map) in maps {
         let provider = read_rule_provider(name, std::mem::take(map), report)
             .map_err(|err| err.prefixed(&format!("parse rule provider {name} error: ")))?;
-        if !provider.path_in_bundle.is_empty()
-            && !matches!(provider.source, RuleSource::Inline { .. })
-        {
-            report.info(
-                "not_applied",
-                format!("rule-providers.{name}.path-in-bundle"),
-                "BundleMRS.7z is not read by this core; the provider loads from its path or url",
-            );
-        }
         providers.push(provider);
     }
     Ok(providers)
@@ -721,11 +749,7 @@ mod tests {
             "skip_cert_verify": true, "Dialer_Proxy": "other"}),
         );
         let out = def.select_proxies(vec![node]).unwrap();
-        let Ok(crate::ProxyParse::Ok(parsed)) =
-            crate::parse_proxy(&out[0], &crate::Capabilities::full())
-        else {
-            panic!("{out:?}");
-        };
+        let parsed = crate::parse_proxy(&out[0], &crate::Capabilities::full()).unwrap();
         assert_eq!(parsed.common.dialer_proxy, "relay");
         let crate::proxy::ProxyKind::Trojan(trojan) = &parsed.kind else {
             panic!("{parsed:?}");
@@ -1014,12 +1038,6 @@ mod tests {
             )
             .is_err()
         );
-        let bundled = read_rule_provider(
-            "b",
-            map(json!({"type": "file", "behavior": "domain", "path": "a", "path-in-bundle": "geo/cn.mrs"})),
-        )
-        .unwrap();
-        assert_eq!(bundled.path_in_bundle, "geo/cn.mrs");
         let bare = read_rule_provider("u", map(json!({"type": "file", "path": "a"}))).unwrap();
         assert_eq!((bare.behavior, bare.format), (None, None));
         let surge = read_rule_provider(

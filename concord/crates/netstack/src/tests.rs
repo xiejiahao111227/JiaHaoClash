@@ -11,94 +11,11 @@ use crate::wire::{
 use crate::{Admit, Congestion, Egress, NetStream, StackConfig, TcpInput, TcpStack};
 
 mod acceptance;
+mod handover;
 mod icmp;
+mod idle;
 mod timers;
 mod zero_window;
-
-#[tokio::test(flavor = "current_thread", start_paused = true)]
-async fn receive_lifetimes_end_at_the_last_fin_before_connection_metadata() {
-    let mut link = Link::new(0, 0);
-    let (first, server_addr) = addrs();
-    let second = SocketAddr::new(first.ip(), first.port() + 1);
-    let mut a = link
-        .client
-        .connect(first, server_addr, Congestion::Cubic)
-        .unwrap();
-    let mut b = link
-        .client
-        .connect(second, server_addr, Congestion::Cubic)
-        .unwrap();
-    drive(&mut link, |l| l.accepted.len() == 2, 10).await;
-    assert_eq!(link.server.receive_epoch(), 0);
-    a.write_all(b"before-fin").await.unwrap();
-    a.shutdown().await.unwrap();
-    drive(
-        &mut link,
-        |l| {
-            l.delivered.iter().any(|(to_server, packet)| {
-                *to_server
-                    && matches!(parse_packet(packet), Ok(Parsed::Packet(view))
-                if parse_tcp(view.l4).is_ok_and(|seg| seg.has(FLAG_FIN)))
-            })
-        },
-        10,
-    )
-    .await;
-    assert_eq!(
-        link.server.receive_epoch(),
-        0,
-        "the other receiver is still open"
-    );
-    b.shutdown().await.unwrap();
-    drive(&mut link, |l| l.server.receive_epoch() == 1, 10).await;
-    assert_eq!(
-        link.server.len(),
-        2,
-        "half-closed connections still own metadata"
-    );
-    let fins: Vec<_> = link
-        .delivered
-        .iter()
-        .filter(|(to_server, packet)| {
-            *to_server
-                && matches!(parse_packet(packet), Ok(Parsed::Packet(view))
-            if parse_tcp(view.l4).is_ok_and(|seg| seg.has(FLAG_FIN)))
-        })
-        .map(|(_, packet)| packet.clone())
-        .collect();
-    for packet in fins {
-        link.deliver(true, &packet);
-    }
-    assert_eq!(
-        link.server.receive_epoch(),
-        1,
-        "duplicate FINs do not retire twice"
-    );
-    link.server.shutdown(&mut Wire::default());
-    assert_eq!(link.server.receive_epoch(), 1);
-}
-
-#[tokio::test(flavor = "current_thread", start_paused = true)]
-async fn receive_lifetimes_retire_on_unestablished_cancel_and_shutdown() {
-    for cancel in [true, false] {
-        let mut stack = TcpStack::new(StackConfig::default());
-        let (client, server) = addrs();
-        let stream = stack.connect(client, server, Congestion::Cubic).unwrap();
-        let mut wire = Wire::default();
-        stack.poll(&mut wire);
-        if cancel {
-            drop(stream);
-            stack.poll(&mut wire);
-        } else {
-            stack.shutdown(&mut wire);
-            drop(stream);
-        }
-        assert_eq!(stack.receive_epoch(), 1);
-        stack.poll(&mut wire);
-        stack.shutdown(&mut wire);
-        assert_eq!(stack.receive_epoch(), 1);
-    }
-}
 
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn segments_taken_without_transmit_room_are_acked_once_room_returns() {
@@ -187,6 +104,8 @@ pub(crate) struct Wire {
     max_seen_segments: usize,
     /// Takes payloads in place and completes checksums as an offloading device does.
     in_place: bool,
+    /// Takes payloads in place too, but leaves checksums to the stack.
+    sums: bool,
     placed: usize,
     mtu: Option<usize>,
 }
@@ -220,8 +139,14 @@ impl Egress for Wire {
         }
     }
 
+    fn sums_in_place(&self, _: usize) -> bool {
+        self.sums
+    }
+
     fn send_in_place(&mut self, segment: u16, head: &[u8], payload: &[IoSlice<'_>]) -> bool {
-        if !self.in_place || self.limit.is_some_and(|limit| self.packets.len() >= limit) {
+        if !(self.in_place || self.sums)
+            || self.limit.is_some_and(|limit| self.packets.len() >= limit)
+        {
             return false;
         }
         self.placed += 1;
@@ -233,7 +158,8 @@ impl Egress for Wire {
             self.segmented += 1;
             self.packets.extend(segments(&frame, usize::from(segment)));
         } else {
-            self.packets.push(complete(frame));
+            self.packets
+                .push(if self.sums { frame } else { complete(frame) });
         }
         true
     }
@@ -614,6 +540,17 @@ async fn payloads_handed_over_in_place_survive_loss_and_reordering() {
         assert!(link.to_server.placed > 0 && link.to_client.placed > 0);
         assert_eq!(link.to_server.segmented > 0, segment_limit > 0);
     }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn payloads_summed_across_queue_chunks_arrive_intact() {
+    let mut link = Link::new(0, 0);
+    let mut odd = StackConfig::default();
+    odd.tcp.mtu = 1441; // an odd MSS, so segments meet chunk ends at odd offsets
+    link.server = TcpStack::new(odd);
+    link.to_server.sums = true;
+    let link = transfer_with(link, 1 << 20).await;
+    assert!(link.to_server.placed > 0);
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -1229,7 +1166,12 @@ async fn closed_still_delivers(batched: bool) {
     use concord_common::DirectIo;
     use std::task::{Context, Poll};
 
+    let up = pattern(250_000, 7);
+    // All of it and the FIN fit in the window, so the connection closes before the socket is read.
+    let mut config = StackConfig::default();
+    config.tcp.recv_buffer = 2 * up.len();
     let mut link = Link::new(0, 0);
+    link.server = TcpStack::new(config);
     link.batched = batched;
     let (client_addr, server_addr) = addrs();
     let mut client = link
@@ -1240,22 +1182,32 @@ async fn closed_still_delivers(batched: bool) {
     let mut server = link.accepted.pop().unwrap();
     let (near, mut far) = small_buffer_pair(4096).await;
     let mut attached = server.attach_owned(&mut Some(near.into())).unwrap();
-    let up = pattern(250_000, 7);
-    let (sent_tx, mut sent) = tokio::sync::oneshot::channel();
-    {
+    let client_task = {
         let up = up.clone();
         tokio::spawn(async move {
             client.write_all(&up).await.unwrap();
             client.shutdown().await.unwrap();
-            let _ = sent_tx.send(());
             let mut rest = Vec::new();
             client.read_to_end(&mut rest).await.unwrap();
-        });
-    }
-    drive(&mut link, |_| sent.try_recv().is_ok(), 10).await;
+        })
+    };
+    let client_fin = |link: &mut Link| {
+        link.delivered.iter().any(|(to_server, packet)| {
+            let Ok(Parsed::Packet(view)) = parse_packet(packet) else {
+                return false;
+            };
+            *to_server && parse_tcp(view.l4).is_ok_and(|seg| seg.has(FLAG_FIN))
+        })
+    };
+    drive(&mut link, client_fin, 10).await;
     run_for(&mut link, Duration::from_millis(300)).await;
     far.shutdown().await.unwrap();
     run_for(&mut link, Duration::from_millis(300)).await;
+    assert!(client_task.is_finished(), "both sides have closed");
+    assert!(
+        !cfg!(target_os = "linux") || attached.moved().0 < up.len() as u64,
+        "the socket has no room for the tail; other kernels may take it all unread"
+    );
     let reader = tokio::spawn(async move {
         let mut got = Vec::new();
         far.read_to_end(&mut got).await.unwrap();
@@ -1327,11 +1279,13 @@ async fn acks_end_the_pass_until_the_ramp_and_then_wait_for_a_reply() {
     while link.step() {}
 
     let bulk = pattern(256 << 10, 3);
-    client.write_all(&bulk).await.unwrap();
     let mut received = vec![0u8; bulk.len()];
-    let mut filled = 0;
+    let (mut filled, mut written) = (0, 0);
     while filled < received.len() {
         tokio::select! {
+            wrote = client.write(&bulk[written..]), if written < bulk.len() => {
+                written += wrote.unwrap();
+            }
             read = server.read(&mut received[filled..]) => filled += read.unwrap(),
             () = async {
                 link.step();
@@ -1448,7 +1402,7 @@ async fn a_newer_syn_in_time_wait_respects_a_reassigned_owner() {
     .await;
     let _client = closed.await.unwrap();
     link.step();
-    assert!(link.client.is_bound(client_addr, server_addr), "TIME_WAIT");
+    assert!(link.client.owns(client_addr, server_addr), "TIME_WAIT");
 
     let fin = link
         .delivered
@@ -1488,7 +1442,7 @@ async fn a_newer_syn_in_time_wait_respects_a_reassigned_owner() {
         });
     assert_eq!(result, TcpInput::Refused);
     assert_eq!(link.client.len(), 0);
-    assert!(!link.client.is_bound(client_addr, server_addr));
+    assert!(!link.client.owns(client_addr, server_addr));
     link.client.poll(&mut link.to_server);
     assert_eq!(
         link.to_server.packets.len(),

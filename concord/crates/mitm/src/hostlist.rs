@@ -2,37 +2,23 @@ use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::{Arc, OnceLock};
 
+use concord_config::domain::wildcard_match;
 use concord_config::mitm::{
     HostEntryDef, IP_ADDRESS, IPV4_ADDRESS, IPV6_ADDRESS, Items, RejectedItem, SIMPLE_HOSTNAME,
-    parse_host_line,
 };
 
+use crate::target::{HTTP_PORT, HTTPS_PORT};
 use crate::view::{HostEntryView, HostsView, LineView};
 
-const HTTPS_PORT: u16 = 443;
-const HTTP_PORT: u16 = 80;
 /// RFC 1035 §2.3.4 caps a DNS domain name at 253 wire-text bytes; longer inputs heap-allocate.
 const MAX_DNS_NAME_LEN: usize = 253;
 
 /// Surge's `[MITM] hostname`: entries match in order, so an exclusion has to
 /// come before the wider entry it carves out of.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct HostList {
     entries: Vec<HostEntryDef>,
     index: OnceLock<Arc<HostIndex>>,
-}
-
-impl Clone for HostList {
-    fn clone(&self) -> Self {
-        let index = OnceLock::new();
-        if let Some(compiled) = self.index.get() {
-            let _ = index.set(Arc::clone(compiled));
-        }
-        HostList {
-            entries: self.entries.clone(),
-            index,
-        }
-    }
 }
 
 impl PartialEq for HostList {
@@ -59,19 +45,34 @@ impl RuleMeta {
         self.port == 0 || self.port == port
     }
 
-    fn covers_all(self) -> bool {
-        (self.bare && self.exclude) || (!self.bare && self.port == 0)
+    fn scope(self) -> Scope {
+        match (self.bare, self.port) {
+            (true, _) if self.exclude => Scope::Any,
+            (true, _) => Scope::Bare,
+            (false, 0) => Scope::Any,
+            (false, port) => Scope::Port(port),
+        }
     }
+}
 
-    fn shadows(self, next: RuleMeta) -> bool {
-        if self.covers_all() {
-            return true;
-        }
-        if self.bare {
-            return (next.bare && !next.exclude)
-                || (!next.bare && (next.port == HTTP_PORT || next.port == HTTPS_PORT));
-        }
-        !next.bare && next.port == self.port
+/// The ports an entry can match.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Scope {
+    Any,
+    Bare,
+    Port(u16),
+}
+
+/// What earlier entries match already, so that a later one they cover is left out.
+#[derive(Default)]
+struct Covered<'a>(HashSet<(&'a str, Scope)>);
+
+impl<'a> Covered<'a> {
+    fn add(&mut self, pattern: &'a str, scope: Scope) -> bool {
+        let covered = self.0.contains(&(pattern, Scope::Any))
+            || (matches!(scope, Scope::Port(HTTP_PORT | HTTPS_PORT))
+                && self.0.contains(&(pattern, Scope::Bare)));
+        !covered && self.0.insert((pattern, scope))
     }
 }
 
@@ -125,7 +126,9 @@ impl GlobBucket {
             if rule.meta.pos >= limit {
                 break;
             }
-            if rule.meta.covers(port, sniffed) && glob(&rule.pattern, host) {
+            if rule.meta.covers(port, sniffed)
+                && wildcard_match(rule.pattern.as_bytes(), host.as_bytes(), false)
+            {
                 update_best(best, rule.meta);
                 break;
             }
@@ -148,7 +151,9 @@ impl GlobBucket {
             if rule.meta.pos >= limit {
                 break;
             }
-            if rule.meta.covers(port, sniffed) && glob(&rule.pattern, host) {
+            if rule.meta.covers(port, sniffed)
+                && wildcard_match(rule.pattern.as_bytes(), host.as_bytes(), false)
+            {
                 update_best(best, rule.meta);
                 break;
             }
@@ -175,6 +180,7 @@ struct HostIndex {
 impl HostIndex {
     fn build(entries: &[HostEntryDef]) -> HostIndex {
         let mut idx = HostIndex::default();
+        let mut covered = Covered::default();
         for (i, entry) in entries.iter().enumerate() {
             let meta = RuleMeta {
                 pos: u32::try_from(i).unwrap_or(u32::MAX),
@@ -183,7 +189,14 @@ impl HostIndex {
                 exclude: entry.exclude,
             };
             idx.record_coverage(meta);
-            idx.insert_entry(&entry.pattern, meta);
+            let pattern = match entry.pattern.as_str() {
+                "" => continue,
+                stars if stars.bytes().all(|b| b == b'*') => "*",
+                pattern => pattern,
+            };
+            if covered.add(pattern, meta.scope()) {
+                idx.insert_entry(pattern, meta);
+            }
         }
         idx.include_ports.sort_unstable();
         idx.include_ports.dedup();
@@ -212,33 +225,22 @@ impl HostIndex {
     fn insert_entry(&mut self, pattern: &str, meta: RuleMeta) {
         if pattern.starts_with('<') {
             if let Some(kind) = parse_token_kind(pattern) {
-                let shadowed = self
-                    .tokens
-                    .iter()
-                    .any(|prev| prev.kind == kind && prev.meta.shadows(meta));
-                if !shadowed {
-                    self.tokens.push(TokenRule { meta, kind });
-                }
+                self.tokens.push(TokenRule { meta, kind });
             }
             return;
         }
-        if pattern.is_empty() {
-            return;
-        }
         if !pattern.contains(['*', '?']) {
-            let slot = self.exact.entry(Box::from(pattern)).or_default();
-            push_rule(slot, meta);
+            self.exact.entry(Box::from(pattern)).or_default().push(meta);
             return;
         }
-        if pattern.bytes().all(|b| b == b'*') {
-            push_rule(&mut self.any_host, meta);
+        if pattern == "*" {
+            self.any_host.push(meta);
             return;
         }
         if let Some(rest) = pattern.strip_prefix("*.")
             && !rest.contains(['*', '?'])
         {
-            let slot = self.suffix.entry(Box::from(rest)).or_default();
-            push_rule(slot, meta);
+            self.suffix.entry(Box::from(rest)).or_default().push(meta);
             return;
         }
         let compiled = CompiledGlob {
@@ -375,13 +377,6 @@ fn update_best(best: &mut Option<(u32, bool)>, meta: RuleMeta) {
     }
 }
 
-fn push_rule(list: &mut Vec<RuleMeta>, next: RuleMeta) {
-    if list.iter().any(|prev| prev.shadows(next)) {
-        return;
-    }
-    list.push(next);
-}
-
 fn check_rules(rules: &[RuleMeta], port: u16, sniffed: bool, best: &mut Option<(u32, bool)>) {
     let limit = best_pos(*best);
     for &rule in rules {
@@ -413,22 +408,6 @@ fn fixed_glob_suffix(pattern: &str) -> Option<&str> {
 }
 
 impl HostList {
-    pub fn parse(lines: &[String]) -> (HostList, Vec<String>) {
-        let mut list = HostList::default();
-        let mut errors = Vec::new();
-        for line in lines {
-            let (entries, rejected) = parse_host_line(line);
-            list.entries.extend(entries);
-            errors.extend(
-                rejected
-                    .iter()
-                    .map(|item| format!("hostname {}", item.error())),
-            );
-        }
-        list.index();
-        (list, errors)
-    }
-
     /// Precomputes the lookup index so queries never build it on the hot path.
     pub(crate) fn index(&self) {
         let _ = self.compiled();
@@ -463,20 +442,16 @@ impl HostList {
         self.compiled().includes_any
     }
 
+    pub fn includes_port(&self, port: u16) -> bool {
+        self.compiled().can_include_port(port, false)
+    }
+
     fn find(&self, host: &str, port: u16, sniffed: bool) -> bool {
         let idx = self.compiled();
         if !idx.can_include_port(port, sniffed) {
             return false;
         }
         idx.first_exclude(host, port, sniffed) == Some(false)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn extend(&mut self, other: HostList) {
-        if !other.entries.is_empty() {
-            self.entries.extend(other.entries);
-            self.index = OnceLock::new();
-        }
     }
 
     pub(crate) fn extend_entries(&mut self, entries: &[HostEntryDef]) {
@@ -487,11 +462,6 @@ impl HostList {
     }
 
     /// Takes out the entries written exactly as one of `disabled`'s, not those it covers.
-    #[cfg(test)]
-    pub(crate) fn remove(&mut self, disabled: &HostList) {
-        self.remove_entries(&disabled.entries);
-    }
-
     pub(crate) fn remove_entries<'a>(
         &mut self,
         disabled: impl IntoIterator<Item = &'a HostEntryDef>,
@@ -543,55 +513,38 @@ fn rejected_view(item: &RejectedItem) -> HostEntryView {
     }
 }
 
-impl From<Vec<HostEntryDef>> for HostList {
-    fn from(entries: Vec<HostEntryDef>) -> HostList {
-        HostList {
-            entries,
-            index: OnceLock::new(),
-        }
-    }
-}
-
-/// `*` and `?` over bytes; the name is already lower-case.
-pub(crate) fn glob(pattern: &str, name: &str) -> bool {
-    let (pattern, name) = (pattern.as_bytes(), name.as_bytes());
-    let (mut p, mut n) = (0, 0);
-    let mut star: Option<usize> = None;
-    let mut mark = 0;
-    while n < name.len() {
-        match pattern.get(p) {
-            Some(b'?') => {
-                p += 1;
-                n += 1;
-            }
-            Some(b'*') => {
-                star = Some(p);
-                mark = n;
-                p += 1;
-            }
-            Some(&c) if c == name[n] => {
-                p += 1;
-                n += 1;
-            }
-            _ => match star {
-                Some(at) => {
-                    p = at + 1;
-                    mark += 1;
-                    n = mark;
-                }
-                None => return false,
-            },
-        }
-    }
-    while pattern.get(p) == Some(&b'*') {
-        p += 1;
-    }
-    p == pattern.len()
-}
-
 #[cfg(test)]
 mod tests {
+    use concord_config::mitm::parse_host_line;
+
     use super::*;
+
+    impl From<Vec<HostEntryDef>> for HostList {
+        fn from(entries: Vec<HostEntryDef>) -> HostList {
+            HostList {
+                entries,
+                index: OnceLock::new(),
+            }
+        }
+    }
+
+    impl HostList {
+        pub(crate) fn parse(lines: &[String]) -> (HostList, Vec<String>) {
+            let mut list = HostList::default();
+            let mut errors = Vec::new();
+            for line in lines {
+                let (entries, rejected) = parse_host_line(line);
+                list.entries.extend(entries);
+                errors.extend(
+                    rejected
+                        .iter()
+                        .map(|item| format!("hostname {}", item.error())),
+                );
+            }
+            list.index();
+            (list, errors)
+        }
+    }
 
     fn lines(items: &[&str]) -> Vec<String> {
         items.iter().map(|item| item.to_string()).collect()
@@ -690,7 +643,11 @@ mod tests {
             ("*x*y*", "1x2y3", true),
         ];
         for (pattern, name, want) in cases {
-            assert_eq!(glob(pattern, name), want, "{pattern} {name}");
+            assert_eq!(
+                wildcard_match(pattern.as_bytes(), name.as_bytes(), false),
+                want,
+                "{pattern} {name}"
+            );
         }
     }
 
@@ -703,7 +660,7 @@ mod tests {
 
     fn linear_names(pattern: &str, host: &str) -> bool {
         if !pattern.starts_with('<') {
-            return glob(pattern, host);
+            return wildcard_match(pattern.as_bytes(), host.as_bytes(), false);
         }
         let ip = host
             .trim_start_matches('[')
@@ -832,12 +789,39 @@ mod tests {
         check(&list);
 
         let (disabled, _) = HostList::parse(&lines(&["-api.a.test:443", "exact.a.test:0"]));
-        list.remove(&disabled);
+        list.remove_entries(&disabled.entries);
         check(&list);
 
         let (more, _) = HostList::parse(&lines(&["-m1*.a.test:8443", "new.a.test:53"]));
-        list.extend(more);
+        list.extend_entries(&more.entries);
         check(&list);
+    }
+
+    #[test]
+    fn thousands_of_ports_of_one_name_read_in_order() {
+        for (name, host) in [
+            ("a.test", "a.test"),
+            ("*.a.test", "x.a.test"),
+            (IP_ADDRESS, "203.0.113.9"),
+        ] {
+            let entry = |port: u16, exclude| HostEntryDef {
+                pattern: name.to_string(),
+                exclude,
+                bare: false,
+                port,
+            };
+            let first = (1000..6000).map(|port| entry(port, port % 3 == 0));
+            let again = (1000..7000).map(|port| entry(port, port % 3 != 0));
+            let list = HostList::from(first.chain(again).collect::<Vec<_>>());
+            for port in 999..7001 {
+                let first = linear_first(&list.entries, host, port, false);
+                assert_eq!(
+                    list.matches(host, port),
+                    first.is_some_and(|entry| !entry.exclude),
+                    "{name}:{port}"
+                );
+            }
+        }
     }
 
     #[test]

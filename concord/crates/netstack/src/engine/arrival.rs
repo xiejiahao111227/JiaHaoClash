@@ -3,7 +3,8 @@ use std::net::{IpAddr, SocketAddr};
 use crate::attach::Gather;
 use crate::tcp::{Egress, Reset, Tcb};
 use crate::wire::{
-    DropReason, FLAG_ACK, FLAG_RST, TcpHeader, TcpOptions, TcpSegment, emit_tcp, tcp_checksum_ok,
+    DropReason, FLAG_ACK, FLAG_RST, TcpHeader, TcpOptions, TcpSegment, emit_tcp, parse_tcp,
+    tcp_checksum_ok,
 };
 
 use super::{Admit, TcpInput, TcpStack};
@@ -38,11 +39,8 @@ impl<'a> TcpArrival<'_, 'a> {
             seg,
             local,
             remote,
-            mut index,
+            index,
         } = self;
-        if stack.flush_inline_with_gather(gather, egress) {
-            index = stack.by_addr.get(&(local, remote)).copied();
-        }
         let now = stack.batch_now.unwrap_or_else(|| stack.now());
         if let Some(index) = index {
             let id = stack.id_of(index);
@@ -74,11 +72,11 @@ impl<'a> TcpArrival<'_, 'a> {
             stack.send_reset(egress, local, remote, Reset::reply(&seg));
             return TcpInput::Reset;
         }
-        if stack.live >= stack.config.max_connections && !stack.evict_flow() {
-            return TcpInput::Refused;
-        }
         match admit(remote, local) {
             Admit::Accept(tag) => {
+                if stack.live >= stack.config.max_connections && !stack.evict_flow() {
+                    return TcpInput::Refused;
+                }
                 let iss = stack.iss(local, remote, now);
                 let tcb = Tcb::passive(local, remote, &seg, stack.config.tcp, iss, now);
                 if stack.insert(tcb, tag, true).is_some() {
@@ -91,7 +89,6 @@ impl<'a> TcpArrival<'_, 'a> {
                 stack.send_reset(egress, local, remote, Reset::reply(&seg));
                 TcpInput::Reset
             }
-            Admit::Drop => TcpInput::Handled,
         }
     }
 }
@@ -105,10 +102,13 @@ impl TcpStack {
         dst: IpAddr,
         l4: &'a [u8],
     ) -> Result<TcpArrival<'s, 'a>, DropReason> {
-        if !self.checksum_admits(src, dst, l4) {
+        if self.config.verify_tcp_checksum && !tcp_checksum_ok(src, dst, l4) {
             return Err(DropReason::Checksum);
         }
-        let (local, remote, seg, index) = self.lookup_tcp(src, dst, l4)?;
+        let seg = parse_tcp(l4)?;
+        let remote = SocketAddr::new(src, seg.src_port);
+        let local = SocketAddr::new(dst, seg.dst_port);
+        let index = self.by_addr.get(&(local, remote)).copied();
         Ok(TcpArrival {
             stack: self,
             seg,
@@ -118,11 +118,14 @@ impl TcpStack {
         })
     }
 
-    pub(super) fn checksum_admits(&self, src: IpAddr, dst: IpAddr, l4: &[u8]) -> bool {
-        !self.config.verify_tcp_checksum || tcp_checksum_ok(src, dst, l4)
+    /// Draws on the budget of refusals `poll` refills each pass.
+    pub fn may_refuse(&mut self) -> bool {
+        let left = self.resets_left.checked_sub(1);
+        self.resets_left = left.unwrap_or_default();
+        left.is_some()
     }
 
-    /// A reply draws on the budget `poll` refills each pass; a connection's ABORT does not.
+    /// A reply draws on the budget of refusals; a connection's ABORT does not.
     pub(super) fn send_reset(
         &mut self,
         egress: &mut dyn Egress,
@@ -130,11 +133,8 @@ impl TcpStack {
         remote: SocketAddr,
         reset: Reset,
     ) {
-        if matches!(reset, Reset::Reply { .. }) {
-            if self.resets_left == 0 {
-                return;
-            }
-            self.resets_left -= 1;
+        if matches!(reset, Reset::Reply { .. }) && !self.may_refuse() {
+            return;
         }
         send_rst(egress, local, remote, reset);
     }

@@ -16,6 +16,7 @@ const MAX_AGE: Duration = Duration::from_secs(20);
 /// them live dumps the kernel's interface, address and route tables on every connection.
 pub struct Tables {
     subnets: Vec<Subnet>,
+    lan: Vec<(IpAddr, u8)>,
     interfaces: Vec<InterfaceInfo>,
     local: Vec<IpAddr>,
     default: Option<InterfaceInfo>,
@@ -24,8 +25,9 @@ pub struct Tables {
 
 impl Tables {
     #[cfg(unix)]
-    pub fn read(excluded: &[String]) -> Self {
+    pub fn read(excluded: Vec<String>) -> Self {
         let mut subnets = Vec::new();
+        let mut lan = Vec::new();
         let mut local = Vec::new();
         let mut named: Vec<(String, Vec<IpAddr>)> = Vec::new();
         super::ifaces::walk(|name, flags, addr, prefix| {
@@ -36,6 +38,9 @@ impl Tables {
                     addr,
                     prefix,
                 });
+            }
+            if on_lan(flags) {
+                lan.push((addr, prefix));
             }
             local.push(addr);
             match named.iter_mut().find(|(known, _)| *known == name) {
@@ -55,33 +60,32 @@ impl Tables {
             .collect();
         Self {
             subnets,
+            lan,
             interfaces,
             local,
-            default: super::default_interface(excluded),
-            excluded: excluded.to_vec(),
+            default: super::default_interface(&excluded),
+            excluded,
         }
     }
 
     #[cfg(windows)]
-    pub fn read(excluded: &[String]) -> Self {
-        let adapters = super::win::adapters();
+    pub fn read(excluded: Vec<String>) -> Self {
+        let mut adapters = super::win::every_adapter();
+        let local = adapters
+            .iter()
+            .flat_map(|adapter| adapter.info.addrs.iter().copied())
+            .collect();
+        adapters.retain(|adapter| !adapter.loopback);
         Self {
             subnets: super::win::subnets(&adapters),
+            lan: super::win::subnets(adapters.iter().filter(|adapter| adapter.lan))
+                .into_iter()
+                .map(|subnet| (subnet.addr, subnet.prefix))
+                .collect(),
+            local,
+            default: super::win::default_among(&adapters, &excluded),
             interfaces: adapters.into_iter().map(|adapter| adapter.info).collect(),
-            local: super::win::local_addrs(),
-            default: super::default_interface(excluded),
-            excluded: excluded.to_vec(),
-        }
-    }
-
-    #[cfg(not(any(unix, windows)))]
-    pub fn read(excluded: &[String]) -> Self {
-        Self {
-            subnets: Vec::new(),
-            interfaces: Vec::new(),
-            local: Vec::new(),
-            default: None,
-            excluded: excluded.to_vec(),
+            excluded,
         }
     }
 
@@ -109,6 +113,10 @@ impl Tables {
         self.local.contains(&ip)
     }
 
+    pub fn lan_prefixes(&self) -> Vec<(IpAddr, u8)> {
+        self.lan.clone()
+    }
+
     pub fn local_prefixes(&self) -> Vec<(IpAddr, u8)> {
         self.subnets
             .iter()
@@ -116,6 +124,13 @@ impl Tables {
             .map(|subnet| (subnet.addr, subnet.prefix))
             .collect()
     }
+}
+
+/// Wi-Fi, Ethernet and the device's hotspot broadcast; a tunnel or a plain cellular link does not.
+#[cfg(unix)]
+fn on_lan(flags: u32) -> bool {
+    let lan = (libc::IFF_UP | libc::IFF_BROADCAST) as u32;
+    flags & lan == lan
 }
 
 /// The last `Tables`, read again by the first lookup after a change or `MAX_AGE`, so a
@@ -186,6 +201,7 @@ mod tests {
                 addr: "192.168.1.5".parse().unwrap(),
                 prefix: 24,
             }],
+            lan: Vec::new(),
             interfaces: vec![info("eth0", 2, "192.168.1.5"), info("wlan0", 3, "10.0.0.7")],
             local: vec!["192.168.1.5".parse().unwrap(), "10.0.0.7".parse().unwrap()],
             default: Some(info("wlan0", 3, "10.0.0.7")),
@@ -219,7 +235,7 @@ mod tests {
         } else {
             "lo"
         };
-        let read = Tables::read(&[]);
+        let read = Tables::read(Vec::new());
         assert!(read.subnets.iter().any(|subnet| subnet.name == loopback
             && subnet.addr == IpAddr::from([127, 0, 0, 1])
             && subnet.prefix == 8));
@@ -255,5 +271,25 @@ mod tests {
         assert_eq!(reads.get(), 3);
         counted(&cache, &reads, start + MAX_AGE, 1);
         assert_eq!(reads.get(), 4);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_an_interface_that_is_up_and_broadcasts_is_on_a_lan() {
+        let (up, broadcast) = (libc::IFF_UP, libc::IFF_BROADCAST);
+        for (what, flags, lan) in [
+            ("Wi-Fi", up | broadcast | libc::IFF_MULTICAST, true),
+            ("Wi-Fi that is down", broadcast | libc::IFF_MULTICAST, false),
+            (
+                "a tunnel",
+                up | libc::IFF_POINTOPOINT | libc::IFF_NOARP,
+                false,
+            ),
+            ("a cellular link", up | libc::IFF_NOARP, false),
+            ("loopback", up | libc::IFF_LOOPBACK, false),
+            ("flags withheld", 0, false),
+        ] {
+            assert_eq!(on_lan(flags as u32), lan, "{what}");
+        }
     }
 }

@@ -1,4 +1,4 @@
-use concord_common::exchange_query::{ExchangeFilter, ExchangeQuery};
+use concord_engine::mitm_types::{BodyPart, ExchangeFilter, ExchangeQuery};
 use concord_engine::{Engine, Failure};
 use concord_proto::ApiError;
 use concord_proto::types::*;
@@ -59,6 +59,7 @@ impl Control {
                     &params.arguments,
                     &params.attachments,
                     params.language,
+                    params.system_version,
                 )
             })
             .await?;
@@ -79,7 +80,7 @@ impl Control {
     ) -> Result<Empty, ApiError> {
         self.engine
             .mitm()
-            .fetch_module(params.name)
+            .fetch_module(params.name, params.url)
             .map_err(core_error)?;
         Ok(Empty {})
     }
@@ -147,10 +148,15 @@ impl Control {
         &self,
         params: MitmBodyParams,
     ) -> Result<MitmBodyResult, ApiError> {
+        let bytes = |given: u64| usize::try_from(given).unwrap_or(usize::MAX);
+        let part = BodyPart {
+            offset: params.offset.map_or(BodyPart::WHOLE.offset, bytes),
+            length: params.length.map_or(BodyPart::WHOLE.length, bytes),
+        };
         let body = self
             .engine
             .mitm()
-            .body(params.id, params.response)
+            .body(params.id, params.response, part)
             .map_err(core_error)?;
         Ok(MitmBodyResult {
             result: body.map(convert::body),
@@ -172,34 +178,13 @@ fn exchange_query(params: MitmQueryParams) -> Result<ExchangeQuery, ApiError> {
             "limit must be from 1 to {PAGE_LIMIT}"
         )));
     }
-    for (name, value) in [
-        ("before", params.before),
-        ("slowMs", filter.slow_ms),
-        ("from", filter.from),
-        ("to", filter.to),
-        ("rateFrom", params.rate_from),
-    ] {
-        if value.is_some_and(|value| value < 0) {
-            return Err(ApiError::invalid_params(format!(
-                "{name} must not be negative"
-            )));
-        }
+    if params.before.is_some_and(|before| before < 0) {
+        return Err(ApiError::invalid_params("before must not be negative"));
     }
-    if let (Some(from), Some(to)) = (filter.from, filter.to)
-        && from > to
-    {
-        return Err(ApiError::invalid_params("from must not be after to"));
-    }
-    for (name, list) in [
-        ("methods", &filter.methods),
-        ("hosts", &filter.hosts),
-        ("apps", &filter.apps),
-    ] {
-        if list.iter().any(|value| value.len() > TEXT_LIMIT) {
-            return Err(ApiError::invalid_params(format!(
-                "{name} values hold at most {TEXT_LIMIT} bytes"
-            )));
-        }
+    if filter.hosts.iter().any(|host| host.len() > TEXT_LIMIT) {
+        return Err(ApiError::invalid_params(format!(
+            "hosts values hold at most {TEXT_LIMIT} bytes"
+        )));
     }
     if filter
         .text
@@ -212,36 +197,17 @@ fn exchange_query(params: MitmQueryParams) -> Result<ExchangeQuery, ApiError> {
     }
     Ok(ExchangeQuery {
         filter: ExchangeFilter {
-            statuses: filter
-                .statuses
-                .into_iter()
-                .map(convert::status_class)
-                .collect(),
-            methods: filter.methods,
-            kinds: filter
-                .kinds
-                .into_iter()
-                .map(convert::content_kind)
-                .collect(),
             hosts: filter.hosts,
-            apps: filter.apps,
-            rewritten: filter.rewritten,
-            slow_ms: filter.slow_ms,
             text: filter.text,
-            from_ms: filter.from,
-            to_ms: filter.to,
         },
         before: params.before,
         limit: Some(limit as usize),
         since: params.since,
-        facets: params.facets,
-        rate_from_ms: params.rate_from,
     })
 }
 
 #[cfg(test)]
 mod tests {
-    use concord_common::exchange_query::{ContentKind, StatusClass};
     use concord_proto::ErrorData;
 
     use super::*;
@@ -268,52 +234,19 @@ mod tests {
     fn every_part_of_the_params_reaches_the_query() {
         let query = exchange_query(MitmQueryParams {
             filter: MitmFilter {
-                statuses: vec![MitmStatus::ServerError, MitmStatus::Failed],
-                methods: vec!["post".into()],
-                kinds: vec![MitmKind::Json, MitmKind::Media],
                 hosts: vec!["a.test".into()],
-                apps: vec!["chrome".into()],
-                rewritten: Some(true),
-                slow_ms: Some(500),
                 text: Some("搜索".into()),
-                from: Some(1),
-                to: Some(2),
             },
             before: Some(9),
             limit: Some(3),
             since: Some(4),
-            facets: true,
-            rate_from: Some(5),
         })
         .unwrap();
-        let filter = &query.filter;
+        assert_eq!(query.filter.hosts, ["a.test"]);
+        assert_eq!(query.filter.text.as_deref(), Some("搜索"));
         assert_eq!(
-            filter.statuses,
-            [StatusClass::ServerError, StatusClass::Failed]
-        );
-        assert_eq!(filter.kinds, [ContentKind::Json, ContentKind::Media]);
-        assert_eq!(
-            (&filter.methods, &filter.hosts, &filter.apps),
-            (
-                &vec!["post".to_string()],
-                &vec!["a.test".to_string()],
-                &vec!["chrome".to_string()]
-            )
-        );
-        assert_eq!(
-            (filter.rewritten, filter.slow_ms, filter.text.as_deref()),
-            (Some(true), Some(500), Some("搜索"))
-        );
-        assert_eq!((filter.from_ms, filter.to_ms), (Some(1), Some(2)));
-        assert_eq!(
-            (
-                query.before,
-                query.limit,
-                query.since,
-                query.facets,
-                query.rate_from_ms
-            ),
-            (Some(9), Some(3), Some(4), true, Some(5))
+            (query.before, query.limit, query.since),
+            (Some(9), Some(3), Some(4))
         );
     }
 
@@ -334,65 +267,27 @@ mod tests {
     fn filter_lengths_are_per_item_in_bytes() {
         let exact = "é".repeat(TEXT_LIMIT / 2);
         let mut filter = MitmFilter {
-            methods: vec![exact.clone()],
             hosts: vec![exact.clone(), exact.clone()],
-            apps: vec![exact.clone()],
             text: Some(exact.clone()),
-            rewritten: Some(false),
-            ..MitmFilter::default()
         };
-        let query = exchange_query(with_filter(filter.clone())).unwrap();
-        assert_eq!(query.filter.rewritten, Some(false));
+        assert!(exchange_query(with_filter(filter.clone())).is_ok());
         filter.hosts.push(format!("{exact}a"));
         refused(with_filter(filter));
     }
 
     #[test]
-    fn negative_values_crossed_times_and_oversized_filters_are_refused() {
+    fn a_negative_before_and_an_oversized_text_are_refused() {
         refused(MitmQueryParams {
             before: Some(-1),
             ..MitmQueryParams::default()
         });
-        refused(MitmQueryParams {
-            rate_from: Some(-1),
-            ..MitmQueryParams::default()
-        });
-        for filter in [
-            MitmFilter {
-                slow_ms: Some(-1),
-                ..MitmFilter::default()
-            },
-            MitmFilter {
-                from: Some(-5),
-                ..MitmFilter::default()
-            },
-            MitmFilter {
-                from: Some(10),
-                to: Some(9),
-                ..MitmFilter::default()
-            },
-            MitmFilter {
-                apps: vec!["a".repeat(TEXT_LIMIT + 1)],
-                ..MitmFilter::default()
-            },
-            MitmFilter {
-                text: Some("a".repeat(TEXT_LIMIT + 1)),
-                ..MitmFilter::default()
-            },
-        ] {
-            refused(with_filter(filter));
-        }
+        refused(with_filter(MitmFilter {
+            text: Some("a".repeat(TEXT_LIMIT + 1)),
+            ..MitmFilter::default()
+        }));
         assert!(
             exchange_query(with_filter(MitmFilter {
                 hosts: vec!["a.test".into(); 100],
-                ..MitmFilter::default()
-            }))
-            .is_ok()
-        );
-        assert!(
-            exchange_query(with_filter(MitmFilter {
-                from: Some(9),
-                to: Some(9),
                 ..MitmFilter::default()
             }))
             .is_ok()

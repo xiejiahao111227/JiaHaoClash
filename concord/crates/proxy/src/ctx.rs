@@ -44,9 +44,7 @@ pub struct BuildCtx {
     pub underlay: Underlay,
     /// On the QUIC connections a node dials.
     pub quic_windows: Option<QuicWindowLimit>,
-    /// On the HTTP/2 sessions a naive node dials.
-    pub naive_h2_windows: Option<H2WindowLimit>,
-    /// On the HTTP/2 connections of a node's transport or multiplexer.
+    /// On the HTTP/2 connections a node dials.
     pub h2_windows: Option<H2WindowLimit>,
     /// Of the userspace stacks that outbounds such as WireGuard dial through.
     pub tcp_buffers: Option<crate::stack::TcpBufferCeilings>,
@@ -62,7 +60,6 @@ impl BuildCtx {
             tasks,
             underlay: Underlay::default(),
             quic_windows: None,
-            naive_h2_windows: None,
             h2_windows: None,
             tcp_buffers: None,
         }
@@ -91,19 +88,14 @@ impl BuildCtx {
 
     pub(crate) fn read_file(&self, field: &str, path: &str) -> Result<Vec<u8>, BuildError> {
         read_profile_file(self.home.as_deref(), path)
-            .map_err(|err| BuildError::invalid(format!("{field} {path}: {err}")))
+            .map_err(|err| BuildError::invalid(format!("{field} cannot be read: {err}")))
     }
 }
 
 fn read_profile_file(home: Option<&HomeDir>, path: &str) -> io::Result<Vec<u8>> {
     match home {
         Some(home) => {
-            let resolved = home.confine_profile_file(path).map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!("path is not subpath of home directory: {path}"),
-                )
-            })?;
+            let resolved = home.confine_profile_file(path)?;
             home.read_bounded(&resolved, DEFAULT_RESOURCE_LIMIT)
         }
         None => read_to_vec_bounded(std::fs::File::open(path)?, DEFAULT_RESOURCE_LIMIT),
@@ -128,24 +120,27 @@ pub(crate) fn read_pem_or_file(
 
 #[derive(Debug, thiserror::Error)]
 pub enum BuildError {
+    /// Only this node cannot be used: it needs what this core lacks, or is written wrong in a way
+    /// mihomo meets only when it connects.
     #[error("{0}")]
-    Unsupported(String),
+    Unavailable(String),
+    /// Written wrong in a way mihomo refuses the whole profile for.
     #[error("{0}")]
     Invalid(String),
-    #[error(transparent)]
-    Tls(#[from] TlsError),
+}
+
+impl From<TlsError> for BuildError {
+    fn from(err: TlsError) -> Self {
+        BuildError::Unavailable(err.to_string())
+    }
 }
 
 impl BuildError {
-    pub fn unsupported(message: impl Into<String>) -> Self {
-        BuildError::Unsupported(message.into())
+    pub fn unavailable(message: impl Into<String>) -> Self {
+        BuildError::Unavailable(message.into())
     }
 
     pub fn invalid(message: impl Into<String>) -> Self {
         BuildError::Invalid(message.into())
-    }
-
-    pub fn is_unsupported(&self) -> bool {
-        matches!(self, BuildError::Unsupported(_))
     }
 }

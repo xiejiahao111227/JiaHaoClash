@@ -13,13 +13,15 @@ use concord_netstack::wire::{
     L4Kind, PROTO_TCP, PROTO_UDP, Parsed, finish, parse_packet, pseudo_header, sum_bytes,
 };
 use futures_util::task::AtomicWaker;
+use tokio_util::sync::CancellationToken;
 
 use crate::device::{Device, Keeper};
 use crate::options::TunOptions;
-use crate::route::fake::Recorder;
+pub use crate::route::Op;
+pub use crate::route::fake::{Gate, Recorder};
 use crate::route::{IfaceInfo, Os};
 use crate::runner::{Platform, SelfExclusion, Starting, TunDeps, TunRunner};
-use crate::stack::{Congestion, FlowSink};
+use crate::stack::{Congestion, FlowSink, StackOptions};
 
 struct Ring {
     slots: Vec<Box<[u8]>>,
@@ -133,20 +135,29 @@ impl FakeDevice {
     }
 
     /// Also returns how many packets the stack handed over in place.
-    pub fn offloading(self) -> (OffloadFakeDevice, Arc<AtomicUsize>) {
+    pub fn offloading(self) -> (PartsFakeDevice, Arc<AtomicUsize>) {
+        self.in_parts(true)
+    }
+
+    pub fn gathering(self) -> (PartsFakeDevice, Arc<AtomicUsize>) {
+        self.in_parts(false)
+    }
+
+    fn in_parts(self, checksums: bool) -> (PartsFakeDevice, Arc<AtomicUsize>) {
         let placed = Arc::new(AtomicUsize::new(0));
-        let device = OffloadFakeDevice {
+        let device = PartsFakeDevice {
             device: self,
+            checksums,
             placed: Arc::clone(&placed),
         };
         (device, placed)
     }
 }
 
-/// Completes transport checksums and takes payloads in place, as a Linux TUN with a
-/// virtio-net header does.
-pub struct OffloadFakeDevice {
+/// Takes payloads in place; with `checksums`, as a Linux TUN with a virtio-net header does.
+pub struct PartsFakeDevice {
     device: FakeDevice,
+    checksums: bool,
     placed: Arc<AtomicUsize>,
 }
 
@@ -172,24 +183,32 @@ fn complete_checksum(packet: &mut [u8]) {
     }
 }
 
-impl Device for OffloadFakeDevice {
+impl Device for PartsFakeDevice {
     fn poll_recv(&self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>> {
         self.device.poll_recv(cx, buf)
     }
 
     fn poll_send(&self, cx: &mut Context<'_>, packet: &[u8]) -> Poll<io::Result<usize>> {
         let mut packet = packet.to_vec();
-        complete_checksum(&mut packet);
+        if self.checksums {
+            complete_checksum(&mut packet);
+        }
         self.device.poll_send(cx, &packet)
     }
 
     fn checksum_offload(&self) -> bool {
-        true
+        self.checksums
+    }
+
+    fn sends_parts(&self, _len: usize) -> bool {
+        !self.checksums
     }
 
     fn try_send_parts(&self, parts: &[IoSlice<'_>], _segment: u16) -> io::Result<usize> {
         let mut packet: Vec<u8> = parts.iter().flat_map(|part| part.iter().copied()).collect();
-        complete_checksum(&mut packet);
+        if self.checksums {
+            complete_checksum(&mut packet);
+        }
         let inner = &self.device.inner;
         if !lock(&inner.from_stack).push(&packet) {
             return Err(io::ErrorKind::WouldBlock.into());
@@ -347,10 +366,20 @@ impl FlowSink for Discard {
     fn udp(
         &self,
         _flow: concord_common::FlowKey,
-        _payload: &[u8],
+        _payload: concord_common::UdpPayload<'_>,
         _reply: &Arc<dyn concord_common::UdpReply>,
     ) {
     }
+}
+
+/// The stack on `dev`, without waiting for it to be read.
+pub async fn run_stack(
+    options: StackOptions,
+    dev: impl Device,
+    sink: Arc<dyn FlowSink>,
+    stop: CancellationToken,
+) -> io::Result<()> {
+    crate::stack::prepare(options, dev, sink, stop)?.0.await
 }
 
 /// A generation on a fake device named `tun0`, with the Linux plan of `options` applied to

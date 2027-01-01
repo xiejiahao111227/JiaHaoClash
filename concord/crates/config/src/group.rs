@@ -5,11 +5,11 @@ use indexmap::IndexMap;
 use serde_json::Value;
 
 use crate::Map;
+use crate::builtin::{Builtin, GLOBAL};
 use crate::error::{ConfigError, Result};
 use crate::filter::{self, CompiledFilter};
 use crate::lenient::{Fields, Ignored};
 use crate::net::parse_unsigned_ranges;
-use crate::proxy::ProxyDef;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum GroupKind {
@@ -22,6 +22,18 @@ pub enum GroupKind {
 }
 
 impl GroupKind {
+    pub(crate) const ALL: [GroupKind; 5] = [
+        GroupKind::Select,
+        GroupKind::UrlTest,
+        GroupKind::Fallback,
+        GroupKind::LoadBalance,
+        GroupKind::Smart,
+    ];
+
+    fn from_name(name: &str) -> Option<GroupKind> {
+        Self::ALL.into_iter().find(|kind| kind.as_str() == name)
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             GroupKind::Select => "select",
@@ -80,14 +92,12 @@ pub struct GroupDef {
     pub timeout: u32,
     pub max_failed_times: u32,
     pub empty_fallback: String,
-    pub explicit_empty_fallback: bool,
     pub lazy: bool,
     pub disable_udp: bool,
     pub filter: String,
     pub exclude_filter: String,
     pub exclude_type: String,
     pub expected_status: String,
-    pub include_all: bool,
     pub include_all_proxies: bool,
     pub include_all_providers: bool,
     pub hidden: bool,
@@ -102,6 +112,19 @@ pub struct GroupDef {
     pub builtin_global: bool,
 }
 
+impl GroupDef {
+    /// `of_providers` are the URLs its providers are checked at, in their order.
+    pub fn test_url<'a>(
+        &'a self,
+        of_providers: impl IntoIterator<Item = &'a TestUrl>,
+        default: &'a TestUrl,
+    ) -> &'a TestUrl {
+        let url = self.url.as_ref();
+        url.or_else(|| of_providers.into_iter().next())
+            .unwrap_or(default)
+    }
+}
+
 fn format_error() -> ConfigError {
     ConfigError::new("format error")
 }
@@ -112,12 +135,6 @@ fn interval_is_zero(map: &Map) -> bool {
         Some(Value::String(text)) => text.trim().parse::<u64>().is_ok_and(|n| n == 0),
         Some(value) => value.as_u64() == Some(0),
     }
-}
-
-fn explicit_text<'a>(map: &'a Map, key: &str) -> Option<&'a str> {
-    map.get(key)
-        .and_then(Value::as_str)
-        .filter(|text| !text.is_empty())
 }
 
 fn last_unescaped_colon(text: &str) -> Option<usize> {
@@ -217,33 +234,27 @@ pub fn parse_with_filter(map: &Map) -> Result<(GroupDef, Option<CompiledFilter>)
         timeout: f.u32("timeout").map_err(decode)?,
         max_failed_times: f.u32("max-failed-times").map_err(decode)?,
         empty_fallback: f.string("empty-fallback").map_err(decode)?,
-        explicit_empty_fallback: explicit_text(map, "empty-fallback").is_some(),
         lazy: f.opt_bool("lazy").map_err(decode)?.unwrap_or(true),
         disable_udp: f.boolean("disable-udp").map_err(decode)?,
         filter: f.string("filter").map_err(decode)?,
         exclude_filter: f.string("exclude-filter").map_err(decode)?,
         exclude_type: f.string("exclude-type").map_err(decode)?,
         expected_status: f.string("expected-status").map_err(decode)?,
-        include_all,
         include_all_proxies: include_all || f.boolean("include-all-proxies").map_err(decode)?,
         include_all_providers: include_all || f.boolean("include-all-providers").map_err(decode)?,
         hidden: f.boolean("hidden").map_err(decode)?,
         icon: f.string("icon").map_err(decode)?,
         ..GroupDef::default()
     };
-    def.kind = match type_name.as_str() {
-        "select" => GroupKind::Select,
-        "url-test" => GroupKind::UrlTest,
-        "fallback" => GroupKind::Fallback,
-        "load-balance" => GroupKind::LoadBalance,
-        "smart" => GroupKind::Smart,
-        "relay" => {
-            return Err(ConfigError::new(format!(
+    def.kind = GroupKind::from_name(&type_name).ok_or_else(|| {
+        ConfigError::new(if type_name == "relay" {
+            format!(
                 "unsupported type: The group [{name}] with relay type was removed, please using dialer-proxy instead"
-            )));
-        }
-        other => return Err(ConfigError::new(format!("unsupported type: {other}"))),
-    };
+            )
+        } else {
+            format!("unsupported type: {type_name}")
+        })
+    })?;
     match def.kind {
         GroupKind::UrlTest => {
             def.tolerance = u16::try_from(f.u32("tolerance")?).unwrap_or(u16::MAX);
@@ -305,44 +316,29 @@ impl GroupDef {
             .transpose()
     }
 
-    pub(crate) fn global(
-        proxies: &[ProxyDef],
-        groups: &[GroupDef],
-        extra_builtins: &[&str],
-    ) -> Self {
+    pub(crate) fn global(proxies: &[String], groups: &[GroupDef], extra_builtins: &[&str]) -> Self {
         let mut members = vec!["DIRECT".to_string(), "REJECT".to_string()];
         members.extend(extra_builtins.iter().map(|name| (*name).to_string()));
-        members.extend(proxies.iter().map(|p| p.name.clone()));
+        members.extend(proxies.iter().cloned());
         members.extend(groups.iter().map(|g| g.name.clone()));
         GroupDef {
-            name: "GLOBAL".to_string(),
+            name: GLOBAL.to_string(),
             proxies: members,
             interval_is_zero: true,
-            empty_fallback: "COMPATIBLE".to_string(),
+            empty_fallback: Builtin::Compatible.name().to_string(),
             lazy: true,
             expected_status: "*".to_string(),
+            hidden: true,
             builtin_global: true,
             ..GroupDef::default()
         }
     }
 
-    /// Adds the nodes `include-all` takes and returns the set-aside ones it matched, which mihomo would hold.
-    pub(crate) fn expand_proxies(
-        &mut self,
-        sorted: &[&str],
-        set_aside: &HashSet<String>,
-        filter: Option<CompiledFilter>,
-    ) -> Vec<String> {
+    /// Adds the nodes `include-all` takes.
+    pub(crate) fn expand_proxies(&mut self, sorted: &[&str], filter: Option<CompiledFilter>) {
         let matches = |name: &str| filter.as_ref().is_none_or(|f| f.is_match(name));
         let taken = sorted.iter().filter(|name| matches(name));
         self.proxies.extend(taken.map(|name| (*name).to_string()));
-        let mut aside: Vec<String> = set_aside
-            .iter()
-            .filter(|name| matches(name))
-            .cloned()
-            .collect();
-        aside.sort_unstable();
-        aside
     }
 }
 

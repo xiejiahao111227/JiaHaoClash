@@ -1,5 +1,9 @@
 //! Protocol validation shared by listener and outbound builders.
 
+mod mieru;
+
+pub use mieru::TrafficPattern;
+
 /// mieru's `MaxUserNameLen`, which also bounds a password (`enfein/mieru/v3 v3.38.1`
 /// `apis/constant/user.go:19`, `pkg/appctl/appctlcommon/server.go:56-60`, `client.go:64-68`).
 const MAX_CREDENTIAL: usize = 64;
@@ -18,6 +22,20 @@ pub fn mieru_credentials(username: &str, password: &str) -> Result<(), &'static 
         return Err("user password exceeds 64 bytes");
     }
     Ok(())
+}
+
+/// Whether `quic-versions` admits version 1, the only one served; an empty list does. A name that
+/// is no QUIC version comes back as the error.
+pub fn admits_quic_v1(versions: &[String]) -> Result<bool, &str> {
+    let mut v1 = versions.is_empty();
+    for name in versions {
+        match name.trim().to_ascii_lowercase().replace('_', "-").as_str() {
+            "v1" | "1" | "rfc9000" | "rfc-9000" => v1 = true,
+            "v2" | "2" | "rfc9369" | "rfc-9369" => {}
+            _ => return Err(name),
+        }
+    }
+    Ok(v1)
 }
 
 const SNELL_V6_PSK: std::ops::RangeInclusive<usize> = 12..=255;

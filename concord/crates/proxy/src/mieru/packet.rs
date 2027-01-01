@@ -1,14 +1,14 @@
 use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use concord_common::addr::unmap;
 use concord_common::packet::{PacketSession, recv_packet, send_packet};
 use concord_common::{Address, PacketBuf, Tasks};
-use rand::RngExt;
+use concord_platform::is_unconnected_icmp_report;
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
@@ -20,17 +20,13 @@ use super::meta::{self, META_LEN, Meta, NONCE_LEN, TAG_LEN, invalid};
 use super::padding;
 use super::pattern::Pattern;
 use super::session::Session;
-use super::underlay::{Link, Queues, Wire};
+use super::underlay::{EVENT_QUEUE, Link, OUT_QUEUE, Queues, TICK, Wire, limits};
 use crate::util::lock;
 
 pub(crate) const PACKET_OVERHEAD: usize = NONCE_LEN + META_LEN + TAG_LEN * 2;
 pub(crate) const NON_HEADER: usize = NONCE_LEN + META_LEN + TAG_LEN;
 const KEY_LIFE: Duration = Duration::from_secs(60);
-const IDLE_BASE: Duration = Duration::from_secs(120);
-pub(crate) const TICK: Duration = Duration::from_secs(5);
-pub(crate) const OUT_QUEUE: usize = 32;
 pub(crate) const INBOUND_QUEUE: usize = 256;
-pub(crate) const EVENT_QUEUE: usize = 256;
 pub(crate) const MAX_PADDING: usize = 255;
 
 pub(crate) struct Inbound {
@@ -199,6 +195,7 @@ pub(super) struct PacketUnderlay {
     server: SocketAddr,
     pub(super) datagrams: Datagrams,
     sessions: Mutex<HashMap<u32, mpsc::Sender<Inbound>>>,
+    retired: AtomicBool,
     pub(super) die: CancellationToken,
     born: Instant,
     last_used: Mutex<Instant>,
@@ -223,17 +220,19 @@ impl PacketUnderlay {
         factor: usize,
         tasks: &Tasks,
     ) -> Arc<PacketUnderlay> {
+        let (idle_limit, volume_limit) = limits(factor);
         let underlay = Arc::new_cyclic(|me| PacketUnderlay {
             me: me.clone(),
             socket: socket.into(),
             server,
             datagrams: Datagrams::new(key, user, pattern, mtu),
             sessions: Mutex::new(HashMap::new()),
+            retired: AtomicBool::new(false),
             die: tasks.child_token(),
             born: Instant::now(),
             last_used: Mutex::new(Instant::now()),
-            idle_limit: IDLE_BASE + Duration::from_secs(rand::rng().random_range(0..61)),
-            volume_limit: (512u64 << 20) << factor.min(8),
+            idle_limit,
+            volume_limit,
             bytes: AtomicU64::new(0),
             tasks: tasks.clone(),
         });
@@ -244,11 +243,7 @@ impl PacketUnderlay {
     pub(super) async fn transmit(&self, datagram: &[u8]) -> io::Result<()> {
         match self.socket.send_to(datagram, self.server).await {
             Ok(_) => {}
-            Err(err)
-                if matches!(
-                    err.kind(),
-                    io::ErrorKind::ConnectionRefused | io::ErrorKind::ConnectionReset
-                ) => {}
+            Err(err) if is_unconnected_icmp_report(&err) => {}
             Err(err) => return Err(err),
         }
         self.bytes
@@ -259,6 +254,13 @@ impl PacketUnderlay {
     pub(super) fn remove(&self, id: u32) {
         lock(&self.sessions).remove(&id);
         *lock(&self.last_used) = Instant::now();
+        self.close_once_drained();
+    }
+
+    fn close_once_drained(&self) {
+        if self.retired.load(Ordering::Relaxed) && lock(&self.sessions).is_empty() {
+            self.close();
+        }
     }
 
     fn route(&self, id: u32, segment: Inbound) -> bool {
@@ -427,6 +429,11 @@ impl Wire for PacketUnderlay {
         }
         !(lock(&self.sessions).is_empty() && lock(&self.last_used).elapsed() > self.idle_limit)
     }
+
+    fn retire(&self) {
+        self.retired.store(true, Ordering::Relaxed);
+        self.close_once_drained();
+    }
 }
 
 async fn read_loop(underlay: Arc<PacketUnderlay>) {
@@ -444,10 +451,7 @@ async fn read_loop(underlay: Arc<PacketUnderlay>) {
                 got = underlay.socket.recv_from(&mut buf) => {
                     let (len, from) = match got {
                         Ok(got) => got,
-                        Err(err) if matches!(
-                            err.kind(),
-                            io::ErrorKind::ConnectionRefused | io::ErrorKind::ConnectionReset
-                        ) => continue,
+                        Err(err) if is_unconnected_icmp_report(&err) => continue,
                         Err(err) => return Err(err),
                     };
                     if from.is_some_and(|from| {

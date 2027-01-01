@@ -2,9 +2,11 @@ use std::collections::HashMap;
 
 use serde_json::{Value, json};
 
+use concord_common::addr::bracketed;
+
 use super::plain_url;
 use super::shadowsocks::{decode_ss, decode_ssr};
-use super::urlx::{Link, bracketed, decode_base64_std, decode_base64_url, unique_name};
+use super::urlx::{Link, decode_base64_std, decode_base64_url, unique_name};
 use super::v2ray::{decode_trojan, decode_vless, decode_vmess};
 use crate::Map;
 use crate::error::{ConfigError, Result};
@@ -194,32 +196,31 @@ fn decode_hysteria2(
     map.insert("fingerprint".into(), text(link.get("pinSHA256")));
     map.insert("down".into(), text(link.get("down")));
     map.insert("up".into(), text(link.get("up")));
+    let auth = link
+        .user
+        .as_deref()
+        .map(|user| match &link.password {
+            Some(password) => format!("{user}:{password}"),
+            None => user.to_string(),
+        })
+        .unwrap_or_default();
     if realm {
-        let token = link
-            .user
-            .as_deref()
-            .map(|user| match &link.password {
-                Some(password) => format!("{user}:{password}"),
-                None => user.to_string(),
-            })
-            .unwrap_or_default();
         let realm_id = super::urlx::unescape(link.path.strip_prefix('/').unwrap_or(&link.path));
         let host = if link.port.is_empty() {
-            bracketed(&link.host)
+            bracketed(&link.host).to_string()
         } else {
             format!("{}:{}", bracketed(&link.host), link.port)
         };
         let stun: Vec<Value> = link.all("stun").into_iter().map(text).collect();
         let mut opts = into_map(json!({"enable": true, "server-url": format!("https://{host}")}));
-        insert_text(&mut opts, "token", &token);
+        insert_text(&mut opts, "token", &auth);
         insert_text(&mut opts, "realm-id", &realm_id);
         if !stun.is_empty() {
             opts.insert("stun-servers".into(), Value::Array(stun));
         }
         map.insert("realm-opts".into(), Value::Object(opts));
         insert_text(&mut map, "password", link.get("auth"));
-    } else if let Some(user) = &link.user {
-        let auth = super::urlx::user_text(user, link.password.as_deref());
+    } else {
         insert_text(&mut map, "password", &auth);
     }
     out.push(map);
@@ -276,21 +277,17 @@ fn decode_socks_http(
     } else {
         link.fragment.clone()
     };
-    let (mut username, mut password) = (String::new(), String::new());
-    if let Some(user) = &link.user {
-        let encoded = match &link.password {
-            Some(pass) => format!("{user}:{pass}"),
-            None => user.clone(),
-        };
-        let decoded = decode_base64_std(&encoded)
-            .and_then(|b| String::from_utf8(b).ok())
-            .unwrap_or(encoded);
-        let parts: Vec<&str> = decoded.split(':').collect();
-        username = parts.first().copied().unwrap_or_default().to_string();
-        if parts.len() == 2 {
-            password = parts.get(1).copied().unwrap_or_default().to_string();
-        }
-    }
+    let encoded = match &link.password {
+        Some(_) => None,
+        None => decode_base64_std(link.username()).and_then(|b| String::from_utf8(b).ok()),
+    };
+    let (username, password) = match &encoded {
+        Some(both) => both.split_once(':').unwrap_or((both, "")),
+        None => (
+            link.username(),
+            link.password.as_deref().unwrap_or_default(),
+        ),
+    };
     let kind = if matches!(scheme, "http" | "https") {
         "http"
     } else {
@@ -324,12 +321,12 @@ fn split_hysteria2_ports(line: &str) -> (String, String) {
         Some(i) => auth.split_at(i + 1),
         None => ("", auth),
     };
-    if auth.contains(']') {
-        return (line.to_string(), String::new());
-    }
     let Some(colon) = auth.rfind(':') else {
         return (line.to_string(), String::new());
     };
+    if auth.rfind(']').is_some_and(|end| colon < end) {
+        return (line.to_string(), String::new());
+    }
     let (host, ports) = auth.split_at(colon);
     let ports = ports.trim_start_matches(':');
     if !ports.contains([',', '-']) {

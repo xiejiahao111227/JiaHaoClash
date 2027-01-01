@@ -12,7 +12,8 @@ use bytes::Bytes;
 use concord_common::sync::lock;
 use concord_common::{BoxStream, Stream};
 use concord_transport::{
-    DialFn, GrpcOptions, GunClient, Layer, TransportStack, WsOptions, XhttpClient, XhttpOptions,
+    DialFn, GrpcOptions, GunClient, Layer, TransportStack, WsOptions, XhttpClient,
+    XhttpClientOptions, XhttpDial, XhttpOptions, XhttpSide,
 };
 use sha1::{Digest, Sha1};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex};
@@ -745,10 +746,16 @@ fn xhttp_dial(server: Arc<XhttpServer>) -> DialFn {
 
 fn xhttp_opts(mode: &str) -> XhttpOptions {
     XhttpOptions {
-        host: "cdn.example.com".into(),
-        path: "/xh".into(),
-        mode: mode.into(),
-        sc_min_posts_interval_ms: "5".into(),
+        side: XhttpSide {
+            host: "cdn.example.com".into(),
+            path: "/xh".into(),
+            ..XhttpSide::default()
+        },
+        request: XhttpClientOptions {
+            mode: mode.into(),
+            sc_min_posts_interval_ms: "5".into(),
+            ..XhttpClientOptions::default()
+        },
         ..XhttpOptions::default()
     }
 }
@@ -757,7 +764,7 @@ async fn xhttp_roundtrip(mode: &str) -> Arc<XhttpServer> {
     let server = Arc::new(XhttpServer::default());
     let client = XhttpClient::with_windows(
         xhttp_opts(mode),
-        xhttp_dial(server.clone()),
+        XhttpDial::Tcp(xhttp_dial(server.clone())),
         None,
         concord_common::Tasks::current(Default::default(), Default::default()),
         None,
@@ -802,10 +809,10 @@ async fn xhttp_packet_up_orders_posts_by_sequence() {
 async fn xhttp_packet_up_shutdown_flushes_without_waiting_for_interval() {
     let server = Arc::new(XhttpServer::default());
     let mut opts = xhttp_opts("packet-up");
-    opts.sc_min_posts_interval_ms = "5000".into();
+    opts.request.sc_min_posts_interval_ms = "5000".into();
     let client = XhttpClient::with_windows(
         opts,
-        xhttp_dial(server.clone()),
+        XhttpDial::Tcp(xhttp_dial(server.clone())),
         None,
         concord_common::Tasks::current(Default::default(), Default::default()),
         None,
@@ -844,10 +851,10 @@ async fn xhttp_stream_up_streams_the_upload() {
 async fn xhttp_stream_one_uses_a_single_request() {
     let server = Arc::new(XhttpServer::default());
     let mut opts = xhttp_opts("stream-one");
-    opts.path = "/xh/".into();
+    opts.side.path = "/xh/".into();
     let client = XhttpClient::with_windows(
         opts,
-        xhttp_dial(server.clone()),
+        XhttpDial::Tcp(xhttp_dial(server.clone())),
         None,
         concord_common::Tasks::current(Default::default(), Default::default()),
         None,
@@ -875,7 +882,7 @@ async fn xhttp_rejects_unknown_modes_and_bad_ranges() {
     assert!(
         XhttpClient::with_windows(
             xhttp_opts("mekya"),
-            xhttp_dial(server.clone()),
+            XhttpDial::Tcp(xhttp_dial(server.clone())),
             None,
             concord_common::Tasks::current(Default::default(), Default::default()),
             None
@@ -883,11 +890,11 @@ async fn xhttp_rejects_unknown_modes_and_bad_ranges() {
         .is_err()
     );
     let mut opts = xhttp_opts("packet-up");
-    opts.sc_max_each_post_bytes = "0".into();
+    opts.request.sc_max_each_post_bytes = "0".into();
     assert!(
         XhttpClient::with_windows(
             opts,
-            xhttp_dial(server),
+            XhttpDial::Tcp(xhttp_dial(server)),
             None,
             concord_common::Tasks::current(Default::default(), Default::default()),
             None
@@ -900,10 +907,10 @@ async fn xhttp_rejects_unknown_modes_and_bad_ranges() {
 async fn xhttp_server_errors_reach_the_reader() {
     let server = Arc::new(XhttpServer::default());
     let mut opts = xhttp_opts("packet-up");
-    opts.path = "/other".into();
+    opts.side.path = "/other".into();
     let client = XhttpClient::with_windows(
         opts,
-        xhttp_dial(server),
+        XhttpDial::Tcp(xhttp_dial(server)),
         None,
         concord_common::Tasks::current(Default::default(), Default::default()),
         None,

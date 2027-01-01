@@ -1,5 +1,6 @@
 use super::*;
 use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
+use concord_common::plugin::ShadowTlsVersion;
 
 const ECH_BASE64: GeneralPurpose = GeneralPurpose::new(
     &base64::alphabet::STANDARD,
@@ -20,7 +21,7 @@ pub fn decode_ech_config(config: &str) -> std::result::Result<Vec<u8>, base64::D
     }
 }
 
-pub(super) fn ech_opts(f: &mut Fields<'_>, caps: &Capabilities) -> R<Option<EchOpts>> {
+pub(super) fn ech_opts(f: &mut Fields<'_>) -> R<Option<EchOpts>> {
     let Some(mut e) = f.sub("ech-opts")? else {
         return Ok(None);
     };
@@ -29,15 +30,10 @@ pub(super) fn ech_opts(f: &mut Fields<'_>, caps: &Capabilities) -> R<Option<EchO
         config: e.string("config")?,
         query_server_name: e.string("query-server-name")?,
     };
-    if out.enable {
-        if !caps.ech {
-            return quarantine("option 'ech-opts' is not implemented yet");
-        }
-        if !out.config.is_empty() && decode_ech_config(&out.config).is_err() {
-            return Err(Fail::Hard(ConfigError::new(
-                "base64 decode ech config string failed",
-            )));
-        }
+    if out.enable && !out.config.is_empty() && decode_ech_config(&out.config).is_err() {
+        return Err(Fail::Hard(ConfigError::new(
+            "base64 decode ech config string failed",
+        )));
     }
     Ok(Some(out))
 }
@@ -93,7 +89,7 @@ pub(super) fn jls_plugin(mut f: Fields<'_>) -> R<JlsPlugin> {
     let alpn = if f.has("alpn") {
         f.strings("alpn")?
     } else {
-        vec!["h2".into(), "http/1.1".into()]
+        Vec::from(DEFAULT_ALPN.map(str::to_owned))
     };
     let auth = JlsOpts {
         username: f.req_string("username")?,
@@ -107,8 +103,8 @@ pub(super) fn jls_plugin(mut f: Fields<'_>) -> R<JlsPlugin> {
     Ok(JlsPlugin { host, auth, alpn })
 }
 
-pub(super) fn tls_opts(f: &mut Fields<'_>, name_key: &str, caps: &Capabilities) -> R<TlsOpts> {
-    let mut tls = tls_fields(f, name_key, caps)?;
+pub(super) fn tls_opts(f: &mut Fields<'_>, name_key: &str) -> R<TlsOpts> {
+    let mut tls = tls_fields(f, name_key)?;
     tls.reality = reality_opts(f)?;
     tls.shadow_tls = shadow_tls_layer(f)?.flatten();
     tls.jls = jls_opts(f)?;
@@ -127,32 +123,25 @@ pub(super) fn shadow_tls_layer(f: &mut Fields<'_>) -> R<Option<Option<ShadowTlsL
         return Ok(Some(None));
     }
     let version = if version == 0 { 2 } else { version };
-    let Some(version) = u8::try_from(version).ok().filter(|v| (1..=3).contains(v)) else {
-        return quarantine(format!("shadow-tls: unknown protocol version: {version}"));
+    let Some(version) = ShadowTlsVersion::from_number(version) else {
+        return reject(format!("shadow-tls: unknown protocol version: {version}"));
     };
     Ok(Some(Some(ShadowTlsLayer { password, version })))
 }
 
 /// mihomo reads `reality-opts` on vmess, vless and trojan only.
-pub(super) fn tls_without_reality(
-    f: &mut Fields<'_>,
-    name_key: &str,
-    caps: &Capabilities,
-) -> R<TlsOpts> {
+pub(super) fn tls_without_reality(f: &mut Fields<'_>, name_key: &str) -> R<TlsOpts> {
     f.ignore("reality-opts", "this type does not use REALITY");
-    tls_fields(f, name_key, caps)
+    tls_fields(f, name_key)
 }
 
 /// mihomo ignores `reality-opts` on WebSocket paths when TLS is enabled and no other security
-/// mode conflicts with it (`adapter/outbound/vless.go:157-225`, `:546-556`).
+/// mode conflicts with it (`adapter/outbound/vless.go:159-227`, `:546-556`).
 pub(super) fn ignore_ws_reality(f: &mut Fields<'_>, tls: &TlsOpts, transport: &Transport) {
     if tls.enabled
         && tls.shadow_tls.is_none()
         && tls.jls.is_none()
-        && tls
-            .reality
-            .as_ref()
-            .is_some_and(|r| !r.public_key.is_empty())
+        && tls.is_reality()
         && matches!(transport, Transport::Ws(_))
     {
         f.ignore(
@@ -162,22 +151,26 @@ pub(super) fn ignore_ws_reality(f: &mut Fields<'_>, tls: &TlsOpts, transport: &T
     }
 }
 
-fn tls_fields(f: &mut Fields<'_>, name_key: &str, caps: &Capabilities) -> R<TlsOpts> {
+fn tls_fields(f: &mut Fields<'_>, name_key: &str) -> R<TlsOpts> {
     Ok(TlsOpts {
-        enabled: false,
         server_name: f.string(name_key)?,
         alpn: f.strings("alpn")?,
         alpn_set: f.has("alpn"),
+        client_fingerprint: f.string("client-fingerprint")?,
+        ech: ech_opts(f)?,
+        ..certificates(f)?
+    })
+}
+
+/// The TLS fields every type with TLS reads.
+pub(super) fn certificates(f: &mut Fields<'_>) -> R<TlsOpts> {
+    Ok(TlsOpts {
         skip_cert_verify: f.boolean("skip-cert-verify")?,
         fingerprint: f.string("fingerprint")?,
         certificate: f.string("certificate")?,
         private_key: f.string("private-key")?,
         name_cert_verify: f.string("name-cert-verify")?,
-        client_fingerprint: f.string("client-fingerprint")?,
-        reality: None,
-        jls: None,
-        ech: ech_opts(f, caps)?,
-        shadow_tls: None,
+        ..TlsOpts::default()
     })
 }
 
@@ -188,12 +181,6 @@ pub(super) fn plain_tls(f: &mut Fields<'_>) -> R<TlsOpts> {
     }
     Ok(TlsOpts {
         enabled: f.boolean("tls")?,
-        server_name: f.string("sni")?,
-        skip_cert_verify: f.boolean("skip-cert-verify")?,
-        fingerprint: f.string("fingerprint")?,
-        certificate: f.string("certificate")?,
-        private_key: f.string("private-key")?,
-        name_cert_verify: f.string("name-cert-verify")?,
-        ..TlsOpts::default()
+        ..certificates(f)?
     })
 }

@@ -12,20 +12,24 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use concord_common::{
-    Address, DialCx, DialEnv, Initiator, Outbound, PacketBuf, recv_packet, send_packet,
+    Address, BoxStream, DialCx, DialEnv, Initiator, Outbound, PacketBuf, recv_packet, send_packet,
 };
 use concord_config::proxy::ProxyKind;
-use concord_config::{Capabilities, ProxyParse, parse_proxy};
+use concord_config::{Capabilities, parse_proxy};
 use concord_tls::TrustStore;
 use serde_json::{Value, json};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex};
 
 use self::server::{Fixture, serve_tcp, serve_udp};
+use self::server_obfs::TlsServer;
+use super::SsrUdp;
 use super::chain::Rc4;
 use super::cipher::SsrCipher;
 use super::obfs::ObfsFactory;
-use super::protocol::{ProtocolFactory, adler32};
+use super::protocol::{ProtocolFactory, Sha1V4Decoder, Sha1V4Encoder, adler32};
+use super::stream::codec;
 use crate::ctx::{BuildCtx, BuildError};
+use crate::dgram::Encoder as _;
 use crate::testing::{LoopbackHop, send_round, test_env, test_env_with};
 
 fn pattern(len: usize) -> Vec<u8> {
@@ -58,11 +62,7 @@ fn proxy(port: u16, combo: &Combo, params: (&str, &str)) -> Value {
 }
 
 fn client(proxy: &Value) -> Result<Arc<dyn Outbound>, BuildError> {
-    let ProxyParse::Ok(def) =
-        parse_proxy(proxy.as_object().unwrap(), &Capabilities::full()).unwrap()
-    else {
-        unreachable!()
-    };
+    let def = parse_proxy(proxy.as_object().unwrap(), &Capabilities::full()).unwrap();
     let ProxyKind::Ssr(opts) = &def.kind else {
         unreachable!()
     };
@@ -71,15 +71,7 @@ fn client(proxy: &Value) -> Result<Arc<dyn Outbound>, BuildError> {
 
 fn fixture(port: u16, combo: &Combo, params: (&str, &str)) -> Arc<Fixture> {
     let clock = ctx().clock;
-    let cipher = SsrCipher::pick(
-        if combo.cipher == "none" {
-            "dummy"
-        } else {
-            combo.cipher
-        },
-        "ssr-test-password",
-    )
-    .unwrap();
+    let cipher = SsrCipher::pick(combo.cipher, "ssr-test-password").unwrap();
     let (obfs, overhead) = ObfsFactory::pick(
         combo.obfs,
         "127.0.0.1",
@@ -135,6 +127,57 @@ async fn echo(env: &DialEnv, outbound: &dyn Outbound, size: usize) {
     read.read_to_end(&mut rest).await.unwrap();
     assert!(rest.is_empty(), "the shutdown must end the read half");
     assert_eq!(got, expected, "{size} bytes");
+}
+
+fn datagrams(protocol: &str) -> SsrUdp {
+    let cipher = SsrCipher::pick("aes-128-ctr", "pw").unwrap();
+    let clock = ctx().clock.clone();
+    let protocol = ProtocolFactory::pick(protocol, cipher.key.clone(), 0, "", clock).unwrap();
+    SsrUdp {
+        cipher,
+        protocol: protocol.packet(),
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_datagram_the_socket_refuses_is_sealed_again_in_place() {
+    for protocol in ["origin", "auth_aes128_md5", "auth_aes128_sha1"] {
+        crate::dgram::assert_sealed_anew_in_place(datagrams(protocol), 16).await;
+    }
+    let chacha = super::stream_udp(SsrCipher::pick("chacha20", "pw").unwrap());
+    crate::dgram::assert_sealed_anew_in_place(chacha, 8).await;
+}
+
+#[test]
+fn the_largest_datagram_unseals_to_what_it_was() {
+    let largest = pattern(65507);
+    let dst = Address::new("203.0.113.9", 443);
+    for protocol in ["auth_aes128_md5", "auth_aes128_sha1"] {
+        let codec = datagrams(protocol);
+        let mut pkt = PacketBuf::from_slice(&largest);
+        codec.encode(&mut pkt, &dst).unwrap();
+        codec.unframe().unwrap()(&codec, &mut pkt).unwrap();
+        assert!(pkt.as_slice() == largest, "{protocol}");
+    }
+}
+
+#[test]
+fn a_datagram_without_room_for_its_whole_tail_is_refused_uncut() {
+    let payload = pattern(PacketBuf::CAPACITY - PacketBuf::DEFAULT_HEADROOM - 7);
+    let dst = Address::new("203.0.113.9", 443);
+    for protocol in ["auth_aes128_md5", "auth_aes128_sha1"] {
+        let mut pkt = PacketBuf::take();
+        pkt.extend_from_slice(&payload);
+        assert_eq!(pkt.spare_mut().len(), 7);
+        assert!(datagrams(protocol).encode(&mut pkt, &dst).is_err());
+        assert!(pkt.as_slice().ends_with(&payload), "{protocol}");
+    }
+}
+
+#[test]
+fn a_chain_datagram_is_never_sealed_in_place() {
+    assert!(datagrams("auth_chain_a").unframe().is_none());
 }
 
 async fn udp_echo(env: &DialEnv, outbound: &dyn Outbound) {
@@ -277,6 +320,87 @@ async fn a_round_of_datagrams_is_echoed_under_every_packet_protocol() {
 }
 
 #[tokio::test]
+async fn a_server_that_ends_during_the_obfs_handshake_fails_the_dial() {
+    for obfs in ["random_head", "tls1.2_ticket_auth"] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            assert_ne!(socket.read(&mut [0; 2048]).await.unwrap(), 0);
+        });
+        let combo = Combo {
+            cipher: "aes-128-cfb",
+            obfs,
+            protocol: "origin",
+        };
+        let node = client(&proxy(port, &combo, ("", ""))).unwrap();
+        let env = test_env();
+        let cx = DialCx::new(&env, Initiator::Direct, None);
+        let target = Address::new("echo.example", 7);
+        let dial = tokio::time::timeout(Duration::from_secs(5), node.connect(&cx, &target));
+        assert!(dial.await.unwrap().is_err(), "{obfs}");
+        server.await.unwrap();
+    }
+}
+
+/// Dials the TLS obfuscation to a server that signs its answer with `key` and sends `more` in the
+/// same write.
+async fn answered(key: &[u8], more: &[u8]) -> (std::io::Result<BoxStream>, DuplexStream) {
+    let (factory, _) = ObfsFactory::pick(
+        "tls1.2_ticket_auth",
+        "example.com",
+        443,
+        b"key".to_vec(),
+        16,
+        "",
+        ctx().clock,
+    )
+    .unwrap();
+    let (near, mut far) = duplex(1 << 16);
+    let server = async {
+        let mut tls = TlsServer::greeted(&mut far, b"key".to_vec()).await.unwrap();
+        tls.key = key.to_vec();
+        let mut answer = tls.flight();
+        answer.extend_from_slice(more);
+        far.write_all(&answer).await.unwrap();
+    };
+    let (opened, ()) = tokio::join!(factory.open(Box::new(near)), server);
+    (opened, far)
+}
+
+#[tokio::test]
+async fn a_tls_obfs_answer_signed_with_another_key_fails_the_dial() {
+    let (opened, _far) = answered(b"other", b"").await;
+    assert!(opened.is_err());
+}
+
+#[tokio::test]
+async fn data_that_comes_with_the_obfs_answer_is_read() {
+    let record = b"\x17\x03\x03\x00\x05hello";
+    for split in [record.len(), 7] {
+        let (with_answer, later) = record.split_at(split);
+        let (opened, mut far) = answered(b"key", with_answer).await;
+        let mut stream = opened.unwrap();
+        far.write_all(later).await.unwrap();
+        let mut got = [0; 5];
+        let read = tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut got));
+        read.await.unwrap().unwrap();
+        assert_eq!(&got, b"hello");
+    }
+}
+
+#[tokio::test]
+async fn a_broken_frame_is_never_handed_out() {
+    let (near, mut far) = duplex(1 << 10);
+    let mut stream = codec(near, Sha1V4Encoder(None), Sha1V4Decoder);
+    far.write_all(&[0; 64]).await.unwrap();
+    drop(far);
+    let mut got = [0; 64];
+    assert!(stream.read(&mut got).await.is_err());
+    assert_eq!(stream.read(&mut got).await.unwrap(), 0);
+}
+
+#[tokio::test]
 async fn udp_goes_through_a_dialer_proxy() {
     let combo = Combo {
         cipher: "aes-256-cfb",
@@ -369,7 +493,7 @@ fn unsupported_and_invalid_options_are_reported() {
         err.to_string()
             .contains("not none or a supported stream cipher")
     );
-    assert!(!err.is_unsupported());
+    assert!(matches!(err, BuildError::Invalid(_)));
 
     let mut obfs = base.clone();
     obfs.obfs = "nope";
@@ -453,7 +577,7 @@ const CHACHA_KAT: &str = include_str!("tests/chacha-kat.txt");
 
 #[test]
 fn djb_chacha20_and_xchacha20_match_mihomo_on_the_wire() {
-    use super::stream::Layer as _;
+    use super::stream::Decode as _;
 
     let plain: Vec<u8> = (0..300u32).map(|i| (i * 7) as u8).collect();
     for line in CHACHA_KAT.lines() {
@@ -471,14 +595,12 @@ fn djb_chacha20_and_xchacha20_match_mihomo_on_the_wire() {
         cipher.open_packet(&mut packet).unwrap();
         assert_eq!(packet.as_slice(), plain, "{name} datagram");
 
-        let mut layer = cipher.layer().unwrap();
+        let (_, mut decrypting) = cipher.codecs().unwrap().unwrap();
         let mut decoded = bytes::BytesMut::new();
         let mut input = bytes::BytesMut::new();
         for piece in wire.chunks(5) {
             input.extend_from_slice(piece);
-            layer
-                .decode(&mut input, &mut decoded, &mut Vec::new())
-                .unwrap();
+            decrypting.decode(&mut input, &mut decoded).unwrap();
         }
         assert_eq!(&decoded[..], plain, "{name} stream");
     }

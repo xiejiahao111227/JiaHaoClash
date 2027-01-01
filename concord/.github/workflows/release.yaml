@@ -5,10 +5,10 @@ on:
     tags: ['v*']
   workflow_dispatch:
     inputs:
-      easytier:
-        description: Also build the EasyTier library
-        type: boolean
-        default: false
+      version:
+        description: Product version (X.Y.Z)
+        type: string
+        required: true
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -48,13 +48,17 @@ jobs:
             target: aarch64-pc-windows-msvc
     env:
       TARGET: ${{ matrix.target }}
-      EASYTIER: ${{ inputs.easytier && 'true' || 'false' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - uses: ./.github/actions/go
+      - name: Resolve product version
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: python3 -I tool/publish.py --build-version >> "$GITHUB_ENV"
+
       - uses: ./.github/actions/ca-bundle
 
       - name: Install musl toolchain
@@ -76,42 +80,12 @@ jobs:
             echo "AR_$key=$TARGET-ar"
             echo "BINDGEN_EXTRA_CLANG_ARGS_$key=--sysroot=$PWD/$TARGET/$TARGET/sysroot"
             echo "CARGO_TARGET_${key^^}_LINKER=$TARGET-gcc"
-            # Static musl cannot load the Tailscale or EasyTier shared libraries.
-            echo "CARGO_TARGET_${key^^}_RUSTFLAGS=-Ctarget-feature=-crt-static"
           } >> "$GITHUB_ENV"
 
       - name: Install NASM
         if: matrix.os == 'windows-latest'
         shell: pwsh
         run: choco install nasm --no-progress -y
-
-      - name: Install protoc on Linux
-        if: runner.os == 'Linux' && env.EASYTIER == 'true'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y protobuf-compiler
-
-      - name: Install protoc on macOS
-        if: runner.os == 'macOS' && env.EASYTIER == 'true'
-        run: command -v protoc || brew install protobuf
-
-      - name: Install protoc on Windows
-        if: runner.os == 'Windows' && env.EASYTIER == 'true'
-        shell: pwsh
-        run: choco install protoc --no-progress -y
-
-      - name: Install LLVM-MinGW for cgo
-        if: matrix.os == 'windows-11-arm'
-        shell: pwsh
-        run: |
-          $name = "llvm-mingw-20261202-ucrt-aarch64"
-          $zip = "$env:RUNNER_TEMP\$name.zip"
-          Invoke-WebRequest "https://github.com/mstorsjo/llvm-mingw/releases/download/20261202/$name.zip" -OutFile $zip
-          if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne 'cd0f47fbc4ce22b9b584fc57e0b9a0107fca4230c462c26302415834fa880d0a') {
-            throw "LLVM-MinGW checksum mismatch"
-          }
-          Expand-Archive $zip -DestinationPath $env:RUNNER_TEMP
-          "MINGW_BIN=$env:RUNNER_TEMP\$name\bin" >> $env:GITHUB_ENV
 
       - name: Build native release on Windows
         if: runner.os == 'Windows'
@@ -122,11 +96,11 @@ jobs:
           if ((rustc -vV) -cnotcontains "host: $env:TARGET") { throw "Unexpected Rust host" }
           $arch = if ($env:RUNNER_ARCH -eq 'ARM64') { 'arm64' } else { 'x64' }
           if ($arch -eq 'arm64') {
-            $env:Path = "$env:LIBCLANG_PATH;$env:MINGW_BIN;$env:Path"
-            $tools = 'aarch64-w64-mingw32-clang', 'clang-cl', 'ninja'
+            $env:Path = "$env:LIBCLANG_PATH;$env:Path"
+            $tools = 'clang-cl', 'ninja'
           } else {
             $env:Path = "C:\Program Files\NASM;$env:Path"
-            $tools = 'gcc', 'nasm'
+            $tools = @('nasm')
           }
           $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
           cmd /c "`"$vs\VC\Auxiliary\Build\vcvarsall.bat`" $arch && set" | ForEach-Object {
@@ -135,9 +109,8 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           $link = (Get-Command link.exe).Source
           if ((Split-Path $link) -ne (Split-Path (Get-Command cl.exe).Source)) { throw "Unexpected linker: $link" }
-          Get-Command ($tools + 'link.exe' + 'cl.exe' + 'cargo' + 'rustc' + 'go') | Select-Object -ExpandProperty Source
-          $flags = @(if ($env:EASYTIER -eq 'true') { '--easytier' })
-          cargo run --locked -p xtask -- dist --target "$env:TARGET" --out dist @flags
+          Get-Command ($tools + 'link.exe' + 'cl.exe' + 'cargo' + 'rustc') | Select-Object -ExpandProperty Source
+          cargo run --locked -p xtask -- dist --target "$env:TARGET" --out dist
 
       - name: Build release on Unix
         if: runner.os != 'Windows'
@@ -146,9 +119,7 @@ jobs:
           RUST_HOST: ${{ matrix.host || matrix.target }}
         run: |
           rustc -vV | tr -d '\r' | grep -Fx "host: $RUST_HOST"
-          flags=()
-          if [[ "$EASYTIER" == true ]]; then flags+=(--easytier); fi
-          cargo run --locked -p xtask -- dist --target "$TARGET" --out dist "${flags[@]}"
+          cargo run --locked -p xtask -- dist --target "$TARGET" --out dist
 
       # The userland comes from 24.04: ubuntu-latest's own glibc and libstdc++ may need AVX2.
       - name: Start on a CPU without AVX
@@ -161,36 +132,19 @@ jobs:
             apt-get install -qq -y qemu-user-static > /dev/null
             printf "rules:\n  - MATCH,DIRECT\n" > /tmp/config.yaml
             qemu-x86_64-static -cpu Westmere /dist/concord -t -c /tmp/config.yaml
-            # ld.so only warns about a library it cannot preload.
-            said=$(qemu-x86_64-static -cpu Westmere -E LD_PRELOAD=/dist/libconcord_tsnet.so /usr/bin/sleep 2 2>&1) ||
-              { echo "$said"; exit 1; }
-            if [ -n "$said" ]; then echo "$said"; exit 1; fi
           '
 
       - name: Package
         shell: bash
         run: |
-          version=$(jq -er '.version' dist/dist.json | tr -d '\r')
-          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "v$version" ]]; then
-            rebuild=${GITHUB_REF_NAME#*+}
-            if [[ "$GITHUB_REF_NAME" != "v$version+"* || ! "$rebuild" =~ ^[0-9]+$ ]]; then
-              echo "Expected tag v$version or v$version+N, got $GITHUB_REF_NAME" >&2
-              exit 1
-            fi
-            version+=".$rebuild"
-          fi
+          jq -e --arg version "$CONCORD_VERSION" '.version == $version' dist/dist.json
           core=$(jq -er '.core.file' dist/dist.json | tr -d '\r')
-          tsnet=$(jq -er '.tsnet.file' dist/dist.json | tr -d '\r')
-          members=("$core" "$tsnet" dist.json LICENSE THIRD_PARTY_NOTICES.md)
-          if [[ "$EASYTIER" == true ]]; then
-            easytier=$(jq -er '.easytier.file' dist/dist.json | tr -d '\r')
-            members+=("$easytier")
-          fi
+          members=("$core" dist.json LICENSE THIRD_PARTY_NOTICES.md)
           cp LICENSE THIRD_PARTY_NOTICES.md dist/
           diff <(printf '%s\n' "${members[@]}" | LC_ALL=C sort) <(find dist -mindepth 1 -maxdepth 1 | sed 's|^dist/||' | LC_ALL=C sort)
           mkdir archives
           cd dist
-          asset="../archives/concord-v$version-$TARGET"
+          asset="../archives/concord-v$ASSET_VERSION-$TARGET"
           if [[ "$RUNNER_OS" == Windows ]]; then
             python -m zipfile -c "$asset.zip" "${members[@]}"
             cp "$core" "$asset.exe"
@@ -214,37 +168,27 @@ jobs:
           pattern: archive-*
           merge-multiple: true
       - name: Generate checksums
-        run: |
-          tars=(concord-*.tar.gz) zips=(concord-*.zip) all=(concord-*)
-          set -- "${tars[@]}" "${tars[@]%.tar.gz}" "${zips[@]}" "${zips[@]/%.zip/.exe}"
-          test "$#" -eq 16
-          test "${#all[@]}" -eq 16
-          sha256sum "$@" > SHA256SUMS
+        run: sha256sum concord-* > SHA256SUMS
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: checksums
           path: SHA256SUMS
 
-  draft:
+  publish:
     if: github.event_name == 'push' && github.ref_type == 'tag'
     needs: checksums
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
+          path: release-assets
           merge-multiple: true
-      - name: Create draft release
-        shell: bash
+      - name: Publish verified release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          tars=(concord-*.tar.gz) zips=(concord-*.zip) all=(concord-*)
-          set -- "${tars[@]}" "${tars[@]%.tar.gz}" "${zips[@]}" "${zips[@]/%.zip/.exe}"
-          test "$#" -eq 16
-          test "${#all[@]}" -eq 16
-          sha256sum "$@" | cmp - SHA256SUMS
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --draft \
-            --title "${GITHUB_REF_NAME%%+*}" --notes "Unsigned binaries. macOS builds are not notarized." \
-            "$@" SHA256SUMS
+        run: python3 -I tool/publish.py

@@ -1,20 +1,20 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
 use concord_common::intercept::{
-    ConnInterceptor, ConnMark, ConnTag, DialFailure, HeldConn, InterceptFlow, Offer, Reject, Route,
+    ConnInterceptor, ConnTag, DialFailure, HeldConn, InterceptFlow, Offer, Reject, Route,
     RouteDecision, RoutePlan, RuleLabel, Upstream, UpstreamDialer, UpstreamRequest,
 };
 use concord_common::sync::lock;
 use concord_common::{
-    Address, ConnStep, ConnTiming, CoreEvent, EventSink, FlowMeta, InboundInfo, InboundKind,
-    Network, ScriptNotification,
+    Address, BoxStream, ConnStep, ConnTiming, CoreEvent, Decryption, EventSink, FlowMeta,
+    InboundInfo, InboundKind, Network, ScriptNotification,
 };
 use concord_platform::HomeDir;
 use concord_tls::TrustStore;
@@ -32,9 +32,13 @@ use tokio_rustls::client::TlsStream;
 use crate::config::RawConfig;
 use crate::cron::UtcClock;
 use crate::facade::{Mitm, MitmEnv};
+use crate::limits::HostCeilings;
 use crate::script::ScriptRuntime;
 
+mod logs;
 mod origin;
+
+pub(crate) use logs::{Diagnostics, capture_warnings};
 
 pub(crate) use origin::{
     Handler, Reply, Service, TestServer, echo, full_body, start_server, start_service,
@@ -60,9 +64,16 @@ fn test_conn(id: String, seq: usize) -> Arc<ConnTag> {
     })
 }
 
+impl crate::engine::Core {
+    pub(crate) fn match_tcp(&self, flow: &InterceptFlow) -> bool {
+        self.covers(flow) == Ok(true)
+    }
+}
+
 pub(crate) struct TestHeld {
     conn: Arc<ConnTag>,
-    pub mark: Mutex<Option<ConnMark>>,
+    pub mark: Mutex<Option<Option<Decryption>>>,
+    pub no_request: AtomicBool,
     pub steps: Mutex<Vec<ConnStep>>,
 }
 
@@ -71,13 +82,27 @@ impl HeldConn for TestHeld {
         &self.conn
     }
 
-    fn release(&self, mark: ConnMark) {
-        *lock(&self.mark) = Some(mark);
+    fn release(&self, decryption: Option<Decryption>) {
+        lock(&self.mark).get_or_insert(decryption);
+    }
+
+    fn no_request(&self) {
+        self.no_request.store(true, Ordering::SeqCst);
     }
 
     fn mark(&self, step: ConnStep) {
         lock(&self.steps).push(step);
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Fault {
+    Route,
+    Dial,
+    Refused,
+    Cut,
+    /// The connection opens and nothing ever answers on it.
+    Silent,
 }
 
 pub(crate) struct TestDialer {
@@ -96,10 +121,16 @@ pub(crate) struct TestDialer {
     pub held: Mutex<Vec<Arc<TestHeld>>>,
     /// The next route tells the first and waits for the second.
     pub stall: Mutex<Option<(Arc<Notify>, Arc<Notify>)>>,
+    pub faults: Mutex<VecDeque<Fault>>,
+    silent: Mutex<Vec<DuplexStream>>,
     next: AtomicUsize,
 }
 
 impl TestDialer {
+    fn fault(&self, of: &[Fault]) -> Option<Fault> {
+        lock(&self.faults).pop_front_if(|fault| of.contains(fault))
+    }
+
     pub fn new(target: SocketAddr) -> Arc<TestDialer> {
         Arc::new_cyclic(|self_ref| TestDialer {
             self_ref: self_ref.clone(),
@@ -114,6 +145,8 @@ impl TestDialer {
             routed: Mutex::default(),
             held: Mutex::default(),
             stall: Mutex::default(),
+            faults: Mutex::default(),
+            silent: Mutex::default(),
             next: AtomicUsize::new(1),
         })
     }
@@ -145,7 +178,7 @@ impl TestDialer {
             .collect()
     }
 
-    pub fn marks(&self) -> Vec<Option<ConnMark>> {
+    pub fn marks(&self) -> Vec<Option<Option<Decryption>>> {
         lock(&self.held)
             .iter()
             .map(|held| *lock(&held.mark))
@@ -170,20 +203,37 @@ impl RoutePlan for TestPlan {
             .upgrade()
             .ok_or_else(|| io::Error::other("test dialer dropped"))?;
         lock(&dialer.flows).push((request.flow.clone(), request.hold));
-        let stream = tokio::net::TcpStream::connect(self.target).await?;
+        let stream: BoxStream =
+            match dialer.fault(&[Fault::Dial, Fault::Refused, Fault::Cut, Fault::Silent]) {
+                None | Some(Fault::Route) => {
+                    Box::new(tokio::net::TcpStream::connect(self.target).await?)
+                }
+                Some(Fault::Dial) => return Err(io::Error::from(io::ErrorKind::TimedOut).into()),
+                Some(Fault::Refused) => {
+                    let kind = io::ErrorKind::ConnectionRefused;
+                    return Err(concord_common::mesh::Refused::error(kind, "refused").into());
+                }
+                Some(Fault::Cut) => Box::new(tokio::io::duplex(1 << 14).0),
+                Some(Fault::Silent) => {
+                    let (near, far) = tokio::io::duplex(1 << 14);
+                    lock(&dialer.silent).push(far);
+                    Box::new(near)
+                }
+            };
         let seq = dialer.next.fetch_add(1, Ordering::SeqCst);
         let conn = test_conn(format!("conn-{seq}"), seq);
         let held = request.hold.then(|| {
             let held = Arc::new(TestHeld {
                 conn: conn.clone(),
                 mark: Mutex::new(None),
+                no_request: AtomicBool::new(false),
                 steps: Mutex::default(),
             });
             lock(&dialer.held).push(held.clone());
             held as Arc<dyn HeldConn>
         });
         Ok(Upstream {
-            stream: Box::new(stream),
+            stream,
             conn: Some(conn),
             held,
         })
@@ -197,6 +247,9 @@ impl UpstreamDialer for TestDialer {
         if let Some((entered, resume)) = stall {
             entered.notify_one();
             resume.notified().await;
+        }
+        if self.fault(&[Fault::Route]).is_some() {
+            return Err(io::Error::from(io::ErrorKind::TimedOut).into());
         }
         let host = crate::engine::host_of(&request.flow);
         let url = request.http.as_ref().map(|http| http.url.to_string());
@@ -326,7 +379,7 @@ pub(crate) fn target_from_def(
     def: concord_config::mitm::MitmDef,
     trust: Arc<TrustStore>,
 ) -> crate::PrepareTarget {
-    let limits = crate::resolve_limits(def.limits).unwrap();
+    let limits = crate::resolve_limits(def.limits, None).unwrap().0;
     crate::PrepareTarget::from_def(
         def,
         limits,
@@ -334,6 +387,16 @@ pub(crate) fn target_from_def(
         std::collections::HashMap::new(),
         Default::default(),
     )
+}
+
+impl crate::config::Config {
+    pub(crate) fn script_names(&self) -> Vec<&str> {
+        self.rules
+            .scripts
+            .iter()
+            .map(|script| script.name.as_str())
+            .collect()
+    }
 }
 
 /// A section that decrypts `example.test`, with the keys of `extra` added.
@@ -352,6 +415,7 @@ pub(crate) struct Rig {
     pub mitm: Mitm,
     pub dialer: Arc<TestDialer>,
     pub notices: Arc<Notices>,
+    ceilings: Option<HostCeilings>,
     _home: tempfile::TempDir,
     pub root: CertificateDer<'static>,
 }
@@ -363,8 +427,12 @@ impl Rig {
         self.config_def(def).await
     }
 
+    fn limits(&self, raw: crate::RawLimits) -> Result<crate::Limits, crate::LimitError> {
+        crate::resolve_limits(raw, self.ceilings.as_ref()).map(|(limits, _)| limits)
+    }
+
     pub async fn config_def(&self, def: concord_config::mitm::MitmDef) -> Vec<String> {
-        let limits = match crate::resolve_limits(def.limits) {
+        let limits = match self.limits(def.limits) {
             Ok(limits) => limits,
             Err(err) => return vec![err.to_string()],
         };
@@ -386,7 +454,9 @@ impl Rig {
             Ok(prepared) => prepared,
             Err(err) => return vec![err.to_string()],
         };
-        self.mitm.commit(prepared, tasks).all_errors
+        let errors = prepared.all_errors();
+        let _ = self.mitm.commit(prepared, tasks);
+        errors
     }
 
     /// As `config`, with the engine running on `tasks`, as the host's apply does.
@@ -397,7 +467,7 @@ impl Rig {
     ) -> Vec<String> {
         let raw: RawConfig = serde_json::from_value(value).unwrap();
         let def = concord_config::mitm::MitmDef::read(&raw);
-        let limits = match crate::resolve_limits(def.limits) {
+        let limits = match self.limits(def.limits) {
             Ok(limits) => limits,
             Err(err) => return vec![err.to_string()],
         };
@@ -418,7 +488,7 @@ impl Rig {
             Ok(prepared) => prepared,
             Err(err) => return vec![err.to_string()],
         };
-        self.mitm.commit(prepared, tasks).errors
+        self.mitm.commit(prepared, tasks)
     }
 
     /// An HTTP/1.1 client of `example.test` on a connection the engine decrypts.
@@ -452,7 +522,10 @@ impl Rig {
 }
 
 pub(crate) fn rig_for(server: &TestServer, runtime: Option<Arc<dyn ScriptRuntime>>) -> Rig {
-    let mut rig = rig_without_ca(server, runtime);
+    with_ca(rig_without_ca(server, runtime))
+}
+
+pub(crate) fn with_ca(mut rig: Rig) -> Rig {
     let info = rig.mitm.generate_certificate().unwrap();
     let (_, pem) = x509_parser::pem::parse_x509_pem(info.pem.as_bytes()).unwrap();
     rig.root = CertificateDer::from(pem.contents);
@@ -465,22 +538,36 @@ pub(crate) fn rig_without_ca(server: &TestServer, runtime: Option<Arc<dyn Script
 
 /// As `rig_without_ca`, for an origin the test serves itself.
 pub(crate) fn rig_dialing(origin: SocketAddr, runtime: Option<Arc<dyn ScriptRuntime>>) -> Rig {
+    rig_within(origin, runtime, None, None)
+}
+
+pub(crate) fn rig_within(
+    origin: SocketAddr,
+    runtime: Option<Arc<dyn ScriptRuntime>>,
+    ceilings: Option<HostCeilings>,
+    memory: Option<crate::MemoryLine>,
+) -> Rig {
     let home = tempfile::tempdir().unwrap();
     let dialer = TestDialer::new(origin);
     let notices = Arc::new(Notices::default());
-    let mitm = Mitm::new(MitmEnv {
+    let env = MitmEnv {
+        ceilings,
+        memory,
         home: Arc::new(HomeDir::new(home.path())),
-        trust: TrustStore::new(&[], Vec::new()),
         dialer: dialer.clone(),
         clock: Arc::new(UtcClock),
-        runtime,
         events: notices.clone(),
         tasks: concord_common::Tasks::current(Default::default(), Default::default()),
-    });
+    };
+    let mitm = match runtime {
+        Some(runtime) => Mitm::with_runtime(env, Some(runtime)),
+        None => Mitm::new(env),
+    };
     Rig {
         mitm,
         dialer,
         notices,
+        ceilings,
         _home: home,
         root: CertificateDer::from(Vec::new()),
     }
@@ -680,63 +767,13 @@ pub(crate) async fn post_undeclared(rig: &Rig, encoding: &str, body: Bytes) -> i
     collected.map(drop).map_err(io::Error::other)
 }
 
-/// Takes all but `free` bytes of the body pool, once the handshakes before gave theirs
-/// back. A pool small enough to be filled by a test body cannot hold a ClientHello.
+/// Takes all but `free` bytes of the body pool, once nothing else holds any.
 pub(crate) async fn leave_free(
     pool: &Arc<crate::body_pool::BodyPool>,
     free: usize,
 ) -> crate::body_pool::BodyPermit {
     assert!(concord_test_support::eventually(|| pool.used() == 0).await);
     pool.try_acquire(pool.limit() - free).unwrap()
-}
-
-/// What the engine's own diagnostics have said since a test first asked, on every thread, since a
-/// script speaks from its own. A test looks for markers that are its alone.
-#[derive(Clone, Default)]
-pub(crate) struct Diagnostics(Arc<Mutex<String>>);
-
-impl Diagnostics {
-    pub(crate) fn installed() -> Diagnostics {
-        static SAID: std::sync::LazyLock<Diagnostics> = std::sync::LazyLock::new(|| {
-            let said = Diagnostics::default();
-            tracing::subscriber::set_global_default(said.clone()).unwrap();
-            said
-        });
-        SAID.clone()
-    }
-
-    pub(crate) fn text(&self) -> String {
-        lock(&self.0).clone()
-    }
-}
-
-impl tracing::field::Visit for Diagnostics {
-    fn record_debug(&mut self, _: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-        use std::fmt::Write;
-        writeln!(lock(&self.0), "{value:?}").unwrap();
-    }
-}
-
-impl tracing::Subscriber for Diagnostics {
-    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
-        metadata.target().starts_with("concord_mitm")
-    }
-
-    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-        tracing::span::Id::from_u64(1)
-    }
-
-    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
-
-    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
-
-    fn event(&self, event: &tracing::Event<'_>) {
-        event.record(&mut self.clone());
-    }
-
-    fn enter(&self, _: &tracing::span::Id) {}
-
-    fn exit(&self, _: &tracing::span::Id) {}
 }
 
 /// A body whose rewrite stops inside `apply_rules`, on the thread running it: the first rule

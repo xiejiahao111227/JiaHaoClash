@@ -1,6 +1,6 @@
 use concord_common::mesh;
 use concord_proto::types::{
-    MeshLogin, MeshNetwork, MeshPath, MeshPeer, MeshPingResult, MeshState, MeshStatus,
+    MeshLogin, MeshLoginBy, MeshNetwork, MeshPath, MeshPeer, MeshPingResult, MeshState, MeshStatus,
 };
 
 fn peer(peer: mesh::MeshPeer) -> MeshPeer {
@@ -17,6 +17,13 @@ fn peer(peer: mesh::MeshPeer) -> MeshPeer {
         routes: peer.routes,
         rx: peer.rx,
         tx: peer.tx,
+    }
+}
+
+pub fn mesh_login_by(by: MeshLoginBy) -> mesh::MeshLoginBy {
+    match by {
+        MeshLoginBy::Link => mesh::MeshLoginBy::Link,
+        MeshLoginBy::AuthKey => mesh::MeshLoginBy::AuthKey,
     }
 }
 
@@ -49,7 +56,6 @@ pub fn mesh_ping(ping: mesh::MeshPing) -> MeshPingResult {
     let (path, via) = match ping.path {
         mesh::MeshPath::Direct(endpoint) => (MeshPath::Direct, endpoint),
         mesh::MeshPath::Relay(region) => (MeshPath::Relay, region),
-        mesh::MeshPath::Peer(name) => (MeshPath::Peer, name),
     };
     MeshPingResult {
         latency_us: u64::try_from(ping.latency.as_micros()).unwrap_or(u64::MAX),

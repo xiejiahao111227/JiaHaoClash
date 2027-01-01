@@ -25,7 +25,6 @@ pub(super) struct ServerUdpRole {
 
 impl SessionRole for ServerUdpRole {
     const KINDS: &'static Kinds = &meta::SERVER;
-    const DEFER_DATA: bool = false;
     const REPLY_OPEN_ON_IN: bool = true;
 
     fn die(&self) -> &CancellationToken {
@@ -60,7 +59,7 @@ impl SessionRole for ServerUdpRole {
         let socket = self.socket.clone();
         let bound_v6 = self.bound_v6;
         let peer = self.peer;
-        self.tasks.spawn_detached(async move {
+        self.tasks.spawn(async move {
             if let Some(socket) = socket.upgrade() {
                 let _ = send_datagram(&socket, bound_v6, &datagram, peer).await;
             }

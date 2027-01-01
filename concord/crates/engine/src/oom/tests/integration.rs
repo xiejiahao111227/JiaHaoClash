@@ -51,7 +51,7 @@ async fn watchdog_critical_evicts_the_production_smux_session_and_allows_a_new_o
     let source = ControllableSource::new(false, sample(10 * MIB, None));
     let (watchdog, tracker) = fx.watchdog(source.clone());
     watchdog.apply(Some(limit(100 * MIB)));
-    let runtime = fx.engine.shared.tunnel.runtime().unwrap();
+    let runtime = fx.engine.env.tunnel.runtime().unwrap();
     let outbound = match runtime.outbounds.node("muxnode").unwrap() {
         concord_group::Node::Leaf(leaf) => leaf.outbound().clone(),
         concord_group::Node::Group(_) => panic!("muxnode must be a leaf"),
@@ -121,14 +121,14 @@ async fn mitm_rebuild_inherits_arbiter_pressure_without_resurrecting_or_downgrad
     let dir3 = tempfile::tempdir().unwrap();
     let fx = EngineFixture::new_async().await;
     fx.engine.set_pressure(3);
-    assert_eq!(fx.engine.mitm().pressure(), 3);
+    assert_eq!(fx.engine.mitm().pressure(), 2);
 
     fx.engine.set_pressure(1);
     fx.engine
         .init_async(dir2.path().to_str().unwrap(), 0)
         .await
         .unwrap();
-    assert_eq!(fx.engine.mitm().pressure(), 3);
+    assert_eq!(fx.engine.mitm().pressure(), 2);
 
     tokio::time::pause();
     tokio::time::advance(Duration::from_secs(61)).await;
@@ -157,6 +157,62 @@ async fn manual_release_drains_pools_without_resetting_outbounds() {
 
     assert_eq!(resets.load(Ordering::SeqCst), 0);
     assert_all_pools_drained(&tun_pool);
+    fx.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_connection_past_the_line_is_relayed_and_has_an_unarmed_watchdog_sample_at_once() {
+    use concord_common::intercept::{InterceptFlow, Offer};
+
+    let _guard = PROCESS_PRESSURE_LOCK.lock().await;
+    let mut host = crate::HostProfile::native();
+    host.resources.memory = Some(crate::MemoryBudget {
+        limit: 3.try_into().unwrap(),
+        safety_margin: 1.try_into().unwrap(),
+    });
+    let fx = EngineFixture::on(host).await;
+    fx.setup_yaml(
+        "mitm:\n  enable: true\n  hostname: [example.test]\n",
+        CoreOptions::default(),
+    )
+    .await;
+    let source = ControllableSource::new(false, sample(10 * MIB, None));
+    let (watchdog, tracker) = fx.watchdog(source.clone());
+    let wake = fx.engine.memory.pressure().wake().clone();
+    let connect = async || {
+        let flow = InterceptFlow::to_dst(
+            concord_common::FlowMeta {
+                network: concord_common::Network::Tcp,
+                inbound: concord_common::InboundInfo::new(concord_common::InboundKind::Http),
+                src: "127.0.0.1:40000".parse().unwrap(),
+                dst: Address::new("example.test", 80),
+                dscp: 0,
+            },
+            concord_common::ConnTiming::start(),
+        );
+        let interceptor = fx.engine.mitm().interceptor().unwrap();
+        let (_client, stream) = tokio::io::duplex(64);
+        let request = b"GET / HTTP/1.1\r\nHost: example.test\r\n\r\n";
+        let offer = interceptor.offer(&flow, Box::new(stream), request.to_vec());
+        assert!(matches!(offer.await, Offer::Declined { .. }));
+    };
+
+    watchdog.apply(Some(limit(100 * MIB)));
+    source.wait_for_next_sample(0).await;
+    *lock(&source.current) = sample(92 * MIB, None);
+    connect().await;
+    wait_for_pressure(MemoryPressure::Warning).await;
+
+    let arbiter = fx.engine.memory.pressure();
+    watchdog.stop();
+    finish_tasks(tracker).await;
+    let armed = CancellationToken::new();
+    arbiter.with_watchdog_action(&armed, |levels| {
+        arbiter.write_watchdog_locked(levels, MemoryPressure::Warning);
+    });
+    connect().await;
+    assert!(poll_once(&mut Box::pin(wake.notified())).await.is_pending());
+    arbiter.retire_watchdog(&armed);
     fx.engine.shutdown().await;
 }
 
@@ -206,7 +262,7 @@ async fn watchdog_closes_connections_resets_outbounds_clears_dns_and_drains_pool
     )
     .await;
 
-    let runtime = fx.engine.shared.tunnel.runtime().unwrap();
+    let runtime = fx.engine.env.tunnel.runtime().unwrap();
     let ips1 = runtime
         .dns
         .lookup(

@@ -4,8 +4,10 @@ mod delays;
 mod dialing;
 mod etag;
 mod groups;
+mod idle;
 mod providers;
 mod public_suffix;
+mod retest;
 mod selection_alg;
 mod smart;
 mod smart_clock;
@@ -24,12 +26,12 @@ use std::time::Duration;
 use async_trait::async_trait;
 use concord_common::sync::lock;
 use concord_common::{
-    Address, BoxStream, CoreEvent, DialCx, DialEnv, EventSink, FlowMeta, HostResolver, InboundInfo,
-    InboundKind, Initiator, IpVersion, LookupIps, Network, Outbound, OutboundInfo, OutboundKind,
-    PacketSession, ResourcePhase, SockOpts, SocketFactory,
+    Address, BoxStream, CoreEvent, DialCx, DialEnv, EventSink, Excerpt, FlowMeta, HostResolver,
+    InboundInfo, InboundKind, Initiator, IpVersion, LookupIps, Network, Outbound, OutboundInfo,
+    OutboundKind, PacketSession, ResourcePhase, SockOpts, SocketFactory,
 };
-use concord_config::proxy::{Capabilities, ProxyDef, ProxyParse, parse_proxy};
-use concord_config::{LoadOptions, Profile, load_str};
+use concord_config::proxy::{Capabilities, ProxyDef, ProxyKind, parse_proxy};
+use concord_config::{ConfigError, LoadOptions, Profile, load_str};
 use concord_download::{FetchError, FetchErrorKind, FetchHead, FetchRequest, Fetcher};
 use concord_platform::HomeDir;
 use concord_tls::TrustStore;
@@ -37,9 +39,50 @@ use serde_json::{Map, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::{
-    BuildFailure, Built, Builtin, GroupDeps, NodeFactory, Outbounds, Resolved, RouteMoved,
-    SelectionStore, TestDefaults, Touch,
+    Builtin, GroupDeps, NodeFactory, Outbounds, ProviderError, ProxyProvider, Resolved, Route,
+    RouteMoved, SelectError, SelectionStore, Staged, TestDefaults, Touch,
 };
+
+impl Outbounds {
+    pub async fn select(&self, group: &str, proxy: &str) -> Result<bool, SelectError> {
+        let staged = self.stage_selection(group, proxy)?;
+        self.probe_selection(&staged).await;
+        Ok(self.settle_selection(staged))
+    }
+
+    pub fn stage_selection(&self, group: &str, proxy: &str) -> Result<Staged, SelectError> {
+        Ok(self.publish_selection(self.prepare_selection(group, proxy)?))
+    }
+}
+
+impl ProxyProvider {
+    pub async fn definition(
+        &self,
+        name: &str,
+    ) -> Result<Option<Map<String, Value>>, ProviderError> {
+        let snapshot = self.nodes();
+        let Some(index) = snapshot.winner(name) else {
+            return Ok(None);
+        };
+        self.definition_at(snapshot, index).await.map(Some)
+    }
+
+    pub async fn initial(&self) -> Result<bool, ProviderError> {
+        crate::Contents::initial(self).await
+    }
+
+    pub async fn scheduled_pull(&self) -> bool {
+        self.resource.scheduled_pull(self).await
+    }
+
+    pub async fn update_with_log(&self) -> bool {
+        self.resource.update_with_log(self).await
+    }
+
+    pub fn failure_count(&self) -> u32 {
+        self.resource.failures.load(Ordering::Relaxed)
+    }
+}
 
 pub struct Behavior {
     pub delay: Mutex<Duration>,
@@ -50,6 +93,7 @@ pub struct Behavior {
     pub requests: AtomicUsize,
     pub last_request: Mutex<String>,
     pub dialer: Mutex<Option<String>>,
+    pub on_reset: Mutex<Option<Box<dyn Fn() + Send>>>,
 }
 
 impl Default for Behavior {
@@ -63,6 +107,7 @@ impl Default for Behavior {
             requests: AtomicUsize::new(0),
             last_request: Mutex::new(String::new()),
             dialer: Mutex::new(None),
+            on_reset: Mutex::new(None),
         }
     }
 }
@@ -112,6 +157,12 @@ impl FakeNode {
 impl Outbound for FakeNode {
     fn info(&self) -> &OutboundInfo {
         &self.info
+    }
+
+    fn reset_sessions(&self) {
+        if let Some(hook) = lock(&self.behavior.on_reset).as_ref() {
+            hook();
+        }
     }
 
     fn link_changed(&self) {
@@ -170,6 +221,12 @@ impl Outbound for FakeNode {
     }
 }
 
+pub fn unavailable_node(def: &ProxyDef) -> Arc<dyn Outbound> {
+    let trust = TrustStore::new(b"", Vec::new());
+    let ctx = concord_proxy::BuildCtx::new(trust, test_tasks());
+    concord_proxy::build_outbound(def, &ctx).unwrap()
+}
+
 pub struct FakeFactory {
     pub book: Arc<Book>,
 }
@@ -182,19 +239,14 @@ impl FakeFactory {
 
 impl NodeFactory for FakeFactory {
     fn builtin(&self, which: Builtin) -> Arc<dyn Outbound> {
-        let (name, kind) = match which {
-            Builtin::Direct => ("DIRECT", OutboundKind::Direct),
-            Builtin::Reject => ("REJECT", OutboundKind::Reject),
-            Builtin::RejectReply(name) => (name, OutboundKind::Reject),
-            Builtin::RejectDrop => ("REJECT-DROP", OutboundKind::RejectDrop),
-            Builtin::Compatible => ("COMPATIBLE", OutboundKind::Compatible),
-            Builtin::Pass => ("PASS", OutboundKind::Pass),
-            Builtin::PassRule => ("PASS-RULE", OutboundKind::PassRule),
-        };
-        FakeNode::outbound(name, kind, true, self.book.get(name))
+        let name = which.name();
+        FakeNode::outbound(name, which.kind(), true, self.book.get(name))
     }
 
-    fn build_def(&self, def: &ProxyDef) -> Result<Arc<dyn Outbound>, BuildFailure> {
+    fn build_def(&self, def: &ProxyDef) -> Result<Arc<dyn Outbound>, ConfigError> {
+        if matches!(def.kind, ProxyKind::Unavailable(_)) {
+            return Ok(unavailable_node(def));
+        }
         let outbound = self.node(&def.name);
         if !def.common.dialer_proxy.is_empty() {
             *lock(&self.book.get(&def.name).dialer) = Some(def.common.dialer_proxy.clone());
@@ -206,18 +258,10 @@ impl NodeFactory for FakeFactory {
         &self,
         map: &Map<String, Value>,
         parsed: &mut dyn FnMut(&mut ProxyDef),
-    ) -> Result<Built, String> {
-        match parse_proxy(map, &Capabilities::full()).map_err(|err| err.to_string())? {
-            ProxyParse::Quarantined { name, kind, reason } => {
-                Ok(Built::Quarantined { name, kind, reason })
-            }
-            ProxyParse::Ok(mut def) => {
-                parsed(&mut def);
-                Ok(Built::Node(
-                    self.build_def(&def).map_err(|err| err.message)?,
-                ))
-            }
-        }
+    ) -> Result<Arc<dyn Outbound>, ConfigError> {
+        let mut def = parse_proxy(map, &Capabilities::full())?;
+        parsed(&mut def);
+        self.build_def(&def)
     }
 }
 
@@ -573,6 +617,23 @@ impl Rig {
         Rig::try_on(&profile(yaml), store, None, tasks).unwrap_or_else(|err| panic!("build: {err}"))
     }
 
+    /// With the nodes the core builds, and `files` for the providers to load.
+    pub fn real(profile: &Profile, files: &[(&str, &str)]) -> Rig {
+        let make = |_| -> Arc<dyn NodeFactory> {
+            let trust = TrustStore::new(b"", Vec::new());
+            let ctx = concord_proxy::BuildCtx::new(trust, test_tasks());
+            Arc::new(crate::ProxyFactory::new(ctx, Capabilities::full()))
+        };
+        let store = Arc::new(SelectionStore::new());
+        let rig =
+            Rig::try_on_with_factory(profile, store, None, test_tasks(), Some(Box::new(make)))
+                .unwrap_or_else(|err| panic!("build: {err}"));
+        for (name, text) in files {
+            std::fs::write(rig._dir.path().join(name), text).unwrap();
+        }
+        rig
+    }
+
     pub fn with_factory(
         yaml: &str,
         factory: impl FnOnce(Arc<Book>) -> Arc<dyn NodeFactory> + 'static,
@@ -616,6 +677,10 @@ impl Rig {
             Some(make) => make(book.clone()),
             None => Arc::new(FakeFactory { book: book.clone() }),
         };
+        let mesh = profile.mesh.tailscale.iter().map(|_| {
+            let name = concord_common::mesh::TAILSCALE;
+            FakeNode::outbound(name, OutboundKind::Tailscale, true, book.get(name))
+        });
         let deps = GroupDeps {
             selections: store.clone(),
             env: Arc::new(move |nodes| DialEnv {
@@ -636,9 +701,10 @@ impl Rig {
             home: home.clone(),
             trust: TrustStore::new(b"", Vec::new()),
             factory,
-            extra_builtins: Vec::new(),
+            extra_builtins: mesh.collect(),
             tasks,
             etag_support: profile.general.etag_support,
+            memory: keep.map_or_else(Arc::default, |rig| rig.out.shared.memory.clone()),
         };
         let out = Outbounds::build(&mut profile.clone(), deps)?;
         Ok(Rig {
@@ -651,6 +717,49 @@ impl Rig {
             defaults,
             _dir: dir,
         })
+    }
+
+    /// The names as the members of these outbounds carry them, which is how a dial names them.
+    pub fn dialed(&self, names: &[impl AsRef<str>]) -> Vec<Arc<str>> {
+        let own = |name: &str| Some(self.out.node(name)?.name().clone());
+        let names = names.iter().map(AsRef::as_ref);
+        names
+            .map(|name| own(name).unwrap_or_else(|| Arc::from(name)))
+            .collect()
+    }
+
+    /// A failure of a flow to `host`, or of one without a site.
+    pub fn smart_failed(
+        &self,
+        chain: &[Arc<str>],
+        host: Option<&str>,
+        err: &io::Error,
+        elapsed: Duration,
+        corroborated: bool,
+    ) {
+        let traffic = host.map_or(
+            crate::Traffic {
+                network: Network::Tcp,
+                site: None,
+            },
+            |host| self.traffic(host),
+        );
+        let failure = crate::DialFailure {
+            err,
+            elapsed,
+            cut: crate::Cut::No,
+            corroborated,
+        };
+        self.out.smart_dial_failed(
+            self.out.network_epoch(),
+            &self.dialed(chain),
+            traffic,
+            &failure,
+        );
+    }
+
+    pub fn traffic(&self, host: &str) -> crate::Traffic {
+        self.out.smart_traffic(&Rig::flow(host), None)
     }
 
     pub fn flow(host: &str) -> FlowMeta {
@@ -673,8 +782,16 @@ impl Rig {
     }
 
     pub fn leaf_at(&self, name: &str, host: &str) -> String {
-        match self.out.resolve(name, &Rig::flow(host), None, Touch::Yes) {
-            Resolved::Route { leaf, .. } | Resolved::Rematch(leaf) => leaf.info().name.to_string(),
+        self.leaf_touching(name, host, Touch::Yes)
+    }
+
+    pub fn peek(&self, name: &str, host: &str) -> String {
+        self.leaf_touching(name, host, Touch::Peek)
+    }
+
+    fn leaf_touching(&self, name: &str, host: &str, touch: Touch) -> String {
+        match self.out.resolve(name, &Rig::flow(host), None, touch) {
+            Resolved::Route(route) | Resolved::Rematch(route) => route.leaf.info().name.to_string(),
             Resolved::Pass => "<pass>".into(),
             Resolved::PassRule => "<pass-rule>".into(),
             Resolved::Rejected(_) => "<rejected>".into(),
@@ -684,7 +801,9 @@ impl Rig {
 
     pub fn chain(&self, name: &str) -> Vec<String> {
         match self.resolve(name) {
-            Resolved::Route { chain, .. } => chain.iter().map(|name| name.to_string()).collect(),
+            Resolved::Route(Route { chain, .. }) => {
+                chain.iter().map(|name| name.to_string()).collect()
+            }
             _ => Vec::new(),
         }
     }

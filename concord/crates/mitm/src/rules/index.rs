@@ -1,12 +1,12 @@
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
-use aho_corasick::{AhoCorasick, MatchKind};
 use concord_config::mitm::{ScriptKind, delegatable_regex, regex_source, relax};
 use regex::RegexSet;
 use regex_syntax::hir::{Class, Hir, HirKind, Look};
 
 use super::Rules;
+use super::literals::Literals;
 use crate::pattern::Pattern;
 
 /// Which rules of a list a URL may match. Each pattern is looked up by a few literals one of
@@ -17,100 +17,44 @@ use crate::pattern::Pattern;
 /// The index only narrows the list: each candidate's own pattern still decides.
 #[derive(Debug)]
 pub(crate) struct UrlIndex {
-    literals: Option<Literals>,
+    /// ASCII-lowercased, as the URL is before it is looked up, so that they serve patterns
+    /// whether or not those ignore case.
+    literals: Literals,
     regex_set: Option<RegexSet>,
     regex_set_owners: Vec<usize>,
     always_fancy: Vec<usize>,
-    #[cfg(test)]
-    no_literal: Vec<usize>,
-}
-
-/// ASCII-lowercased literals, looked up in the ASCII-lowercased URL, so that one automaton
-/// serves patterns whether or not they ignore case. An automaton that ignores case itself
-/// costs several times as much to build.
-#[derive(Debug)]
-struct Literals {
-    automaton: AhoCorasick,
-    /// Per literal: the rule it stands for, and whether it has to start the URL.
-    owners: Vec<(usize, bool)>,
-}
-
-impl Literals {
-    fn build(literals: &[Vec<u8>], owners: Vec<(usize, bool)>) -> Option<Literals> {
-        if literals.is_empty() {
-            return None;
-        }
-        let automaton = AhoCorasick::builder()
-            .match_kind(MatchKind::Standard)
-            .build(literals)
-            .ok()?;
-        Some(Literals { automaton, owners })
-    }
-
-    fn collect(&self, url: &str, out: &mut Vec<usize>) {
-        for hit in self
-            .automaton
-            .find_overlapping_iter(&url.to_ascii_lowercase())
-        {
-            if let Some(&(index, anchored)) = self.owners.get(hit.pattern().as_usize())
-                && (!anchored || hit.start() == 0)
-            {
-                out.push(index);
-            }
-        }
-    }
-
-    #[cfg(test)]
-    fn heap_bytes(&self) -> usize {
-        self.automaton.memory_usage()
-            + self.owners.capacity() * std::mem::size_of::<(usize, bool)>()
-    }
 }
 
 impl UrlIndex {
     pub(crate) fn new<'p>(patterns: impl IntoIterator<Item = Option<&'p Pattern>>) -> UrlIndex {
-        let mut literals = Vec::new();
-        let mut owners = Vec::new();
+        let mut literals = Literals::default();
         let mut set_sources = Vec::new();
         let mut regex_set_owners = Vec::new();
         let mut always_fancy = Vec::new();
-        #[cfg(test)]
-        let mut no_literal = Vec::new();
 
         for (index, pattern) in patterns.into_iter().enumerate() {
             let Some(pattern) = pattern else {
                 always_fancy.push(index);
-                #[cfg(test)]
-                no_literal.push(index);
                 continue;
             };
             let source = regex_source(pattern.source());
             match lookup(&relax(&source)) {
                 Some(Lookup { found, anchored }) => {
-                    owners.extend(std::iter::repeat_n((index, anchored), found.len()));
-                    literals.extend(found);
-                }
-                None => {
-                    #[cfg(test)]
-                    no_literal.push(index);
-                    match delegatable_regex(&source) {
-                        Some(cooked) => {
-                            set_sources.push(cooked);
-                            regex_set_owners.push(index);
-                        }
-                        None => always_fancy.push(index),
+                    for literal in &found {
+                        literals.add(literal, index, anchored);
                     }
                 }
+                None => match delegatable_regex(&source) {
+                    Some(cooked) => {
+                        set_sources.push(cooked);
+                        regex_set_owners.push(index);
+                    }
+                    None => always_fancy.push(index),
+                },
             }
         }
 
-        let unbuilt: Vec<usize> = owners.iter().map(|(index, _)| *index).collect();
-        let literals = Literals::build(&literals, owners);
-        if literals.is_none() {
-            always_fancy.extend(unbuilt);
-        }
-        always_fancy.sort_unstable();
-        always_fancy.dedup();
+        literals.finish();
 
         let built_set = if set_sources.is_empty() {
             None
@@ -128,21 +72,11 @@ impl UrlIndex {
             regex_set: built_set,
             regex_set_owners,
             always_fancy,
-            #[cfg(test)]
-            no_literal,
         }
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.literals.is_none() && self.regex_set.is_none() && self.always_fancy.is_empty()
-    }
-
-    /// In list order.
-    #[cfg(test)]
-    pub(crate) fn candidates(&self, url: &str) -> Vec<usize> {
-        let mut found = Vec::new();
-        self.collect_candidates(url, &mut found);
-        found
+        self.literals.is_empty() && self.regex_set.is_none() && self.always_fancy.is_empty()
     }
 
     /// Appends candidate indices in ascending list order.
@@ -158,49 +92,14 @@ impl UrlIndex {
                 }
             }
         }
-        if let Some(literals) = &self.literals {
-            literals.collect(url, out);
+        if !self.literals.is_empty() {
+            self.literals
+                .collect(url.to_ascii_lowercase().as_bytes(), out);
         }
         if out.len() > 1 {
             out.sort_unstable();
             out.dedup();
         }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn always(&self) -> &[usize] {
-        &self.no_literal
-    }
-
-    #[cfg(test)]
-    pub(crate) fn always_fancy(&self) -> &[usize] {
-        &self.always_fancy
-    }
-
-    /// The rules looked up by literals.
-    #[cfg(test)]
-    pub(crate) fn literal_owners(&self) -> Vec<usize> {
-        let mut owners: Vec<usize> = self
-            .literals
-            .iter()
-            .flat_map(|literals| literals.owners.iter().map(|(index, _)| *index))
-            .collect();
-        owners.dedup();
-        owners
-    }
-
-    #[cfg(test)]
-    pub(crate) fn regex_set_owners(&self) -> &[usize] {
-        &self.regex_set_owners
-    }
-
-    #[cfg(test)]
-    pub(crate) fn heap_bytes(&self) -> usize {
-        self.literals
-            .iter()
-            .map(Literals::heap_bytes)
-            .sum::<usize>()
-            + self.regex_set_owners.capacity() * std::mem::size_of::<usize>()
     }
 }
 
@@ -353,14 +252,13 @@ fn required(hir: &Hir) -> Option<(Vec<Vec<u8>>, bool)> {
             (found.len() <= MOST && usable(&found)).then_some((found, at_start))
         }
         HirKind::Concat(parts) => {
-            let mut best: Option<(Vec<Vec<u8>>, bool)> = None;
+            let mut best = None;
+            let mut best_strength = 0;
             let mut keep = |found: Vec<Vec<u8>>, at_start: bool| {
-                if usable(&found)
-                    && best
-                        .as_ref()
-                        .is_none_or(|(kept, _)| strength(&found) > strength(kept))
-                {
+                let strength = strength(&found);
+                if usable(&found) && strength > best_strength {
                     best = Some((found, at_start));
+                    best_strength = strength;
                 }
             };
             let mut run: Vec<Vec<u8>> = vec![Vec::new()];
@@ -435,8 +333,6 @@ struct CompiledIndexes {
     rule_scripts: HashMap<Box<str>, usize>,
     dns_scripts: HashMap<Box<str>, usize>,
     event_scripts: HashMap<Box<str>, Vec<usize>>,
-    #[cfg(test)]
-    per_kind: [UrlIndex; 6],
 }
 
 #[derive(Debug, Default)]
@@ -527,23 +423,6 @@ impl Rules {
         let req_index = UrlIndex::new(req_patterns);
         let resp_index = UrlIndex::new(resp_patterns);
 
-        #[cfg(test)]
-        let per_kind = [
-            UrlIndex::new(self.url_rewrites.iter().map(|rule| Some(&rule.pattern))),
-            UrlIndex::new(self.header_rewrites.iter().map(|rule| Some(&rule.pattern))),
-            UrlIndex::new(self.body_rewrites.iter().map(|rule| Some(&rule.pattern))),
-            UrlIndex::new(self.map_locals.iter().map(|rule| Some(&rule.pattern))),
-            UrlIndex::new(self.request_mocks.iter().map(|rule| Some(&rule.pattern))),
-            UrlIndex::new(
-                self.scripts
-                    .iter()
-                    .filter(|s| {
-                        matches!(s.kind, ScriptKind::HttpRequest | ScriptKind::HttpResponse)
-                    })
-                    .map(|s| s.pattern()),
-            ),
-        ];
-
         CompiledIndexes {
             req_index,
             req_refs,
@@ -552,64 +431,7 @@ impl Rules {
             rule_scripts,
             dns_scripts,
             event_scripts,
-            #[cfg(test)]
-            per_kind,
         }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn index_of_url_rewrites(&self) -> &UrlIndex {
-        &self.compiled().per_kind[0]
-    }
-
-    #[cfg(test)]
-    fn lists(&self) -> [(&'static str, usize, &UrlIndex); 6] {
-        let compiled = self.compiled();
-        let http_scripts = self
-            .scripts
-            .iter()
-            .filter(|s| matches!(s.kind, ScriptKind::HttpRequest | ScriptKind::HttpResponse))
-            .count();
-        [
-            (
-                "url-rewrite",
-                self.url_rewrites.len(),
-                &compiled.per_kind[0],
-            ),
-            (
-                "header-rewrite",
-                self.header_rewrites.len(),
-                &compiled.per_kind[1],
-            ),
-            (
-                "body-rewrite",
-                self.body_rewrites.len(),
-                &compiled.per_kind[2],
-            ),
-            ("map-local", self.map_locals.len(), &compiled.per_kind[3]),
-            (
-                "request-mock",
-                self.request_mocks.len(),
-                &compiled.per_kind[4],
-            ),
-            ("script", http_scripts, &compiled.per_kind[5]),
-        ]
-    }
-
-    #[cfg(test)]
-    pub(crate) fn index_report(&self) -> Vec<(&'static str, usize, usize, usize)> {
-        self.lists()
-            .into_iter()
-            .map(|(name, total, index)| (name, total, index.always().len(), index.heap_bytes()))
-            .collect()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn candidate_counts(&self, url: &str) -> Vec<(&'static str, usize)> {
-        self.lists()
-            .into_iter()
-            .map(|(name, _, index)| (name, index.candidates(url).len()))
-            .collect()
     }
 
     /// Builds every list's index now, so that the first request does not.
@@ -694,12 +516,7 @@ impl Rules {
         let idx = match kind {
             ScriptKind::Rule => compiled.rule_scripts.get(name).copied(),
             ScriptKind::Dns => compiled.dns_scripts.get(name).copied(),
-            _ => {
-                return self
-                    .scripts
-                    .iter()
-                    .find(|script| script.kind == kind && script.name == name);
-            }
+            _ => None,
         }?;
         self.scripts.get(idx)
     }
@@ -709,16 +526,5 @@ impl Rules {
             .event_scripts
             .get(event)
             .map_or(&[], Vec::as_slice)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn url_rewrite_candidates(
-        &self,
-        url: &str,
-    ) -> impl Iterator<Item = &super::UrlRewrite> {
-        self.scan_request(url)
-            .url_rewrites
-            .into_iter()
-            .filter_map(|idx| self.url_rewrites.get(idx as usize))
     }
 }

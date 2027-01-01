@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use concord_common::{
-    Address, BoxStream, DialCx, Outbound, OutboundInfo, OutboundKind, PacketBuf, PacketSession,
+    Address, BoxStream, DialCx, Outbound, OutboundInfo, PacketBuf, PacketSession,
 };
 use concord_config::proxy::{ProxyDef, TrojanOpts};
 use sha2::{Digest, Sha224};
@@ -118,6 +118,10 @@ impl Outbound for Trojan {
         self.link.stack.reset_sessions();
     }
 
+    fn idle(&self) -> Option<&dyn concord_common::IdleConnections> {
+        self.link.stack.idle()
+    }
+
     async fn connect(&self, cx: &DialCx<'_>, dst: &Address) -> io::Result<BoxStream> {
         let stream = self.open(cx).await?;
         let head = self.header(CMD_TCP, dst)?;
@@ -174,10 +178,19 @@ impl Encoder for TrojanFrames {
             out.extend_from_slice(pkt.as_slice());
             return Ok(());
         }
+        self.encode_slice_into(pkt.as_slice(), dst, out)
+    }
+
+    fn encode_slice_into(
+        &self,
+        payload: &[u8],
+        dst: &Address,
+        out: &mut Vec<u8>,
+    ) -> io::Result<()> {
         let mark = out.len();
-        let framed = pkt
-            .as_slice()
+        let framed = payload
             .chunks(MAX_PACKET)
+            .chain(payload.is_empty().then_some(payload))
             .try_for_each(|chunk| -> io::Result<()> {
                 let len =
                     u16::try_from(chunk.len()).map_err(|_| io::Error::other("chunk too long"))?;
@@ -258,9 +271,21 @@ pub(crate) fn build_ss_layer(
         "AES-192-CFB" => CipherKind::AES_192_CFB128,
         "AES-256-CFB" => CipherKind::AES_256_CFB128,
         "CHACHA20-IETF" => CipherKind::CHACHA20,
-        _ => {
-            return Err(BuildError::unsupported(format!(
+        "AES-192-GCM"
+        | "AEAD_AES_192_GCM"
+        | "AES-192-CCM"
+        | "AEAD_AES_192_CCM"
+        | "CHACHA8-IETF-POLY1305"
+        | "AEAD_CHACHA8_POLY1305"
+        | "XCHACHA8-IETF-POLY1305"
+        | "AEAD_XCHACHA8_POLY1305" => {
+            return Err(BuildError::unavailable(format!(
                 "trojan ss-opts method {method} is not supported"
+            )));
+        }
+        _ => {
+            return Err(BuildError::invalid(format!(
+                "unknown trojan ss-opts method {method}"
             )));
         }
     };
@@ -294,12 +319,7 @@ pub(crate) fn build(
         ctx,
     )?;
     Ok(Arc::new(Trojan {
-        info: link.egress.info(
-            OutboundKind::Trojan,
-            &opts.server,
-            opts.port,
-            def.common.udp,
-        ),
+        info: link.egress.info(def, &opts.server, opts.port),
         link,
         key: password_key(&opts.password),
         ss: ss_layer(opts)?,

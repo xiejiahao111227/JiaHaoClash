@@ -7,11 +7,10 @@ use concord_config::rule::{Cond, RuleDef};
 
 use super::{Cx, Loc, node_for_cond, node_for_def, regex, rule_target, url_regex};
 use crate::eval::Node;
-use crate::kind::RuleKind;
 use crate::payload::rule_payload;
 use crate::prog::{Op, Prog, host_match};
 use crate::program::CompileError;
-use crate::runs::{CompiledUrl, DomainItem, DomainRun, IpRun, UrlRun};
+use crate::runs::{CompiledUrl, DomainItem, DomainItems, DomainRun, IpRun, UrlRun};
 use crate::table::TableBuilder;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -29,14 +28,13 @@ fn class_of(def: &RuleDef) -> Class {
         | Cond::DomainKeyword(_)
         | Cond::DomainWildcard(_)
         | Cond::DomainRegex(_) => Class::Domain(def.extended),
-        Cond::IpCidr(_) | Cond::IpCidr6(_) => Class::Ip {
-            src: def.src,
-            resolves: !def.no_resolve && !def.src,
-        },
-        Cond::SrcIpCidr(_) => Class::Ip {
-            src: true,
-            resolves: false,
-        },
+        Cond::IpCidr(_) | Cond::IpCidr6(_) | Cond::SrcIpCidr(_) => {
+            let src = def.src || matches!(def.cond, Cond::SrcIpCidr(_));
+            Class::Ip {
+                src,
+                resolves: !def.no_resolve && !src,
+            }
+        }
         Cond::UrlRegex(_) => Class::Url,
         _ => Class::Other,
     }
@@ -50,7 +48,7 @@ struct OpenRun<D> {
     start: usize,
     count: usize,
     held: Vec<D>,
-    domains: Vec<(u32, DomainItem)>,
+    domains: DomainItems,
     nets: Vec<(u32, IpAddr, u8)>,
     urls: Vec<(u32, CompiledUrl)>,
     url_lines: Vec<Box<str>>,
@@ -59,30 +57,36 @@ struct OpenRun<D> {
 impl<D: Borrow<RuleDef>> OpenRun<D> {
     fn new(class: Class, start: usize, cx: &mut Cx<'_>) -> Self {
         if class == Class::Url {
-            cx.demands.http = true;
+            cx.http = true;
         }
         OpenRun {
             class,
             start,
             count: 0,
             held: Vec::new(),
-            domains: Vec::new(),
+            domains: DomainItems::default(),
             nets: Vec::new(),
             urls: Vec::new(),
             url_lines: Vec::new(),
         }
     }
 
-    fn add(&mut self, def: D, merge_min: usize, section: &str) -> Result<(), CompileError> {
+    fn add(
+        &mut self,
+        def: D,
+        merge_min: usize,
+        section: &str,
+        table: &TableBuilder,
+    ) -> Result<(), CompileError> {
         let index = self.start + self.count;
         self.count += 1;
         if self.count > merge_min {
-            return self.add_item(def.borrow(), index, section);
+            return self.add_item(def.borrow(), index, section, table);
         }
         self.held.push(def);
         if self.count == merge_min {
             for (i, def) in std::mem::take(&mut self.held).iter().enumerate() {
-                self.add_item(def.borrow(), self.start + i, section)?;
+                self.add_item(def.borrow(), self.start + i, section, table)?;
             }
         }
         Ok(())
@@ -94,14 +98,22 @@ impl<D: Borrow<RuleDef>> OpenRun<D> {
         self.count += 1;
     }
 
-    fn add_item(&mut self, def: &RuleDef, index: usize, section: &str) -> Result<(), CompileError> {
+    fn add_item(
+        &mut self,
+        def: &RuleDef,
+        index: usize,
+        section: &str,
+        table: &TableBuilder,
+    ) -> Result<(), CompileError> {
         match &def.cond {
             Cond::IpCidr(net) | Cond::IpCidr6(net) | Cond::SrcIpCidr(net) => {
                 self.nets.push((index as u32, net.addr, net.prefix));
             }
             _ => {
                 if let Some(item) = domain_item(def, index, section)? {
-                    self.domains.push((index as u32, item));
+                    let idx = index as u32;
+                    let payload = table.payload(idx).unwrap_or_default();
+                    self.domains.add(idx, item, payload);
                 }
             }
         }
@@ -129,7 +141,6 @@ impl ListBuilder {
     ) -> Result<(), CompileError> {
         let idx = index as u32;
         if let Some(how) = host_match(def) {
-            cx.demands.domain = true;
             self.ops.push(Op::Host {
                 idx,
                 how,
@@ -202,16 +213,11 @@ impl ListBuilder {
         }
         match run.class {
             Class::Domain(extended) => {
-                cx.demands.domain = true;
-                let built = DomainRun::build(start, end, extended, run.domains, &self.table);
+                let built = DomainRun::build(start, end, extended, run.domains);
                 self.domain_runs.push(built);
                 self.ops.push(Op::Domain(self.domain_runs.len() as u32 - 1));
             }
             Class::Ip { src, resolves } => {
-                if !src {
-                    cx.demands.ip = true;
-                    cx.demands.resolve_ip |= resolves;
-                }
                 self.ip_runs
                     .push(IpRun::build(start, end, src, resolves, &run.nets));
                 self.ops.push(Op::Ip(self.ip_runs.len() as u32 - 1));
@@ -278,14 +284,12 @@ impl<D: Borrow<RuleDef>> ListCompiler<D> {
         };
         let mut node = None;
         if class == Class::Other && !cx.is_program() {
-            let demands = cx.demands;
-            node = Some(node_for_def(cx, rule, &loc).inspect_err(|_| cx.demands = demands)?);
+            let http = cx.http;
+            node = Some(node_for_def(cx, rule, &loc).inspect_err(|_| cx.http = http)?);
         }
-        self.list.table.push(
-            RuleKind::of(&rule.cond, rule.src),
-            target,
-            &rule_payload(rule),
-        );
+        self.list
+            .table
+            .push(rule.cond.kind(rule.src), target, &rule_payload(rule));
         if let Some(run) = self.open.take_if(|run| run.class != class) {
             self.list.close(cx, run, self.merge_min, section)?;
         }
@@ -307,7 +311,7 @@ impl<D: Borrow<RuleDef>> ListCompiler<D> {
         } else {
             self.open
                 .get_or_insert_with(|| OpenRun::new(class, index, cx))
-                .add(def, self.merge_min, section)?;
+                .add(def, self.merge_min, section, &self.list.table)?;
         }
         Ok(())
     }
@@ -345,7 +349,7 @@ fn domain_item(
                 index,
                 line: &def.text,
             };
-            DomainItem::Regex(Box::new(regex(pattern, &loc)?))
+            DomainItem::Regex(regex(pattern, &loc)?)
         }
         _ => return Ok(None),
     }))

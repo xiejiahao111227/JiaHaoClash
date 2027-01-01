@@ -7,7 +7,7 @@ use concord_common::layered::{Layered, ReadLayer, WriteLayer};
 use rand::RngExt;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-use crate::http1::{HeadReader, HeaderMap, escape_path};
+use crate::http1::{Framing, HeadReader, HeaderMap, escape_path, write_request_head};
 use crate::outgoing::Outgoing;
 
 #[derive(Clone, Debug, Default)]
@@ -23,7 +23,7 @@ fn pick(items: &[String]) -> Option<&str> {
         .map(String::as_str)
 }
 
-pub(crate) type RequestBuilder = Box<dyn Fn(&[u8]) -> Vec<u8> + Send>;
+pub(crate) type RequestBuilder = Box<dyn FnOnce(&[u8]) -> Vec<u8> + Send>;
 
 pub(crate) fn wrap(io: BoxStream, opts: &HttpOptions, host: &str) -> BoxStream {
     let opts = opts.clone();
@@ -61,24 +61,15 @@ fn request_for(opts: &HttpOptions, host_default: &str, body: &[u8]) -> Vec<u8> {
             headers.set(key, value);
         }
     }
-    let user_agent = headers.get("User-Agent").unwrap_or("Go-http-client/1.1");
     let mut out = Vec::with_capacity(body.len() + 256);
-    out.extend_from_slice(format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\n").as_bytes());
-    if !user_agent.is_empty() {
-        out.extend_from_slice(format!("User-Agent: {}\r\n", user_agent.trim()).as_bytes());
-    }
-    out.extend_from_slice(format!("Content-Length: {}\r\n", body.len()).as_bytes());
-    headers.write_sorted(
+    write_request_head(
         &mut out,
-        &[
-            "Host",
-            "User-Agent",
-            "Content-Length",
-            "Transfer-Encoding",
-            "Trailer",
-        ],
+        method,
+        &path,
+        host,
+        &headers,
+        Framing::Length(body.len()),
     );
-    out.extend_from_slice(b"\r\n");
     out.extend_from_slice(body);
     out
 }
@@ -146,16 +137,14 @@ impl ReadLayer for HeadStrip {
 
 /// The first write goes out through `build`; everything after is raw.
 pub(crate) struct FirstRequest {
-    build: RequestBuilder,
-    written: bool,
+    build: Option<RequestBuilder>,
     out: Outgoing,
 }
 
 impl FirstRequest {
     pub(crate) fn new(build: RequestBuilder) -> Self {
         FirstRequest {
-            build,
-            written: false,
+            build: Some(build),
             out: Outgoing::new(),
         }
     }
@@ -168,15 +157,15 @@ impl WriteLayer for FirstRequest {
         cx: &mut Context<'_>,
         data: &[u8],
     ) -> Poll<io::Result<usize>> {
-        if self.written {
+        if self.build.is_none() {
             return self.out.poll_write_passthrough(io, cx, data);
         }
-        let build = &self.build;
-        let written = &mut self.written;
+        let build = &mut self.build;
         self.out
             .poll_write_record(io, cx, data, usize::MAX, |out, chunk| {
-                *out = build(chunk);
-                *written = true;
+                if let Some(build) = build.take() {
+                    *out = build(chunk);
+                }
             })
     }
 
@@ -185,8 +174,7 @@ impl WriteLayer for FirstRequest {
         io: &mut W,
         cx: &mut Context<'_>,
     ) -> Poll<io::Result<()>> {
-        ready!(self.out.poll_drain(io, cx))?;
-        Pin::new(io).poll_flush(cx)
+        self.out.poll_flush(io, cx)
     }
 
     fn poll_shutdown<W: AsyncWrite + Unpin + ?Sized>(
@@ -286,6 +274,7 @@ mod tests {
             write.poll_flush(&mut io, &mut cx),
             Poll::Ready(Ok(()))
         ));
+        assert_eq!(write.out.capacity(), 0);
         assert_eq!(io.written, b"HEAD:FIRST-LONGHI");
     }
 }

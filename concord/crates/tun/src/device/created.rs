@@ -4,7 +4,7 @@ use std::io;
 
 use super::TunDevice;
 #[cfg(windows)]
-use super::windows::{set_windows_dns, wintun_path};
+use super::windows::{in_step, set_windows_dns, wintun_path};
 use crate::options::TunOptions;
 
 pub(super) fn identity(device: &tun_rs::AsyncDevice) -> (String, Option<u32>) {
@@ -19,7 +19,7 @@ impl TunOptions {
         let named_by_unit = name
             .strip_prefix("utun")
             .is_some_and(|unit| !unit.is_empty() && unit.bytes().all(|byte| byte.is_ascii_digit()));
-        (os != crate::route::Os::MacOs || named_by_unit).then_some(name)
+        (os != crate::route::Os::Mac || named_by_unit).then_some(name)
     }
 }
 
@@ -77,20 +77,21 @@ impl TunDevice {
         {
             builder = builder
                 .device_guid_of(super::guid::of_name)
+                .wintun_log(super::windows::wintun_log)
                 .wintun_file(wintun_path(options)?);
             if options.auto_route {
                 builder = builder.metric(0);
             }
         }
         if let Some(first) = options.inet4_address.first()
-            && let std::net::IpAddr::V4(addr) = first.addr()
+            && let std::net::IpAddr::V4(addr) = first.addr
         {
-            builder = builder.ipv4(addr, first.len(), None);
+            builder = builder.ipv4(addr, first.prefix, None);
         }
         if let Some(first) = options.inet6_address.first()
-            && let std::net::IpAddr::V6(addr) = first.addr()
+            && let std::net::IpAddr::V6(addr) = first.addr
         {
-            builder = builder.ipv6(addr, first.len());
+            builder = builder.ipv6(addr, first.prefix);
             #[cfg(windows)]
             {
                 builder = builder.mtu_v6(mtu);
@@ -98,10 +99,12 @@ impl TunDevice {
         }
         let device = builder.build_async()?;
         for prefix in options.inet6_address.iter().skip(1) {
-            if let std::net::IpAddr::V6(addr) = prefix.addr() {
-                match device.add_address_v6(addr, prefix.len()) {
+            if let std::net::IpAddr::V6(addr) = prefix.addr {
+                match device.add_address_v6(addr, prefix.prefix) {
                     #[cfg(linux_host)]
                     Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+                    #[cfg(windows)]
+                    Err(err) => return Err(in_step("add an IPv6 address", err)),
                     other => other?,
                 }
             }
@@ -110,8 +113,8 @@ impl TunDevice {
         super::windows::add_ipv4_addresses(device.if_index()?, &options.inet4_address)?;
         #[cfg(not(any(linux_host, windows)))]
         for prefix in options.inet4_address.iter().skip(1) {
-            if let std::net::IpAddr::V4(addr) = prefix.addr() {
-                device.add_address_v4(addr, prefix.len())?;
+            if let std::net::IpAddr::V4(addr) = prefix.addr {
+                device.add_address_v4(addr, prefix.prefix)?;
             }
         }
         #[cfg(windows)]
@@ -149,11 +152,11 @@ mod tests {
             ..TunOptions::default()
         };
         for name in ["FlClash", "utun", "utunX", "Meta", "utun-1"] {
-            assert_eq!(named(name).device_name(Os::MacOs), None, "{name}");
+            assert_eq!(named(name).device_name(Os::Mac), None, "{name}");
             assert_eq!(named(name).device_name(Os::Linux), Some(name), "{name}");
         }
-        assert_eq!(named("utun7").device_name(Os::MacOs), Some("utun7"));
+        assert_eq!(named("utun7").device_name(Os::Mac), Some("utun7"));
         assert_eq!(named("").device_name(Os::Windows), None);
-        assert_eq!(TunOptions::default().device_name(Os::MacOs), None);
+        assert_eq!(TunOptions::default().device_name(Os::Mac), None);
     }
 }

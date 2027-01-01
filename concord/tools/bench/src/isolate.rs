@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::net::IpAddr;
 use std::path::Path;
+use std::process::Stdio;
 
 use serde::Serialize;
 
@@ -292,12 +293,16 @@ pub(crate) fn words(text: &str) -> Vec<String> {
 }
 
 pub(crate) fn run(program: &str, args: &[String]) -> Result<(), String> {
+    capture(program, args).map(drop)
+}
+
+pub(crate) fn capture(program: &str, args: &[String]) -> Result<String, String> {
     let out = std::process::Command::new(program)
         .args(args)
         .output()
         .map_err(|e| format!("{program}: {e}"))?;
     if out.status.success() {
-        Ok(())
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     } else {
         Err(format!(
             "{program} {}: {}",
@@ -328,6 +333,20 @@ pub fn spawn(
     #[cfg(not(windows))]
     let _ = placement;
     Ok(child)
+}
+
+/// As `spawn`, reading nothing and writing both outputs to `log`.
+pub fn spawn_logged(
+    command: &mut tokio::process::Command,
+    log: &Path,
+    placement: &Placement,
+) -> std::io::Result<tokio::process::Child> {
+    let log = std::fs::File::create(log)?;
+    command
+        .stdin(Stdio::null())
+        .stdout(log.try_clone()?)
+        .stderr(log);
+    spawn(command, placement)
 }
 
 pub fn command(program: &Path, placement: &Placement) -> tokio::process::Command {

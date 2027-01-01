@@ -167,7 +167,7 @@ fn a_session_answers_hello_and_ends_when_the_host_closes_it() {
 #[derive(Default)]
 struct Sink {
     replies: Mutex<Vec<Value>>,
-    released: AtomicBool,
+    released: AtomicUsize,
 }
 
 unsafe extern "C" fn sink_deliver(context: *mut c_void, data: *const u8, len: usize) -> bool {
@@ -186,7 +186,7 @@ unsafe extern "C" fn sink_deliver(context: *mut c_void, data: *const u8, len: us
 unsafe extern "C" fn sink_release(context: *mut c_void) {
     // SAFETY: `context` is the `Sink` the test registered, which outlives the session.
     let sink = unsafe { &*context.cast::<Sink>() };
-    sink.released.store(true, Ordering::SeqCst);
+    sink.released.fetch_add(1, Ordering::SeqCst);
 }
 
 #[test]
@@ -204,9 +204,11 @@ fn a_callback_session_answers_through_deliver_and_is_released_once_closed() {
     let returned = unsafe { concord_send(session, hello.as_ptr(), hello.len()) };
     assert_ne!(returned, 0);
     until(|| !lock(&sink.replies).is_empty());
+    assert_eq!(sink.released.load(Ordering::SeqCst), 0);
 
     concord_close(session);
-    until(|| sink.released.load(Ordering::SeqCst));
+    until(|| sink.released.load(Ordering::SeqCst) != 0);
+    assert_eq!(sink.released.load(Ordering::SeqCst), 1);
     assert_eq!(lock(&sink.replies)[0]["result"]["protocol"], 1);
 }
 
@@ -217,24 +219,29 @@ fn a_message_for_no_session_is_refused() {
     assert_eq!(unsafe { concord_send(u64::MAX, std::ptr::null(), 0) }, 0);
 }
 
+/// Held by a test that counts the subscriptions on the bus every session shares.
+static SUBSCRIBING: Mutex<()> = Mutex::new(());
+
 #[test]
 fn a_receiver_that_reports_the_host_gone_ends_the_session_and_its_subscriptions() {
+    let _alone = lock(&SUBSCRIBING);
     let host = open();
     host.hello();
     let watch = host.call(2, "route.watch", json!({}));
     assert!(watch["result"]["sub"].is_u64(), "{watch}");
     let bus = world().bus.clone();
-    assert_eq!(bus.topic_counts()[2], 1);
+    assert_eq!(bus.subscribers(), 1);
 
     host.alive.store(false, Ordering::SeqCst);
     assert!(host.send(&json!({"jsonrpc": "2.0", "id": 3, "method": "core.hello"})));
-    until(|| bus.topic_counts() == [0; 5]);
+    until(|| bus.subscribers() == 0);
     until(|| host.released.load(Ordering::SeqCst) == 1);
     until(|| !host.send(&json!({"id": 4})));
 }
 
 #[test]
 fn each_session_has_its_own_subscriptions() {
+    let _alone = lock(&SUBSCRIBING);
     let first = open();
     let second = open();
     first.hello();
@@ -242,12 +249,12 @@ fn each_session_has_its_own_subscriptions() {
     first.call(2, "log.watch", json!({}));
     second.call(2, "log.watch", json!({}));
     let bus = world().bus.clone();
-    assert_eq!(bus.topic_counts()[0], 2);
+    assert_eq!(bus.subscribers(), 2);
 
     concord_close(first.session);
-    until(|| bus.topic_counts()[0] == 1);
+    until(|| bus.subscribers() == 1);
     concord_close(second.session);
-    until(|| bus.topic_counts()[0] == 0);
+    until(|| bus.subscribers() == 0);
 }
 
 #[cfg(unix)]

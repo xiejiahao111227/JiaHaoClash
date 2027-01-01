@@ -1,4 +1,4 @@
-mod encryption;
+pub(crate) mod encryption;
 mod stream;
 mod vision_io;
 
@@ -7,22 +7,12 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use concord_common::{
-    Address, BoxStream, DialCx, Outbound, OutboundInfo, OutboundKind, PacketBuf, PacketSession,
+    Address, BoxStream, DialCx, Outbound, OutboundInfo, PacketBuf, PacketSession,
 };
-use concord_config::proxy::{ProxyDef, VlessOpts};
+use concord_config::proxy::{PacketEncoding, ProxyDef, VlessOpts};
 
 #[cfg(feature = "server")]
 pub(crate) use self::encryption::Server as Decryption;
-#[cfg(all(test, feature = "server"))]
-pub(crate) async fn test_encrypt_handshake(
-    encryption: &str,
-    io: BoxStream,
-) -> io::Result<BoxStream> {
-    let client = encryption::Client::parse(encryption)
-        .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.to_string()))?
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "empty encryption"))?;
-    Ok(Box::new(client.handshake(io).await?))
-}
 pub(crate) use self::stream::request_header;
 use self::stream::response_skip;
 pub(crate) use self::stream::{CMD_MUX, CMD_TCP, CMD_UDP, FLOW_VISION, Vision};
@@ -32,22 +22,14 @@ use crate::dgram::{Decoded, Decoder, Encoder, StreamSession};
 use crate::lazy::{HeadFirst, Kick};
 use crate::link::{Flavor, LinkSpec, build_link};
 use crate::node::Link;
-use crate::v2ray::{
-    PACKET_ADDR_MAGIC, PacketEncoding, XudpReceiver, XudpSender, parse_packet_encoding, user_id,
-};
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum VlessUdpMode {
-    PacketAddr,
-    Xudp,
-}
+use crate::v2ray::{PACKET_ADDR_MAGIC, XudpReceiver, XudpSender, user_id};
 
 struct Vless {
     info: OutboundInfo,
     link: Link,
     user: [u8; 16],
     vision: bool,
-    mode: VlessUdpMode,
+    mode: PacketEncoding,
     encryption: Option<Arc<encryption::Client>>,
 }
 
@@ -93,6 +75,10 @@ impl Outbound for Vless {
         self.link.stack.reset_sessions();
     }
 
+    fn idle(&self) -> Option<&dyn concord_common::IdleConnections> {
+        self.link.stack.idle()
+    }
+
     async fn connect(&self, cx: &DialCx<'_>, dst: &Address) -> io::Result<BoxStream> {
         Ok(Box::new(Kick::new(self.stream(cx, CMD_TCP, dst).await?)))
     }
@@ -103,7 +89,7 @@ impl Outbound for Vless {
         hint: &Address,
     ) -> io::Result<Arc<dyn PacketSession>> {
         match self.mode {
-            VlessUdpMode::Xudp => {
+            PacketEncoding::Xudp => {
                 let stream = self.stream(cx, CMD_MUX, hint).await?;
                 Ok(Arc::new(StreamSession::new(
                     stream,
@@ -113,7 +99,7 @@ impl Outbound for Vless {
                     self.link.tasks(),
                 )))
             }
-            VlessUdpMode::PacketAddr => {
+            PacketEncoding::PacketAddr => {
                 let magic = Address::new(PACKET_ADDR_MAGIC, 443);
                 let stream = self.stream(cx, CMD_UDP, &magic).await?;
                 Ok(Arc::new(StreamSession::new(
@@ -166,17 +152,6 @@ impl Decoder for PacketAddrFrames {
     }
 }
 
-fn vless_udp_mode(opts: &VlessOpts) -> VlessUdpMode {
-    if parse_packet_encoding(opts.packet_encoding.as_str()) == Some(PacketEncoding::PacketAddr) {
-        return VlessUdpMode::PacketAddr;
-    }
-    if opts.packet_addr && !opts.xudp {
-        VlessUdpMode::PacketAddr
-    } else {
-        VlessUdpMode::Xudp
-    }
-}
-
 pub(crate) fn build(
     def: &ProxyDef,
     opts: &VlessOpts,
@@ -205,11 +180,9 @@ pub(crate) fn build(
         },
         ctx,
     )?;
-    let mode = vless_udp_mode(opts);
+    let mode = PacketEncoding::of_vless(opts.packet_addr, opts.xudp, &opts.packet_encoding);
     Ok(Arc::new(Vless {
-        info: link
-            .egress
-            .info(OutboundKind::Vless, &opts.server, opts.port, def.common.udp),
+        info: link.egress.info(def, &opts.server, opts.port),
         link,
         user: user_id(&opts.uuid),
         vision,
@@ -219,31 +192,27 @@ pub(crate) fn build(
 }
 
 #[cfg(test)]
+mod handoff_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn vless_udp_mode_preserves_xudp_default_and_encoding_precedence() {
-        let mode_for = |packet_addr, xudp, packet_encoding: &str| {
-            vless_udp_mode(&VlessOpts {
-                packet_addr,
-                xudp,
-                packet_encoding: packet_encoding.into(),
-                ..VlessOpts::default()
-            })
-        };
+        let mode_for = PacketEncoding::of_vless;
         for encoding in ["", "xudp", "unknown"] {
-            assert_eq!(mode_for(false, false, encoding), VlessUdpMode::Xudp);
-            assert_eq!(mode_for(true, false, encoding), VlessUdpMode::PacketAddr);
-            assert_eq!(mode_for(false, true, encoding), VlessUdpMode::Xudp);
-            assert_eq!(mode_for(true, true, encoding), VlessUdpMode::Xudp);
+            assert_eq!(mode_for(false, false, encoding), PacketEncoding::Xudp);
+            assert_eq!(mode_for(true, false, encoding), PacketEncoding::PacketAddr);
+            assert_eq!(mode_for(false, true, encoding), PacketEncoding::Xudp);
+            assert_eq!(mode_for(true, true, encoding), PacketEncoding::Xudp);
         }
         for encoding in ["packetaddr", "packet"] {
             for packet_addr in [false, true] {
                 for xudp in [false, true] {
                     assert_eq!(
                         mode_for(packet_addr, xudp, encoding),
-                        VlessUdpMode::PacketAddr
+                        PacketEncoding::PacketAddr
                     );
                 }
             }

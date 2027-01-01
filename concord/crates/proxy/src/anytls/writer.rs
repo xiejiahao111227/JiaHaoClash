@@ -11,9 +11,7 @@ use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 
-use super::frame::{
-    CMD_FIN, CMD_PSH, CMD_SYN, Framer, HEADER, MAX_FRAME, data_frames, frame, header,
-};
+use super::frame::{CMD_FIN, CMD_PSH, CMD_SYN, Framer, HEADER, frame, header};
 use super::owner::{FinRequest, SessionCloseGuard};
 use super::session::{CONTROL_WRITE_TIMEOUT, ClientSession, Session};
 use crate::util::lock;
@@ -101,24 +99,12 @@ impl FrameWriter {
         if self.framer.buffering {
             self.framer.buffer.extend_from_slice(&syn);
             self.framer.buffering = false;
-            if head.is_empty() {
-                return Ok(());
-            }
-            let body = if head.len() <= MAX_FRAME {
-                frame(CMD_PSH, sid, &head)
-            } else {
-                data_frames(sid, &head)
-            };
-            for write in self.framer.push(body) {
+            for write in self.framer.push(frame(CMD_PSH, sid, &head)) {
                 self.sink.write_all(&write).await?;
             }
             return self.sink.flush().await;
         }
-        if self.framer.passes_through() && head.len() <= MAX_FRAME {
-            if head.is_empty() {
-                self.sink.write_all(&syn).await?;
-                return self.sink.flush().await;
-            }
+        if self.framer.passes_through() {
             let psh = header(CMD_PSH, sid, head.len());
             if self.sink.is_write_vectored() {
                 write_all_slices(&mut self.sink, [&syn, &psh, &head]).await?;
@@ -134,15 +120,8 @@ impl FrameWriter {
         for write in self.framer.push(syn.to_vec()) {
             self.sink.write_all(&write).await?;
         }
-        if !head.is_empty() {
-            let body = if head.len() <= MAX_FRAME {
-                frame(CMD_PSH, sid, &head)
-            } else {
-                data_frames(sid, &head)
-            };
-            for write in self.framer.push(body) {
-                self.sink.write_all(&write).await?;
-            }
+        for write in self.framer.push(frame(CMD_PSH, sid, &head)) {
+            self.sink.write_all(&write).await?;
         }
         self.sink.flush().await
     }
@@ -279,7 +258,11 @@ pub(super) async fn run_fin_loop(session: Arc<Session>, mut fin_rx: mpsc::Receiv
             () = session.die.cancelled() => None,
             next = fin_rx.recv() => next,
         };
-        let Some((sid, deadline, end)) = next else {
+        let Some(request) = next else {
+            return;
+        };
+        let Some((sid, deadline, end)) = request else {
+            session.close();
             return;
         };
         let sent = session

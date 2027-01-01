@@ -87,13 +87,22 @@ impl Drop for IgnoreLevel {
     }
 }
 
-fn level_of(level: Level) -> LogLevel {
-    match level {
-        Level::ERROR => LogLevel::Error,
-        Level::WARN => LogLevel::Warning,
-        Level::INFO => LogLevel::Info,
-        Level::DEBUG | Level::TRACE => LogLevel::Debug,
+/// The level a line is published at, or none when it is dropped. easytier-core's crates log each
+/// connection's handshake at INFO, every packet below that, and wrap both in spans.
+/// Other libraries log each HTTP/2 frame below INFO, where only Concord's own lines are published.
+fn level_of(metadata: &Metadata<'_>) -> Option<LogLevel> {
+    match *metadata.level() {
+        level if of_easytier(metadata) && (level > Level::INFO || metadata.is_span()) => None,
+        level if level > Level::INFO && !metadata.target().starts_with("concord") => None,
+        Level::ERROR => Some(LogLevel::Error),
+        Level::WARN => Some(LogLevel::Warning),
+        Level::INFO if !of_easytier(metadata) => Some(LogLevel::Info),
+        _ => Some(LogLevel::Debug),
     }
+}
+
+fn of_easytier(metadata: &Metadata<'_>) -> bool {
+    metadata.target().starts_with("easytier_")
 }
 
 /// Bridges `tracing` to the event bus. A failure to deliver an entry is reported
@@ -114,24 +123,33 @@ impl LogBridge {
 impl<S: Subscriber> Layer<S> for LogBridge {
     // The default turns `enabled` at a callsite's first hit into a permanent answer, which would
     // silence every line first reached before a `log.watch` opened.
-    fn register_callsite(&self, _metadata: &'static Metadata<'static>) -> Interest {
-        Interest::sometimes()
+    fn register_callsite(&self, metadata: &'static Metadata<'static>) -> Interest {
+        if level_of(metadata).is_some() {
+            Interest::sometimes()
+        } else {
+            Interest::never()
+        }
     }
 
     fn enabled(&self, metadata: &Metadata<'_>, _ctx: Context<'_, S>) -> bool {
-        self.stderr && *metadata.level() <= Level::ERROR
-            || self.gate.wants(level_of(*metadata.level()))
+        level_of(metadata)
+            .is_some_and(|level| self.stderr && level == LogLevel::Error || self.gate.wants(level))
     }
 
     fn on_event(&self, event: &Event<'_>, _ctx: Context<'_, S>) {
-        let level = level_of(*event.metadata().level());
+        let Some(level) = level_of(event.metadata()) else {
+            return;
+        };
         let wanted = self.gate.wants(level);
         let to_stderr = self.stderr && level == LogLevel::Error;
         if !wanted && !to_stderr {
             return;
         }
-        let mut message = MessageVisitor::default();
+        let redacts = of_easytier(event.metadata());
+        let text = if redacts { "[EasyTier] " } else { "" }.to_owned();
+        let mut message = MessageVisitor { text, redacts };
         event.record(&mut message);
+        hide_query_values(&mut message.text);
         if to_stderr {
             eprintln!("[ERROR] {}", message.text);
         }
@@ -144,15 +162,61 @@ impl<S: Subscriber> Layer<S> for LogBridge {
     }
 }
 
-#[derive(Default)]
+/// A value in the query or the fragment of a URL may be a login.
+fn hide_query_values(text: &mut String) {
+    enum At {
+        Text,
+        Colon,
+        Slash,
+        Url,
+        Name,
+        Value,
+        Fragment,
+    }
+    if !text.contains(['?', '#']) {
+        return;
+    }
+    let mut at = At::Text;
+    text.retain(|c| {
+        let next = match (&at, c) {
+            (At::Text | At::Colon | At::Slash, ':') => At::Colon,
+            (At::Colon, '/') => At::Slash,
+            (At::Slash, '/') => At::Url,
+            (At::Text | At::Colon | At::Slash, _) => At::Text,
+            (_, '"' | '<' | '>') => At::Text,
+            (_, c) if c.is_whitespace() => At::Text,
+            (At::Fragment, _) | (_, '#') => At::Fragment,
+            (At::Url, '?') | (At::Name | At::Value, '&') => At::Name,
+            (At::Name, '=') | (At::Value, _) => At::Value,
+            (At::Name, _) => At::Name,
+            (At::Url, _) => At::Url,
+        };
+        let keep = !matches!(
+            (&at, &next),
+            (At::Value, At::Value) | (At::Fragment, At::Fragment)
+        );
+        at = next;
+        keep
+    });
+}
+
 struct MessageVisitor {
     text: String,
+    redacts: bool,
+}
+
+impl MessageVisitor {
+    fn hides(&self, name: &str) -> bool {
+        self.redacts && (name.contains("secret") || name.contains("password"))
+    }
 }
 
 impl Visit for MessageVisitor {
     fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
         if field.name() == "message" {
             let _ = write!(self.text, "{value:?}");
+        } else if self.hides(field.name()) {
+            let _ = write!(self.text, " {}=<redacted>", field.name());
         } else {
             let _ = write!(self.text, " {}={value:?}", field.name());
         }
@@ -161,6 +225,8 @@ impl Visit for MessageVisitor {
     fn record_str(&mut self, field: &Field, value: &str) {
         if field.name() == "message" {
             self.text.push_str(value);
+        } else if self.hides(field.name()) {
+            let _ = write!(self.text, " {}=<redacted>", field.name());
         } else {
             let _ = write!(self.text, " {}={value}", field.name());
         }
@@ -178,7 +244,7 @@ mod tests {
     use concord_common::sync::lock;
 
     #[derive(Default)]
-    struct Recorder(Mutex<Vec<String>>);
+    struct Recorder(Mutex<Vec<(LogLevel, String)>>);
 
     impl EventSink for Recorder {
         fn enabled(&self) -> bool {
@@ -187,7 +253,7 @@ mod tests {
 
         fn publish(&self, event: CoreEvent) {
             if let CoreEvent::Log(record) = event {
-                lock(&self.0).push(record.payload);
+                lock(&self.0).push((record.level, record.payload));
             }
         }
     }
@@ -211,6 +277,65 @@ mod tests {
             the_same_callsite();
         });
 
-        assert_eq!(*lock(&sink.0), ["reached"]);
+        assert_eq!(*lock(&sink.0), [(LogLevel::Info, "reached".to_owned())]);
+    }
+
+    #[test]
+    fn easytier_core_logs_its_info_as_debug_and_never_a_secret() {
+        let gate = LogGate::new();
+        gate.set_level(LogLevel::Debug);
+        gate.set_streaming(true);
+        let sink = Arc::new(Recorder::default());
+        let bridge = LogBridge::new(gate, sink.clone(), false);
+        let subscriber = tracing_subscriber::registry().with(bridge);
+
+        tracing::subscriber::with_default(subscriber, || {
+            let span = tracing::error_span!(target: "easytier_core::peers", "packet");
+            assert!(span.is_disabled());
+            tracing::debug!(target: "easytier_core::peers", "each packet");
+            tracing::info!(
+                target: "easytier_core::config",
+                network_secret = "s3cret",
+                password = ?"s3cret",
+                peer = 7,
+                "joined"
+            );
+            tracing::warn!(target: "easytier_core::peers", "lost");
+            tracing::info!(network_secret = "kept", "ours");
+        });
+
+        let joined = "[EasyTier] joined network_secret=<redacted> password=<redacted> peer=7";
+        assert_eq!(
+            *lock(&sink.0),
+            [
+                (LogLevel::Debug, joined.to_owned()),
+                (LogLevel::Warning, "[EasyTier] lost".to_owned()),
+                (LogLevel::Info, "ours network_secret=kept".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_line_keeps_the_names_of_a_query_and_neither_values_nor_fragment() {
+        for (line, told) in [
+            (
+                "GET https://a.test/x?token=s3cret&id=7#k=v done",
+                "GET https://a.test/x?token=&id=# done",
+            ),
+            (
+                "\"https://a.test/?next=https://b.test/?key=s3cret\", why?=yes",
+                "\"https://a.test/?next=\", why?=yes",
+            ),
+            (
+                "to https://a.test/#/login/s3cret?k=v&x, ok",
+                "to https://a.test/# ok",
+            ),
+            ("https://a.test/?id=7#s3cret", "https://a.test/?id=#"),
+            ("is it a=b? c=d", "is it a=b? c=d"),
+        ] {
+            let mut text = line.to_owned();
+            hide_query_values(&mut text);
+            assert_eq!(text, told);
+        }
     }
 }

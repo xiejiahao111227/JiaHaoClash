@@ -6,7 +6,6 @@ use concord_common::sync::lock;
 use tokio::io::AsyncReadExt;
 use tokio::net::TcpListener;
 
-use crate::probe::outbound_ip::mentions_ip;
 use crate::probe::testing::{FakeEnv, Resp, Server, handler, serve, serve_fn};
 use crate::probe::{OutboundIpResult, Prober};
 
@@ -14,7 +13,8 @@ fn urls(servers: &[&Server]) -> Vec<String> {
     servers.iter().map(|server| server.url("")).collect()
 }
 
-async fn lookup(prober: &Prober, proxy: &str, urls: &[String], timeout: i64) -> OutboundIpResult {
+async fn lookup(prober: &Prober, proxy: &str, urls: &[String], timeout: u64) -> OutboundIpResult {
+    let timeout = Some(Duration::from_millis(timeout));
     prober.outbound_ip(proxy, urls, timeout, None).await
 }
 
@@ -83,25 +83,45 @@ async fn an_answer_stands_only_for_its_epoch_and_a_source_still_asked() {
 
     env.set_stamp(1, 2);
     let kept = prober
-        .outbound_ip("node-a", &urls(&[&server]), 4000, token)
+        .outbound_ip(
+            "node-a",
+            &urls(&[&server]),
+            Some(Duration::from_secs(4)),
+            token,
+        )
         .await;
     assert!(kept.reused, "{kept:?}");
     assert_eq!((kept.core_epoch, kept.route_version), (1, 2));
 
     let elsewhere = prober
-        .outbound_ip("node-a", &urls(&[&other]), 4000, token)
+        .outbound_ip(
+            "node-a",
+            &urls(&[&other]),
+            Some(Duration::from_secs(4)),
+            token,
+        )
         .await;
     assert!(!elsewhere.reused, "{elsewhere:?}");
     assert_eq!(elsewhere.body, "ip=203.0.113.8");
 
     let garbled = prober
-        .outbound_ip("node-a", &urls(&[&server]), 4000, Some("{"))
+        .outbound_ip(
+            "node-a",
+            &urls(&[&server]),
+            Some(Duration::from_secs(4)),
+            Some("{"),
+        )
         .await;
     assert_eq!(garbled.body, "ip=203.0.113.7", "{garbled:?}");
 
     env.set_stamp(2, 3);
     let reset = prober
-        .outbound_ip("node-a", &urls(&[&server]), 4000, token)
+        .outbound_ip(
+            "node-a",
+            &urls(&[&server]),
+            Some(Duration::from_secs(4)),
+            token,
+        )
         .await;
     assert!(!reset.reused, "{reset:?}");
     assert_eq!(lock(&server.requests).len(), 3);
@@ -123,11 +143,15 @@ async fn a_wall_clock_set_back_does_not_extend_an_answer() {
     let token = first.route.as_deref();
 
     pass(29).await;
-    let kept = prober.outbound_ip("node-a", &urls, 4000, token).await;
+    let kept = prober
+        .outbound_ip("node-a", &urls, Some(Duration::from_secs(4)), token)
+        .await;
     assert!(kept.reused, "{kept:?}");
 
     pass(2).await;
-    let aged = prober.outbound_ip("node-a", &urls, 4000, token).await;
+    let aged = prober
+        .outbound_ip("node-a", &urls, Some(Duration::from_secs(4)), token)
+        .await;
     assert!(!aged.reused, "{aged:?}");
 }
 
@@ -144,44 +168,9 @@ async fn an_answer_from_before_a_long_sleep_is_asked_again() {
 
     let token = token.to_string();
     let aged = prober
-        .outbound_ip("node-a", &urls, 4000, Some(&token))
+        .outbound_ip("node-a", &urls, Some(Duration::from_secs(4)), Some(&token))
         .await;
     assert!(!aged.reused, "{aged:?}");
-}
-
-#[test]
-fn an_address_has_to_be_whole() {
-    let cases = [
-        ("fl=12f\nip=203.0.113.7\nts=1700000000.1", true),
-        (r#"{"ip":"2001:db8::7","country":"JP"}"#, true),
-        (r#"{"ip":"::ffff:203.0.113.7"}"#, true),
-        (r#"a::after{content:""}"#, false),
-        ("div::before,li::marker{color:#fff}", false),
-        ("::-webkit-scrollbar{width:0}", false),
-        (r#"<a href="http://127.0.0.1/login">"#, false),
-    ];
-    for (body, want) in cases {
-        assert_eq!(mentions_ip(body), want, "mentions_ip({body:?})");
-    }
-}
-
-#[test]
-fn local_addresses_do_not_count() {
-    for body in [
-        "ip=192.168.1.1",
-        r#"{"ip":"10.20.30.40"}"#,
-        "ip=172.16.0.9",
-        "ip=100.64.12.34",
-        "ip=100.127.255.254",
-        r#"{"ip":"fd00::1"}"#,
-        r#"{"ip":"::ffff:192.168.1.1"}"#,
-        "ip=169.254.1.1",
-        "ip=0.0.0.0",
-        "ip=255.255.255.255",
-    ] {
-        assert!(!mentions_ip(body), "mentions_ip({body:?})");
-    }
-    assert!(mentions_ip("ip=100.128.0.1"));
 }
 
 #[tokio::test]
@@ -229,7 +218,11 @@ async fn a_lookup_from_an_older_epoch_is_cancelled() {
     let older = {
         let prober = prober.clone();
         let sources = urls(&[&hanging]);
-        tokio::spawn(async move { prober.outbound_ip("node-a", &sources, 5000, None).await })
+        tokio::spawn(async move {
+            prober
+                .outbound_ip("node-a", &sources, Some(Duration::from_secs(5)), None)
+                .await
+        })
     };
     reached.recv().await.unwrap();
     env.set_stamp(2, 0);
@@ -259,7 +252,11 @@ async fn a_lookup_from_the_same_epoch_is_left_alone() {
     let first = {
         let prober = prober.clone();
         let sources = urls(&[&slow]);
-        tokio::spawn(async move { prober.outbound_ip("node-a", &sources, 5000, None).await })
+        tokio::spawn(async move {
+            prober
+                .outbound_ip("node-a", &sources, Some(Duration::from_secs(5)), None)
+                .await
+        })
     };
     reached.recv().await.unwrap();
     lookup(&prober, "node-a", &urls(&[&fast]), 5000).await;

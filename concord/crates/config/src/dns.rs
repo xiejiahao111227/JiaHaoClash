@@ -4,6 +4,7 @@ use indexmap::IndexMap;
 use percent_encoding::percent_decode_str;
 
 use crate::Map;
+use crate::domain::{after_prefix, listed_names};
 use crate::error::{ConfigError, Result};
 use crate::lenient::Ignored;
 use crate::net::IpCidr;
@@ -75,7 +76,7 @@ impl Upstream {
             && self.params == other.params
     }
 
-    pub fn is_pure_ip(&self) -> bool {
+    pub(crate) fn is_pure_ip(&self) -> bool {
         matches!(self.scheme, UpstreamScheme::System) || self.host.parse::<IpAddr>().is_ok()
     }
 }
@@ -219,7 +220,7 @@ pub fn parse_upstream(server: &str) -> Result<Upstream> {
         }
         "ts" | "tailscale" => {
             return Err(ConfigError::new(format!(
-                "unsupported DNS scheme {scheme}://, it names a node this core sets aside"
+                "unsupported DNS scheme {scheme}://, it asks through a tailscale node, which this core does not have"
             )));
         }
         other => {
@@ -229,30 +230,27 @@ pub fn parse_upstream(server: &str) -> Result<Upstream> {
     Ok(upstream)
 }
 
-/// An easytier or tailscale server is asked through a node of that type, which this core has no
-/// DNS client for, so the server is skipped; a list left with none answers REFUSED rather than
-/// letting the names go to another resolver.
+/// A tailscale server is asked through a node of that type, which this core has no DNS client
+/// for, so the server is skipped; a list left with none answers REFUSED rather than letting the
+/// names go to another resolver.
 fn overlay(server: &str) -> Option<&'static str> {
     let scheme = server.split_once("://").map_or("", |(scheme, _)| scheme);
     match scheme.to_ascii_lowercase().as_str() {
-        "ts" | "tailscale" => Some(
-            "DNS through a tailscale node is not supported by this core; the node still carries connections",
-        ),
+        "ts" | "tailscale" => Some("DNS through a tailscale node is not supported by this core"),
         _ => None,
     }
 }
 
+/// Refuses servers mihomo cannot read, for a node that asks them itself.
+pub(crate) fn check_upstreams(servers: &[String]) -> Result<()> {
+    parse_upstreams(servers, "dns", &mut Vec::new()).map(drop)
+}
+
 /// Gateway, first assignable address and exclusive end of a fake-IP pool.
 pub fn fake_ip_bounds(network: IpCidr) -> Result<(u128, u128, u128)> {
-    let (addr, width) = match network.addr {
-        IpAddr::V4(ip) => (u128::from(ip.to_bits()), 32u32),
-        IpAddr::V6(ip) => (ip.to_bits(), 128u32),
-    };
-    let host_bits = width.saturating_sub(u32::from(network.prefix));
-    let span = 1u128.checked_shl(host_bits).map_or(u128::MAX, |n| n - 1);
-    let gateway = (addr & !span).saturating_add(1);
+    let (start, last) = network.range();
+    let gateway = start.saturating_add(1);
     let first = gateway.saturating_add(3);
-    let last = addr | span;
     if first >= last {
         return Err(ConfigError::new("ipnet don't have valid ip"));
     }
@@ -304,7 +302,7 @@ fn fallback(
     Ok(Vec::new())
 }
 
-pub fn parse_upstreams(
+fn parse_upstreams(
     servers: &[String],
     what: &str,
     notes: &mut Vec<Ignored>,
@@ -348,34 +346,25 @@ pub struct PolicyEntry {
 }
 
 fn policy_keys(key: &str) -> Vec<PolicyKey> {
-    let lower = key.to_lowercase();
-    let prefixed = |prefix: &str, make: fn(String) -> PolicyKey| -> Option<Vec<PolicyKey>> {
-        if !lower.starts_with(prefix) {
-            return None;
-        }
-        let body = key.get(prefix.len()..).unwrap_or_default();
-        Some(if body.contains(',') {
-            body.split(',').map(|part| make(part.to_string())).collect()
+    let (make, rest): (fn(String) -> PolicyKey, _) =
+        if let Some(rest) = after_prefix(key, "geosite:") {
+            (PolicyKey::GeoSite, rest)
+        } else if let Some(rest) = after_prefix(key, "rule-set:") {
+            (PolicyKey::RuleSet, rest)
         } else {
-            vec![make(body.to_string())]
-        })
-    };
-    if let Some(keys) = prefixed("geosite:", PolicyKey::GeoSite) {
-        return keys;
+            return key
+                .split(',')
+                .map(|pattern| PolicyKey::Domain(pattern.into()))
+                .collect();
+        };
+    if rest.contains(',') {
+        listed_names(rest).map(|name| make(name.into())).collect()
+    } else {
+        vec![make(rest.into())]
     }
-    if let Some(keys) = prefixed("rule-set:", PolicyKey::RuleSet) {
-        return keys;
-    }
-    if key.contains(',') {
-        return key
-            .split(',')
-            .map(|part| PolicyKey::Domain(part.to_string()))
-            .collect();
-    }
-    vec![PolicyKey::Domain(key.to_string())]
 }
 
-pub fn parse_policy(
+fn parse_policy(
     map: Option<&Map>,
     what: &str,
     notes: &mut Vec<Ignored>,
@@ -385,7 +374,11 @@ pub fn parse_policy(
     };
     let mut out = Vec::new();
     for (key, value) in map {
-        let servers = crate::lenient::value_to_strings(value);
+        let servers = crate::lenient::value_to_strings(value).ok_or_else(|| {
+            ConfigError::new(format!(
+                "{what}[{key}]: must be a server or a list of servers"
+            ))
+        })?;
         let upstreams = parse_upstreams(&servers, &format!("{what}[{key}]"), notes)?;
         let mut keys = policy_keys(key);
         for (index, key) in keys.iter().enumerate() {
@@ -502,6 +495,7 @@ pub struct DnsConfig {
     pub fake_ip_filter_rules: Vec<RuleDef>,
     pub fake_ip_filter_mode: FakeIpFilterMode,
     pub fake_ip_ttl: u32,
+    pub fake_ip_disable_mapping: bool,
     pub fallback: Vec<Upstream>,
     pub fallback_lazy_query: bool,
     pub fallback_filter: FallbackFilter,
@@ -578,14 +572,10 @@ fn cidr_entry(text: &str) -> Result<IpCidr> {
     if let Some(cidr) = IpCidr::parse(text.trim()) {
         return Ok(cidr);
     }
-    let ip: IpAddr = text
-        .trim()
+    text.trim()
         .parse()
-        .map_err(|_| ConfigError::new(format!("netip.ParsePrefix(\"{text}\"): invalid prefix")))?;
-    Ok(IpCidr {
-        addr: ip,
-        prefix: if ip.is_ipv4() { 32 } else { 128 },
-    })
+        .map(IpCidr::host)
+        .map_err(|_| ConfigError::new(format!("netip.ParsePrefix(\"{text}\"): invalid prefix")))
 }
 
 impl DnsConfig {
@@ -652,8 +642,21 @@ impl DnsConfig {
             .collect()
     }
 
-    pub fn from_map(map: &Map, ipv6: bool) -> Result<DnsConfig> {
-        Ok(DnsConfig::read(map, ipv6)?.0)
+    pub fn upstream_proxy_names(&self) -> impl Iterator<Item = &str> {
+        let direct = [
+            &self.nameserver,
+            &self.fallback,
+            &self.default_nameserver,
+            &self.proxy_server_nameserver,
+            &self.direct_nameserver,
+        ];
+        let lists = direct.into_iter().flatten();
+        let policies = self
+            .nameserver_policy
+            .iter()
+            .chain(&self.proxy_server_nameserver_policy)
+            .flat_map(|entry| entry.servers.iter());
+        lists.chain(policies).filter_map(|up| up.proxy.as_deref())
     }
 
     /// With `ipv6` off mihomo drops `fake-ip-range6` before reading it (`parseIPV6`). A number
@@ -671,25 +674,6 @@ mod tests {
     use crate::keys::dns_defaults;
     use serde_json::json;
 
-    impl DnsConfig {
-        pub(crate) fn upstream_proxy_names(&self) -> impl Iterator<Item = &str> {
-            let direct = [
-                &self.nameserver,
-                &self.fallback,
-                &self.default_nameserver,
-                &self.proxy_server_nameserver,
-                &self.direct_nameserver,
-            ];
-            let lists = direct.into_iter().flatten();
-            let policies = self
-                .nameserver_policy
-                .iter()
-                .chain(&self.proxy_server_nameserver_policy)
-                .flat_map(|entry| entry.servers.iter());
-            lists.chain(policies).filter_map(|up| up.proxy.as_deref())
-        }
-    }
-
     fn dns_with(patch: serde_json::Value) -> Result<DnsConfig> {
         let mut map = dns_defaults();
         if let serde_json::Value::Object(patch) = patch {
@@ -697,7 +681,7 @@ mod tests {
                 map.insert(key, value);
             }
         }
-        DnsConfig::from_map(&map, true)
+        Ok(DnsConfig::read(&map, true)?.0)
     }
 
     #[test]
@@ -711,17 +695,18 @@ mod tests {
         let mut map = dns_defaults();
         map.insert("fake-ip-range6".into(), "fc00::/18x".into());
         assert!(
-            DnsConfig::from_map(&map, false)
+            DnsConfig::read(&map, false)
                 .unwrap()
+                .0
                 .fake_ip_range6
                 .is_none()
         );
-        assert!(DnsConfig::from_map(&map, true).is_err());
+        assert!(DnsConfig::read(&map, true).is_err());
     }
 
     #[test]
     fn defaults_parse() {
-        let dns = DnsConfig::from_map(&dns_defaults(), true).unwrap();
+        let dns = DnsConfig::read(&dns_defaults(), true).unwrap().0;
         assert!(!dns.enable);
         assert_eq!(dns.nameserver.len(), 2);
         assert_eq!(dns.nameserver[0].scheme, UpstreamScheme::Https);
@@ -839,6 +824,24 @@ mod tests {
     }
 
     #[test]
+    fn a_policy_list_ends_at_a_second_colon_and_a_single_name_keeps_it() {
+        let dns = dns_with(json!({"nameserver-policy": {
+            "GeoSite:cn,private:x,y": "1.1.1.1",
+            "rule-set:a:b": "1.1.1.1"
+        }}))
+        .unwrap();
+        let keys: Vec<&PolicyKey> = dns.nameserver_policy.iter().map(|p| &p.key).collect();
+        assert_eq!(
+            keys,
+            [
+                &PolicyKey::GeoSite("cn".into()),
+                &PolicyKey::GeoSite("private".into()),
+                &PolicyKey::RuleSet("a:b".into()),
+            ]
+        );
+    }
+
+    #[test]
     fn policy_expansion_keeps_the_first_spelling_and_all_server_options() {
         let server = "https://user@dns.test/query#via&h3=true";
         let dns = dns_with(json!({"nameserver-policy": {
@@ -922,12 +925,12 @@ mod tests {
         map.insert("enhanced-mode".into(), "fake-ip".into());
         map.insert("fake-ip-range".into(), "".into());
         map.insert("fake-ip-range6".into(), "fd00::/125".into());
-        assert!(DnsConfig::from_map(&map, true).is_ok());
+        assert!(DnsConfig::read(&map, true).is_ok());
         map.insert("enable".into(), true.into());
         for global in [true, false] {
             for local in [true, false] {
                 map.insert("ipv6".into(), local.into());
-                assert_eq!(DnsConfig::from_map(&map, global).is_ok(), global && local);
+                assert_eq!(DnsConfig::read(&map, global).is_ok(), global && local);
             }
         }
     }

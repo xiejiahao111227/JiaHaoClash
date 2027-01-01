@@ -3,13 +3,13 @@ use std::net::{IpAddr, SocketAddr};
 use windows_sys::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, NO_ERROR};
 use windows_sys::Win32::NetworkManagement::IpHelper::{
     FreeMibTable, GAA_FLAG_INCLUDE_GATEWAYS, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_MULTICAST,
-    GetAdaptersAddresses, GetIpForwardTable2, GetIpInterfaceEntry, IP_ADAPTER_ADDRESSES_LH,
-    MIB_IPFORWARD_TABLE2, MIB_IPINTERFACE_ROW,
+    GetAdaptersAddresses, GetIpForwardTable2, GetIpInterfaceEntry, IF_TYPE_ETHERNET_CSMACD,
+    IF_TYPE_IEEE80211, IP_ADAPTER_ADDRESSES_LH, MIB_IPFORWARD_TABLE2, MIB_IPINTERFACE_ROW,
 };
 use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
-use windows_sys::Win32::Networking::WinSock::{AF_UNSPEC, SOCKET_ADDRESS};
+use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_UNSPEC, SOCKET_ADDRESS};
 
-use super::select::{Candidate, Subnet, pick};
+use super::select::{Candidate, Subnet, dns_of_others, pick_v4_first};
 use super::sockaddr::sockaddr_from_bytes;
 use crate::InterfaceInfo;
 
@@ -19,6 +19,8 @@ pub struct Adapter {
     pub info: InterfaceInfo,
     pub prefixes: Vec<u8>,
     pub up: bool,
+    pub loopback: bool,
+    pub lan: bool,
     pub has_gateway: bool,
     pub dns: Vec<SocketAddr>,
 }
@@ -52,12 +54,14 @@ fn is_site_local(ip: IpAddr) -> bool {
 }
 
 pub fn adapters() -> Vec<Adapter> {
-    read_adapters(false)
+    let mut adapters = every_adapter();
+    adapters.retain(|adapter| !adapter.loopback);
+    adapters
 }
 
-pub fn subnets(adapters: &[Adapter]) -> Vec<Subnet> {
+pub fn subnets<'a>(adapters: impl IntoIterator<Item = &'a Adapter>) -> Vec<Subnet> {
     adapters
-        .iter()
+        .into_iter()
         .filter(|adapter| adapter.up)
         .flat_map(|adapter| {
             adapter
@@ -75,13 +79,14 @@ pub fn subnets(adapters: &[Adapter]) -> Vec<Subnet> {
 }
 
 pub fn local_addrs() -> Vec<IpAddr> {
-    read_adapters(true)
+    every_adapter()
         .into_iter()
         .flat_map(|adapter| adapter.info.addrs)
         .collect()
 }
 
-fn read_adapters(with_loopback: bool) -> Vec<Adapter> {
+/// `adapters` and the software loopback.
+pub fn every_adapter() -> Vec<Adapter> {
     let flags = GAA_FLAG_INCLUDE_GATEWAYS | GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST;
     let mut size = 15_000u32;
     for _ in 0..4 {
@@ -107,9 +112,6 @@ fn read_adapters(with_loopback: bool) -> Vec<Adapter> {
             let mut current = head.as_ref();
             while let Some(adapter) = current {
                 current = adapter.Next.as_ref();
-                if !with_loopback && adapter.IfType == IF_TYPE_SOFTWARE_LOOPBACK {
-                    continue;
-                }
                 let (mut addrs, mut prefixes) = (Vec::new(), Vec::new());
                 let mut unicast = adapter.FirstUnicastAddress.as_ref();
                 while let Some(node) = unicast {
@@ -141,11 +143,17 @@ fn read_adapters(with_loopback: bool) -> Vec<Adapter> {
                 adapters.push(Adapter {
                     info: InterfaceInfo {
                         name: wide_to_string(adapter.FriendlyName).into(),
-                        index: adapter.Anonymous1.Anonymous.IfIndex,
+                        // 0 on an adapter without IPv4, whose IPv6 index stands.
+                        index: match adapter.Anonymous1.Anonymous.IfIndex {
+                            0 => adapter.Ipv6IfIndex,
+                            index => index,
+                        },
                         addrs,
                     },
                     prefixes,
                     up: adapter.OperStatus == IfOperStatusUp,
+                    loopback: adapter.IfType == IF_TYPE_SOFTWARE_LOOPBACK,
+                    lan: matches!(adapter.IfType, IF_TYPE_ETHERNET_CSMACD | IF_TYPE_IEEE80211),
                     has_gateway: !adapter.FirstGatewayAddress.is_null(),
                     dns,
                 });
@@ -156,16 +164,12 @@ fn read_adapters(with_loopback: bool) -> Vec<Adapter> {
     Vec::new()
 }
 
-pub fn system_dns() -> Vec<SocketAddr> {
-    let mut servers: Vec<SocketAddr> = Vec::new();
-    for adapter in adapters().into_iter().filter(|a| a.up && a.has_gateway) {
-        for server in adapter.dns {
-            if !servers.iter().any(|known| known.ip() == server.ip()) {
-                servers.push(server);
-            }
-        }
-    }
-    servers
+pub fn system_dns(excluded: &[String]) -> Option<Vec<SocketAddr>> {
+    let named = adapters()
+        .into_iter()
+        .filter(|adapter| adapter.up && adapter.has_gateway)
+        .map(|adapter| (adapter.info.name, adapter.dns));
+    dns_of_others(named, excluded)
 }
 
 fn interface_metric(family: u16, index: u32) -> u32 {
@@ -179,14 +183,14 @@ fn interface_metric(family: u16, index: u32) -> u32 {
     if rc == NO_ERROR { row.Metric } else { 0 }
 }
 
-pub fn default_interface(excluded: &[String]) -> Option<InterfaceInfo> {
-    let adapters = adapters();
+/// The default routes over IPv4 and over IPv6.
+pub fn candidates(adapters: &[Adapter]) -> (Vec<Candidate>, Vec<Candidate>) {
     let mut table: *mut MIB_IPFORWARD_TABLE2 = std::ptr::null_mut();
-    let mut candidates = Vec::new();
+    let (mut v4, mut v6) = (Vec::new(), Vec::new());
     // SAFETY: `table` receives `NumEntries` valid rows that stay readable until `FreeMibTable`.
     unsafe {
         if GetIpForwardTable2(AF_UNSPEC, &mut table) != NO_ERROR || table.is_null() {
-            return None;
+            return (v4, v6);
         }
         let count = (*table).NumEntries as usize;
         let rows = std::slice::from_raw_parts((*table).Table.as_ptr(), count);
@@ -199,8 +203,13 @@ pub fn default_interface(excluded: &[String]) -> Option<InterfaceInfo> {
                 .find(|a| a.up && a.info.index == row.InterfaceIndex);
             if let Some(adapter) = found {
                 let family = row.DestinationPrefix.Prefix.si_family;
+                let candidates = if family == AF_INET { &mut v4 } else { &mut v6 };
                 candidates.push(Candidate {
                     name: adapter.info.name.to_string(),
+                    gateway: (family == AF_INET).then(|| {
+                        let router = row.NextHop.Ipv4.sin_addr.S_un.S_addr;
+                        router.to_ne_bytes().into()
+                    }),
                     metric: row
                         .Metric
                         .saturating_add(interface_metric(family, row.InterfaceIndex)),
@@ -210,9 +219,19 @@ pub fn default_interface(excluded: &[String]) -> Option<InterfaceInfo> {
         }
         FreeMibTable(table.cast());
     }
-    let chosen = pick(&candidates, excluded)?;
+    (v4, v6)
+}
+
+pub fn default_interface(excluded: &[String]) -> Option<InterfaceInfo> {
+    default_among(&adapters(), excluded)
+}
+
+pub fn default_among(adapters: &[Adapter], excluded: &[String]) -> Option<InterfaceInfo> {
+    let (v4, v6) = candidates(adapters);
+    let chosen = pick_v4_first(&v4, &v6, excluded)?;
     adapters
-        .into_iter()
-        .map(|a| a.info)
+        .iter()
+        .map(|adapter| &adapter.info)
         .find(|info| info.name.as_ref() == chosen.name)
+        .cloned()
 }

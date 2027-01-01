@@ -1,36 +1,9 @@
+use concord_common::IpVersion;
+use concord_common::plugin::ShadowTlsVersion;
+use concord_common::xhttp::{XhttpClientOptions, XhttpReuse};
 use indexmap::IndexMap;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum IpVersionPref {
-    #[default]
-    Dual,
-    V4,
-    V6,
-    V4Prefer,
-    V6Prefer,
-}
-
-impl IpVersionPref {
-    pub fn parse(text: &str) -> IpVersionPref {
-        match text.to_ascii_lowercase().as_str() {
-            "ipv4" => IpVersionPref::V4,
-            "ipv6" => IpVersionPref::V6,
-            "ipv4-prefer" => IpVersionPref::V4Prefer,
-            "ipv6-prefer" => IpVersionPref::V6Prefer,
-            _ => IpVersionPref::Dual,
-        }
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            IpVersionPref::Dual => "dual",
-            IpVersionPref::V4 => "ipv4",
-            IpVersionPref::V6 => "ipv6",
-            IpVersionPref::V4Prefer => "ipv4-prefer",
-            IpVersionPref::V6Prefer => "ipv6-prefer",
-        }
-    }
-}
+use crate::congestion::{BbrProfile, Congestion};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CommonOpts {
@@ -38,7 +11,7 @@ pub struct CommonOpts {
     pub mptcp: bool,
     pub interface_name: String,
     pub routing_mark: u32,
-    pub ip_version: IpVersionPref,
+    pub ip_version: IpVersion,
     pub dialer_proxy: String,
     pub udp: bool,
 }
@@ -56,6 +29,9 @@ pub struct EchOpts {
     pub config: String,
     pub query_server_name: String,
 }
+
+/// What Trojan and JLS offer when the profile sets no `alpn`.
+pub const DEFAULT_ALPN: [&str; 2] = ["h2", "http/1.1"];
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct JlsOpts {
@@ -89,12 +65,28 @@ pub struct TlsOpts {
     pub shadow_tls: Option<ShadowTlsLayer>,
 }
 
+impl TlsOpts {
+    pub fn is_reality(&self) -> bool {
+        self.reality
+            .as_ref()
+            .is_some_and(|reality| !reality.public_key.is_empty())
+    }
+
+    pub fn server_name_or<'a>(&'a self, server: &'a str) -> &'a str {
+        if self.server_name.is_empty() {
+            server
+        } else {
+            &self.server_name
+        }
+    }
+}
+
 /// `shadow-tls-opts`: the ShadowTLS handshake takes the place of the node's TLS, which supplies
 /// the decoy's name, certificate checks and fingerprint.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShadowTlsLayer {
     pub password: String,
-    pub version: u8,
+    pub version: ShadowTlsVersion,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -112,7 +104,6 @@ pub struct SmuxOpts {
     pub min_streams: u32,
     pub max_streams: u32,
     pub padding: bool,
-    pub statistic: bool,
     pub only_tcp: bool,
     pub brutal: Option<BrutalOpts>,
 }
@@ -151,20 +142,11 @@ pub struct HttpOpts {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct XhttpReuse {
-    pub max_concurrency: String,
-    pub max_connections: String,
-    pub c_max_reuse_times: String,
-    pub h_max_request_times: String,
-    pub h_max_reusable_secs: String,
-    pub h_keep_alive_period: u32,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct XhttpDownload {
     pub path: Option<String>,
     pub host: Option<String>,
     pub headers: Option<IndexMap<String, String>>,
+    pub max_receive_buffer_per_stream: Option<u32>,
     pub reuse: Option<XhttpReuse>,
     pub server: Option<String>,
     pub port: Option<u16>,
@@ -188,27 +170,10 @@ pub struct XhttpDownload {
 pub struct XhttpOpts {
     pub path: String,
     pub host: String,
-    pub mode: String,
     pub headers: IndexMap<String, String>,
-    pub no_grpc_header: bool,
-    pub x_padding_bytes: String,
-    pub x_padding_obfs_mode: bool,
-    pub x_padding_key: String,
-    pub x_padding_header: String,
-    pub x_padding_placement: String,
-    pub x_padding_method: String,
-    pub uplink_http_method: String,
-    pub session_placement: String,
-    pub session_key: String,
-    pub session_table: String,
-    pub session_length: String,
-    pub seq_placement: String,
-    pub seq_key: String,
-    pub uplink_data_placement: String,
-    pub uplink_data_key: String,
-    pub uplink_chunk_size: String,
-    pub sc_max_each_post_bytes: String,
-    pub sc_min_posts_interval_ms: String,
+    pub request: XhttpClientOptions,
+    /// 0 for the default.
+    pub max_receive_buffer_per_stream: u32,
     pub reuse: Option<XhttpReuse>,
     pub download: Option<Box<XhttpDownload>>,
 }
@@ -243,6 +208,7 @@ pub struct GostRelayOpts {
     pub port: u16,
     pub forward: bool,
     pub mux: bool,
+    pub ws: Option<WsOpts>,
     pub username: String,
     pub password: String,
     pub tls: TlsOpts,
@@ -266,11 +232,11 @@ pub enum SsPlugin {
     Jls(JlsPlugin),
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShadowTlsOpts {
     pub host: String,
     pub password: String,
-    pub version: u8,
+    pub version: ShadowTlsVersion,
     pub fingerprint: String,
     pub skip_cert_verify: bool,
     pub alpn: Vec<String>,
@@ -307,6 +273,32 @@ pub struct SsOpts {
     pub udp_over_tcp: bool,
     pub udp_over_tcp_version: u8,
     pub client_fingerprint: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PacketEncoding {
+    PacketAddr,
+    Xudp,
+}
+
+impl PacketEncoding {
+    /// `None` is the protocol's own UDP. `xudp` in either key wins.
+    pub fn of_vmess(packet_addr: bool, xudp: bool, encoding: &str) -> Option<Self> {
+        match encoding {
+            "xudp" => Some(Self::Xudp),
+            _ if xudp => Some(Self::Xudp),
+            "packetaddr" | "packet" => Some(Self::PacketAddr),
+            _ => packet_addr.then_some(Self::PacketAddr),
+        }
+    }
+
+    pub fn of_vless(packet_addr: bool, xudp: bool, encoding: &str) -> Self {
+        match encoding {
+            "packetaddr" | "packet" => Self::PacketAddr,
+            _ if packet_addr && !xudp => Self::PacketAddr,
+            _ => Self::Xudp,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -387,7 +379,7 @@ pub struct Hysteria2Opts {
     pub obfs_max_packet_size: u32,
     pub tls: TlsOpts,
     pub cwnd: u32,
-    pub bbr_profile: String,
+    pub bbr_profile: BbrProfile,
     pub udp_mtu: u32,
     pub handshake_timeout: u32,
     pub realm: Option<Hysteria2Realm>,
@@ -409,13 +401,13 @@ pub struct TuicOpts {
     pub tls: TlsOpts,
     pub request_timeout: u32,
     pub udp_relay_mode: String,
-    pub congestion_controller: String,
+    pub congestion_controller: Congestion,
     pub disable_sni: bool,
     pub max_udp_relay_packet_size: u32,
     pub fast_open: bool,
     pub max_open_streams: u32,
     pub cwnd: u32,
-    pub bbr_profile: String,
+    pub bbr_profile: BbrProfile,
     pub recv_window_conn: u32,
     pub recv_window: u32,
     pub disable_mtu_discovery: bool,
@@ -456,6 +448,24 @@ pub struct HttpProxyOpts {
     pub headers: IndexMap<String, String>,
 }
 
+/// mihomo's `TrustTunnelOption` (`adapter/outbound/trusttunnel.go`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TrustTunnelOpts {
+    pub server: String,
+    pub port: u16,
+    pub username: String,
+    pub password: String,
+    pub tls: TlsOpts,
+    pub health_check: bool,
+    pub quic: bool,
+    pub congestion_controller: Congestion,
+    pub cwnd: u32,
+    pub bbr_profile: BbrProfile,
+    pub max_connections: u32,
+    pub min_streams: u32,
+    pub max_streams: u32,
+}
+
 /// sing-box's `naive` outbound (`option/naive.go`); mihomo has no such type.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct NaiveOpts {
@@ -472,7 +482,7 @@ pub struct NaiveOpts {
     /// Bytes; zero keeps the default.
     pub stream_receive_window: u64,
     pub quic_session_receive_window: u64,
-    pub quic_congestion_control: String,
+    pub quic_congestion_control: Congestion,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -510,6 +520,39 @@ pub struct AmneziaWgOpts {
     pub disable_cookies: bool,
 }
 
+/// `network`; any other name is HTTP/3.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MasqueNetwork {
+    #[default]
+    H3,
+    H2,
+    H3L4Proxy,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConnectIpVersion {
+    H1,
+    H2,
+    H3,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ConnectIpOpts {
+    pub server: String,
+    pub port: u16,
+    pub username: String,
+    pub password: String,
+    pub path: String,
+    pub headers: IndexMap<String, String>,
+    pub tls: TlsOpts,
+    /// `None` tries HTTP/3 first and falls back.
+    pub network: Option<ConnectIpVersion>,
+    pub mtu: u32,
+    pub ip_stack_congestion_controller: String,
+    pub remote_dns_resolve: bool,
+    pub dns: Vec<String>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MasqueOpts {
     pub server: String,
@@ -523,10 +566,10 @@ pub struct MasqueOpts {
     pub mtu: u32,
     pub handshake_timeout: u64,
     pub skip_cert_verify: bool,
-    pub network: String,
-    pub congestion_controller: String,
+    pub network: MasqueNetwork,
+    pub congestion_controller: Congestion,
     pub cwnd: u32,
-    pub bbr_profile: String,
+    pub bbr_profile: BbrProfile,
     pub ip_stack_congestion_controller: String,
     pub remote_dns_resolve: bool,
     pub dns: Vec<String>,
@@ -538,7 +581,7 @@ pub struct WireGuardOpts {
     pub ipv6: String,
     pub private_key: String,
     pub mtu: u32,
-    pub persistent_keepalive: u32,
+    pub persistent_keepalive: u16,
     pub ip_stack_congestion_controller: String,
     pub amnezia: Option<AmneziaWgOpts>,
     pub peers: Vec<WgPeer>,
@@ -633,11 +676,11 @@ pub struct ShadowQuicOpts {
     pub quic_versions: Vec<String>,
     pub udp_over_stream: bool,
     pub keep_alive_interval: u32,
-    pub congestion_controller: String,
+    pub congestion_controller: Congestion,
     pub up: String,
     pub down: String,
     pub cwnd: u32,
-    pub bbr_profile: String,
+    pub bbr_profile: BbrProfile,
     pub recv_window_conn: u32,
     pub recv_window: u32,
     pub disable_mtu_discovery: bool,
@@ -652,122 +695,76 @@ pub struct RematchOpts {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ProxyKind {
-    Direct(DirectOpts),
-    Reject(RejectOpts),
-    Dns(DnsOpts),
-    Rematch(RematchOpts),
-    Ss(SsOpts),
-    Vmess(Box<VmessOpts>),
-    Vless(Box<VlessOpts>),
-    Trojan(Box<TrojanOpts>),
-    Hysteria2(Box<Hysteria2Opts>),
-    Tuic(Box<TuicOpts>),
-    AnyTls(Box<AnyTlsOpts>),
-    Socks5(Socks5Opts),
-    GostRelay(Box<GostRelayOpts>),
-    Http(HttpProxyOpts),
-    WireGuard(Box<WireGuardOpts>),
-    Masque(Box<MasqueOpts>),
-    OpenVpn(Box<super::OpenVpnOpts>),
-    Hysteria(Box<HysteriaOpts>),
-    Ssr(SsrOpts),
-    Snell(SnellOpts),
-    Mieru(MieruOpts),
-    Ssh(SshOpts),
-    ShadowQuic(Box<ShadowQuicOpts>),
-    Naive(Box<NaiveOpts>),
-    EasyTier(Box<super::EasyTierOpts>),
-}
-
-impl ProxyKind {
-    pub fn type_name(&self) -> &'static str {
-        match self {
-            ProxyKind::Direct(_) => "direct",
-            ProxyKind::Reject(_) => "reject",
-            ProxyKind::Dns(_) => "dns",
-            ProxyKind::Rematch(_) => "rematch",
-            ProxyKind::Ss(_) => "ss",
-            ProxyKind::Vmess(_) => "vmess",
-            ProxyKind::Vless(_) => "vless",
-            ProxyKind::Trojan(_) => "trojan",
-            ProxyKind::Hysteria2(_) => "hysteria2",
-            ProxyKind::Tuic(_) => "tuic",
-            ProxyKind::AnyTls(_) => "anytls",
-            ProxyKind::Socks5(_) => "socks5",
-            ProxyKind::GostRelay(_) => "gost-relay",
-            ProxyKind::Http(_) => "http",
-            ProxyKind::WireGuard(_) => "wireguard",
-            ProxyKind::Masque(_) => "masque",
-            ProxyKind::OpenVpn(_) => "openvpn",
-            ProxyKind::Hysteria(_) => "hysteria",
-            ProxyKind::Ssr(_) => "ssr",
-            ProxyKind::Snell(_) => "snell",
-            ProxyKind::Mieru(_) => "mieru",
-            ProxyKind::Ssh(_) => "ssh",
-            ProxyKind::ShadowQuic(_) => "shadowquic",
-            ProxyKind::Naive(_) => "naive",
-            ProxyKind::EasyTier(_) => "easytier",
-        }
-    }
-
-    pub fn server(&self) -> Option<(&str, u16)> {
-        match self {
-            ProxyKind::Direct(_)
-            | ProxyKind::Reject(_)
-            | ProxyKind::Dns(_)
-            | ProxyKind::Rematch(_)
-            | ProxyKind::WireGuard(_)
-            | ProxyKind::EasyTier(_) => None,
-            ProxyKind::Masque(o) => Some((&o.server, o.port)),
-            ProxyKind::OpenVpn(o) => Some((&o.server, o.port)),
-
-            ProxyKind::Ss(o) => Some((&o.server, o.port)),
-            ProxyKind::Vmess(o) => Some((&o.server, o.port)),
-            ProxyKind::Vless(o) => Some((&o.server, o.port)),
-            ProxyKind::Trojan(o) => Some((&o.server, o.port)),
-            ProxyKind::Hysteria2(o) => Some((&o.server, o.port)),
-            ProxyKind::Tuic(o) => Some((&o.server, o.port)),
-            ProxyKind::AnyTls(o) => Some((&o.server, o.port)),
-            ProxyKind::Socks5(o) => Some((&o.server, o.port)),
-            ProxyKind::GostRelay(o) => Some((&o.server, o.port)),
-            ProxyKind::Http(o) => Some((&o.server, o.port)),
-            ProxyKind::Hysteria(o) => Some((&o.server, o.port)),
-            ProxyKind::Ssr(o) => Some((&o.server, o.port)),
-            ProxyKind::Snell(o) => Some((&o.server, o.port)),
-            ProxyKind::Mieru(o) => Some((&o.server, o.port)),
-            ProxyKind::Ssh(o) => Some((&o.server, o.port)),
-            ProxyKind::ShadowQuic(o) => Some((&o.server, o.port)),
-            ProxyKind::Naive(o) => Some((&o.server, o.port)),
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProxyDef {
     pub name: String,
     pub common: CommonOpts,
-    pub kind: ProxyKind,
+    pub kind: super::ProxyKind,
     pub smux: Option<SmuxOpts>,
     /// Keys read past with a reason, each at the level it is reported.
     pub ignored: Vec<crate::lenient::Ignored>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ProxyParse {
-    Ok(Box<ProxyDef>),
-    Quarantined {
-        name: String,
-        kind: String,
-        reason: String,
-    },
-}
+impl ProxyDef {
+    /// Whether UDP can go through it, over its mux or by itself.
+    pub fn carries_udp(&self) -> bool {
+        let mux = self.smux.as_ref().filter(|mux| mux.enabled);
+        mux.is_some_and(|mux| !mux.only_tcp) || self.carries_udp_unmuxed()
+    }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Quarantined {
-    pub index: Option<usize>,
-    pub provider: Option<String>,
-    pub name: String,
-    pub kind: String,
-    pub reason: String,
+    pub fn carries_udp_unmuxed(&self) -> bool {
+        use super::ProxyKind;
+        match &self.kind {
+            ProxyKind::Http(_) | ProxyKind::Ssh(_) => false,
+            ProxyKind::Hysteria(_)
+            | ProxyKind::Hysteria2(_)
+            | ProxyKind::Tuic(_)
+            | ProxyKind::ShadowQuic(_)
+            | ProxyKind::OpenVpn(_)
+            | ProxyKind::Direct(_)
+            | ProxyKind::Reject(_)
+            | ProxyKind::Rematch(_)
+            | ProxyKind::Dns(_)
+            | ProxyKind::Unavailable(_) => true,
+            ProxyKind::Naive(options) => self.common.udp && options.udp_over_tcp,
+            ProxyKind::Masque(options) => {
+                self.common.udp && options.network != MasqueNetwork::H3L4Proxy
+            }
+            _ => self.common.udp,
+        }
+    }
+
+    /// Whether what it sends goes through its `dialer-proxy`.
+    pub fn uses_dialer(&self) -> bool {
+        use super::ProxyKind;
+        match &self.kind {
+            ProxyKind::Direct(_)
+            | ProxyKind::Reject(_)
+            | ProxyKind::Dns(_)
+            | ProxyKind::Rematch(_)
+            | ProxyKind::Unavailable(_) => false,
+            ProxyKind::Ss(_)
+            | ProxyKind::Vmess(_)
+            | ProxyKind::Vless(_)
+            | ProxyKind::Trojan(_)
+            | ProxyKind::Hysteria2(_)
+            | ProxyKind::Tuic(_)
+            | ProxyKind::AnyTls(_)
+            | ProxyKind::Socks5(_)
+            | ProxyKind::GostRelay(_)
+            | ProxyKind::Http(_)
+            | ProxyKind::WireGuard(_)
+            | ProxyKind::Masque(_)
+            | ProxyKind::ConnectIp(_)
+            | ProxyKind::OpenVpn(_)
+            | ProxyKind::Hysteria(_)
+            | ProxyKind::Ssr(_)
+            | ProxyKind::Snell(_)
+            | ProxyKind::Mieru(_)
+            | ProxyKind::Ssh(_)
+            | ProxyKind::ShadowQuic(_)
+            | ProxyKind::Naive(_)
+            | ProxyKind::TrustTunnel(_)
+            | ProxyKind::EasyTier(_) => true,
+        }
+    }
 }

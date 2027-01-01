@@ -1,16 +1,19 @@
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use concord_common::sync::lock;
 use concord_config::filter::{Matcher, compile_pattern};
+use futures_util::FutureExt;
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use tokio::sync::Notify;
 use tokio::time::{Instant, MissedTickBehavior, interval_at};
 use tokio_util::sync::CancellationToken;
 
 use crate::TestUrl;
 use crate::health::StatusRanges;
-use crate::node::{Item, Node};
+use crate::node::Node;
 use crate::outbounds::Outbounds;
 use crate::provider::ProxyProvider;
 
@@ -43,11 +46,15 @@ pub(crate) enum Source {
         /// The identities of `nodes`, in order of value.
         own: Box<[usize]>,
     },
-    Provider(Weak<ProxyProvider>),
+    Provider {
+        provider: Weak<ProxyProvider>,
+        /// Cancelled once the provider has nodes.
+        loaded: CancellationToken,
+    },
 }
 
 /// Distinct for every live node.
-fn identity(node: &Node) -> usize {
+pub(crate) fn identity(node: &Node) -> usize {
     match node {
         Node::Leaf(leaf) => Arc::as_ptr(leaf).addr(),
         Node::Group(group) => Arc::as_ptr(group).addr(),
@@ -61,6 +68,13 @@ impl Source {
         Source::Static {
             nodes: nodes.into(),
             own,
+        }
+    }
+
+    pub(crate) fn provider(provider: Weak<ProxyProvider>) -> Self {
+        Source::Provider {
+            provider,
+            loaded: CancellationToken::new(),
         }
     }
 }
@@ -141,8 +155,47 @@ impl Check {
         self.last_touch.store(millis + 1, Ordering::Relaxed);
     }
 
-    pub(crate) fn kick(&self) {
-        self.kick.notify_one();
+    pub(crate) fn nodes_loaded(&self) {
+        if let Source::Provider { loaded, .. } = &self.source {
+            loaded.cancel();
+        }
+        if self.period().is_some() {
+            self.kick.notify_one();
+        }
+    }
+
+    /// A round now, for a schedule whose next tick would run one.
+    pub(crate) fn retest(&self) {
+        if self.period().is_some() && !self.skip_for_laziness() {
+            self.kick.notify_one();
+        }
+    }
+
+    /// Until a provider behind a listed group loads, that group may be tested as its empty fallback.
+    fn nested_loads(&self) -> Vec<CancellationToken> {
+        let mut pending: Vec<Node> = self.static_list().map_or_else(Vec::new, |own| own.to_vec());
+        let mut seen = HashSet::new();
+        let mut loads = Vec::new();
+        while let Some(node) = pending.pop() {
+            let Node::Group(group) = node else {
+                continue;
+            };
+            if !seen.insert(group.name().clone()) {
+                continue;
+            }
+            for check in group.checks() {
+                match &check.source {
+                    Source::Static { nodes, .. } => pending.extend(nodes.iter().cloned()),
+                    Source::Provider { loaded, .. } if loaded.is_cancelled() => {}
+                    Source::Provider { loaded, .. } => loads.push(loaded.clone()),
+                }
+            }
+        }
+        loads
+    }
+
+    async fn forget_round(&self) {
+        self.round.lock().await.at = None;
     }
 
     fn skip_for_laziness(&self) -> bool {
@@ -218,25 +271,17 @@ impl Check {
     pub fn version(&self) -> u32 {
         match &self.source {
             Source::Static { .. } => 0,
-            Source::Provider(provider) => provider.upgrade().map_or(0, |p| p.version()),
+            Source::Provider { provider, .. } => provider.upgrade().map_or(0, |p| p.version()),
         }
     }
 
     pub fn nodes(&self) -> (u32, Vec<Node>) {
         match &self.source {
             Source::Static { nodes, .. } => (0, nodes.to_vec()),
-            Source::Provider(provider) => match provider.upgrade() {
+            Source::Provider { provider, .. } => match provider.upgrade() {
                 Some(provider) => {
                     let snapshot = provider.nodes();
-                    let nodes = snapshot
-                        .items()
-                        .iter()
-                        .filter_map(|item| match item {
-                            Item::Live(node) => Some(node.clone()),
-                            Item::Ghost(_) => None,
-                        })
-                        .collect();
-                    (snapshot.version(), nodes)
+                    (snapshot.version(), snapshot.nodes().to_vec())
                 }
                 None => (0, Vec::new()),
             },
@@ -246,7 +291,7 @@ impl Check {
     pub(crate) fn static_list(&self) -> Option<&Arc<[Node]>> {
         match &self.source {
             Source::Static { nodes, .. } => Some(nodes),
-            Source::Provider(_) => None,
+            Source::Provider { .. } => None,
         }
     }
 
@@ -254,13 +299,15 @@ impl Check {
     pub(crate) fn covers(&self, node: &Node) -> bool {
         match (&self.source, node) {
             (Source::Static { own, .. }, node) => own.binary_search(&identity(node)).is_ok(),
-            (Source::Provider(provider), Node::Leaf(leaf)) => provider.upgrade().is_some_and(|p| {
-                let nodes = p.nodes();
-                nodes
-                    .get(leaf.name())
-                    .is_some_and(|own| Arc::ptr_eq(own, leaf))
-            }),
-            (Source::Provider(_), Node::Group(_)) => false,
+            (Source::Provider { provider, .. }, Node::Leaf(leaf)) => {
+                provider.upgrade().is_some_and(|p| {
+                    let nodes = p.nodes();
+                    nodes
+                        .get(leaf.name())
+                        .is_some_and(|own| Arc::ptr_eq(own, leaf))
+                })
+            }
+            (Source::Provider { .. }, Node::Group(_)) => false,
         }
     }
 
@@ -274,28 +321,28 @@ impl Check {
 
     /// Callers arriving while a round runs wait for it and share its result,
     /// and one arriving within a second of its end reuses it; a round that
-    /// started before the nodes were replaced does not count.
+    /// started before the nodes were replaced, or that `forget_round` cleared, does not count,
+    /// and one the network changed under runs again.
     pub async fn check(&self, owner: &Outbounds) {
         loop {
+            let mut memo = self.round.lock().await;
+            let network = owner.shared.network.current();
+            let fresh = memo.at.is_some_and(|at| {
+                at.elapsed() < SHARE_ROUND
+                    && memo.version == self.version()
+                    && memo.network == network
+            });
+            if fresh {
+                return;
+            }
             let (version, nodes) = self.nodes();
             if nodes.is_empty() {
                 return;
             }
-            {
-                let mut memo = self.round.lock().await;
-                let current = self.version();
-                let network = owner.shared.network.current();
-                let fresh = memo.at.is_some_and(|at| {
-                    at.elapsed() < SHARE_ROUND && memo.version == current && memo.network == network
-                });
-                if !fresh {
-                    let (version, nodes) = self.nodes();
-                    memo.network = owner.run_round(self, version, nodes).await;
-                    memo.version = version;
-                    memo.at = Some(Instant::now());
-                }
-            }
-            if self.version() == version {
+            memo.network = owner.run_round(self, version, nodes).await;
+            memo.version = version;
+            memo.at = Some(Instant::now());
+            if memo.network == owner.shared.network.current() && self.version() == version {
                 return;
             }
         }
@@ -308,10 +355,13 @@ pub(crate) async fn process(
     stop: CancellationToken,
     period: Duration,
 ) {
+    let loads = check.nested_loads().into_iter();
+    let mut loads: FuturesUnordered<_> = loads.map(CancellationToken::cancelled_owned).collect();
     let mut ticker = interval_at(Instant::now() + period, period);
     ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut first = true;
     loop {
+        let mut reuse = true;
         if !first {
             tokio::select! {
                 _ = stop.cancelled() => return,
@@ -321,6 +371,10 @@ pub(crate) async fn process(
                     }
                 }
                 _ = check.kick.notified() => {}
+                Some(()) = loads.next() => {
+                    while let Some(Some(())) = loads.next().now_or_never() {}
+                    reuse = false;
+                }
             }
         }
         first = false;
@@ -329,7 +383,12 @@ pub(crate) async fn process(
         };
         tokio::select! {
             _ = stop.cancelled() => return,
-            _ = check.check(&outbounds) => {}
+            () = async {
+                if !reuse {
+                    check.forget_round().await;
+                }
+                check.check(&outbounds).await;
+            } => {}
         }
     }
 }

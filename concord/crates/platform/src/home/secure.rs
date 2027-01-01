@@ -19,8 +19,12 @@ impl Owner {
     pub fn detect() -> Option<Owner> {
         // SAFETY: these calls take no arguments and cannot fail.
         let (euid, uid, gid) = unsafe { (libc::geteuid(), libc::getuid(), libc::getgid()) };
-        super::is_setuid_elevated_for(euid, uid).then_some(Owner { uid, gid })
+        is_elevated_for(euid, uid).then_some(Owner { uid, gid })
     }
+}
+
+fn is_elevated_for(euid: u32, uid: u32) -> bool {
+    euid == 0 && uid != 0
 }
 
 /// The home directory, held from construction: validation judges this open directory and every
@@ -252,12 +256,6 @@ pub fn remove_file(base: BorrowedFd<'_>, names: &[OsString]) -> io::Result<()> {
     let (parents, name) = split_name(names)?;
     let dir = open_dir(base, parents, None)?;
     unlinkat(dir.as_fd(), name)
-}
-
-pub fn remove_dir(base: BorrowedFd<'_>, names: &[OsString]) -> io::Result<()> {
-    let (parents, name) = split_name(names)?;
-    let dir = open_dir(base, parents, None)?;
-    unlinkat_flags(dir.as_fd(), name, libc::AT_REMOVEDIR)
 }
 
 fn clear_errno() {
@@ -493,6 +491,22 @@ mod tests {
     }
 
     #[test]
+    fn elevation_only_applies_to_root_acting_for_another_user() {
+        for (euid, uid, expected) in [
+            (0, 501, true),
+            (0, 0, false),
+            (502, 501, false),
+            (501, 501, false),
+        ] {
+            assert_eq!(
+                is_elevated_for(euid, uid),
+                expected,
+                "euid={euid}, uid={uid}",
+            );
+        }
+    }
+
+    #[test]
     fn created_files_and_directories_belong_to_the_owner() {
         let dir = tempfile::tempdir().unwrap();
         let owner = current();
@@ -719,7 +733,7 @@ mod tests {
     }
 
     #[test]
-    fn remove_dir_all_and_remove_dir_never_follow_symlink_parent_or_child() {
+    fn remove_dir_all_never_follows_symlink_parent_or_child() {
         let dir = tempfile::tempdir().unwrap();
         let outside = tempfile::tempdir().unwrap();
         let outside_sub = outside.path().join("3");
@@ -733,7 +747,6 @@ mod tests {
         assert!(
             remove_dir_all(held(&dir).as_fd(), &names(&["profiles", "providers", "3"])).is_err()
         );
-        assert!(remove_dir(held(&dir).as_fd(), &names(&["profiles", "providers", "3"])).is_err());
         assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
 
         let real_tree = dir.path().join("cleanme");
@@ -744,9 +757,5 @@ mod tests {
         remove_dir_all(held(&dir).as_fd(), &names(&["cleanme"])).unwrap();
         assert!(!real_tree.exists());
         assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
-
-        std::fs::create_dir(dir.path().join("empty")).unwrap();
-        remove_dir(held(&dir).as_fd(), &names(&["empty"])).unwrap();
-        assert!(!dir.path().join("empty").exists());
     }
 }

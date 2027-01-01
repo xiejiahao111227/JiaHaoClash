@@ -1,6 +1,7 @@
+use concord_common::domain::has_suffix;
 use concord_config::rule::{Cond, RuleDef};
 
-use crate::eval::{Ev, EvResult, Node, has_domain_suffix};
+use crate::eval::{Ev, EvResult, Node};
 use crate::runs::{DomainRun, IpRun, UrlRun};
 use crate::table::RuleTable;
 
@@ -16,7 +17,7 @@ impl HostMatch {
     pub(crate) fn matches(self, host: &str, payload: &str) -> bool {
         match self {
             HostMatch::Exact => host == payload,
-            HostMatch::Suffix => has_domain_suffix(host, payload),
+            HostMatch::Suffix => has_suffix(host, payload),
             HostMatch::Keyword => host.contains(payload),
         }
     }
@@ -70,7 +71,7 @@ impl Prog {
             match op {
                 Op::Leaf { node, .. } => {
                     if let Some(node) = self.nodes.get(*node as usize) {
-                        if ev.eval(node)? {
+                        if ev.nested(node)? {
                             return Ok(true);
                         }
                         unknown |= ev.unknown;
@@ -96,11 +97,8 @@ impl Prog {
                     let Some(run) = self.ip_runs.get(*run as usize) else {
                         continue;
                     };
-                    let ip = if run.src {
-                        ev.src_ip()
-                    } else {
-                        ev.dst_ip(run.resolves)?
-                    };
+                    let ip = ev.ip(run.src, run.resolves)?;
+                    unknown |= ev.unknown;
                     if ip.is_some_and(|ip| run.next_from(ip, run.start).is_some()) {
                         return Ok(true);
                     }
@@ -116,7 +114,7 @@ impl Prog {
                             }
                         }
                         None => {
-                            ev.http_gap = true;
+                            ev.undecided_http();
                             unknown = true;
                         }
                     }

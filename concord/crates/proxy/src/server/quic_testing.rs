@@ -19,6 +19,7 @@ use concord_platform::HomeDir;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, SignatureScheme};
+use serde_json::Value;
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
@@ -47,6 +48,7 @@ pub(super) fn tls_setup() -> TlsSetup {
         clock: &Arc::new(ClockOffset::default()),
         resolver: None,
         trust: None,
+        tunnels: None,
     };
     TlsSetup::new(&unnamed_tls(), &SelfSigned::default(), &env).unwrap()
 }
@@ -58,13 +60,15 @@ pub(super) const SHADOW_TLS_V1_RECORDS: [u8; 18] =
 
 /// The TCP flows the endpoint opened, their destination and `IN-USER`, and the connection
 /// key of each datagram it handed on. It keeps each reply, as the tunnel's NAT does for its
-/// idle time. A flow to an IP is connected there once `forward` is set, and dropped before.
+/// idle time. A flow to an IP is connected there once `forward` is set; any other is dropped,
+/// or kept open once `hold` is set.
 #[derive(Default)]
 pub(super) struct Flows {
     opened: Mutex<Vec<(Address, Option<Arc<str>>)>>,
     kinds: Mutex<Vec<InboundKind>>,
     sources: Mutex<Vec<SocketAddr>>,
     forward: AtomicBool,
+    held: Mutex<Option<Vec<BoxStream>>>,
     datagrams: Mutex<Vec<u64>>,
     udp_users: Mutex<Vec<Option<Arc<str>>>>,
     replies: Mutex<Vec<Arc<dyn UdpReply>>>,
@@ -110,11 +114,17 @@ impl Flows {
                 }
                 ended.send_modify(|ended| *ended += 1);
             });
+        } else if let Some(held) = lock(&self.held).as_mut() {
+            held.push(stream);
         }
         lock(&self.kinds).push(meta.inbound.kind);
         lock(&self.sources).push(meta.src);
         lock(&self.opened).push((meta.dst, meta.inbound.user));
         self.changed.notify_waiters();
+    }
+
+    pub(super) fn hold(&self) {
+        lock(&self.held).get_or_insert_default();
     }
 
     pub(super) fn forward(&self) {
@@ -213,7 +223,7 @@ impl Running {
         let tracker = tokio_util::task::TaskTracker::new();
         let stop = tokio_util::sync::CancellationToken::new();
         let cx = inbound_cx_on(flows.clone(), Tasks::current(tracker.clone(), stop));
-        let (endpoint, serve) = service.start(socket, cx.clone()).unwrap();
+        let (endpoint, serve) = service.start(socket, cx.clone(), cx.clone()).unwrap();
         let serving = crate::server::spawn_udp(serve, &cx.tasks);
         (
             Running {
@@ -249,16 +259,51 @@ impl Running {
     }
 }
 
-pub(super) fn client_endpoint(bind: SocketAddr, alpn: &[u8]) -> quinn::Endpoint {
-    let mut crypto = rustls::ClientConfig::builder_with_provider(Arc::new(
+/// Takes `node`, the `proxy` entry of a client of `service`, through not being kept idle.
+pub(super) async fn client_lets_go_when_idle(service: UdpEndpointService, mut node: Value) {
+    let (running, tracker) = Running::start_tracked(service);
+    running.flows.forward();
+    let serving = tracker.len();
+    node["port"] = running.addr.port().into();
+    let outbound = crate::testing::outbound(&node);
+    let dials = || {
+        let mut sources = running.flows.sources();
+        sources.sort_unstable();
+        sources.dedup();
+        sources.len()
+    };
+    let closed = async || {
+        let idle = async {
+            while tracker.len() > serving {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), idle)
+            .await
+            .expect("the idle connection stayed open");
+    };
+    crate::testing::lets_go_when_idle(&*outbound, dials, closed).await;
+}
+
+/// Takes any certificate.
+pub(super) fn client_tls() -> rustls::ClientConfig {
+    rustls::ClientConfig::builder_with_provider(Arc::new(
         rustls::crypto::aws_lc_rs::default_provider(),
     ))
     .with_protocol_versions(&[&rustls::version::TLS13])
     .unwrap()
     .dangerous()
     .with_custom_certificate_verifier(Arc::new(Unchecked))
-    .with_no_client_auth();
+    .with_no_client_auth()
+}
+
+pub(super) fn client_endpoint(bind: SocketAddr, alpn: &[u8]) -> quinn::Endpoint {
+    let mut crypto = client_tls();
     crypto.alpn_protocols = vec![alpn.to_vec()];
+    endpoint_with(bind, crypto)
+}
+
+pub(super) fn endpoint_with(bind: SocketAddr, crypto: rustls::ClientConfig) -> quinn::Endpoint {
     let config = quinn::ClientConfig::new(Arc::new(
         quinn::crypto::rustls::QuicClientConfig::try_from(crypto).unwrap(),
     ));

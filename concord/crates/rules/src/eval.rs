@@ -1,18 +1,19 @@
 //! Single-condition evaluation: the compiled form of a rule's condition and the
 //! per-step context it runs in.
 
-use std::net::IpAddr;
+use std::borrow::Cow;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
-use concord_common::addr::is_lan;
-use concord_common::domain::lowercase;
+use concord_common::domain::{has_suffix, lowercase};
 use concord_common::{FlowMeta, InboundKind, Network, RouteState};
 use concord_config::domain::wildcard_match;
 use concord_config::filter::Matcher;
 use concord_config::net::{IpCidr, PortRange};
 use concord_config::rule::UidRange;
 
-use crate::geo::{GeoStore, SiteSlot};
+use crate::geo::{Country, GeoStore, SiteSlot};
+use crate::need::{Need, Needs};
 use crate::observed::Observed;
 use crate::ruleset::RuleSetHandle;
 use crate::runs::{UrlCache, UrlNode, UrlSet};
@@ -21,9 +22,8 @@ use crate::text::equal_fold;
 /// Why evaluation stopped before an answer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Yield {
-    /// The destination IP is needed. The count is how many address-dependent
-    /// checks ran, unanswered, before this one in the same rule.
-    Ip(u32),
+    /// The destination IP is needed.
+    Ip,
     Process,
     /// The verdict of the rule script the program numbers so.
     Script(u32),
@@ -36,11 +36,6 @@ pub(crate) enum PortKind {
     Src,
     Dst,
     In,
-}
-
-pub(crate) enum GeoIpSource {
-    Lan,
-    Mmdb,
 }
 
 pub(crate) enum ProcessMode {
@@ -58,9 +53,8 @@ pub(crate) enum Node {
     Regex(Box<Matcher>),
     GeoSite(Arc<SiteSlot>),
     GeoIp {
-        country: Box<str>,
+        country: Country,
         negate: bool,
-        source: GeoIpSource,
         src: bool,
         resolves: bool,
     },
@@ -133,11 +127,29 @@ pub(crate) fn inbound_bit(kind: InboundKind) -> u32 {
     1 << kind as u32
 }
 
+/// A flow's names as domain rules compare them: in lower case, like the rules' own.
+pub(crate) struct Names<'a> {
+    host: Cow<'a, str>,
+    dialed: Cow<'a, str>,
+    http: Cow<'a, str>,
+}
+
+impl<'a> Names<'a> {
+    pub(crate) fn of(state: &'a RouteState) -> Self {
+        let lower = |name: Option<&'a str>| lowercase(name.unwrap_or(""));
+        Names {
+            host: lower(state.host.as_deref()),
+            dialed: lower(state.dialed.as_deref()),
+            http: lower(state.http.as_deref().map(|http| &*http.host)),
+        }
+    }
+}
+
 pub(crate) struct Ev<'a> {
+    names: &'a Names<'a>,
     pub flow: &'a FlowMeta,
     pub state: &'a RouteState,
     pub geo: &'a GeoStore,
-    pub dscp: u8,
     pub host: &'a str,
     pub observed: Observed,
     url_set: &'a UrlSet,
@@ -145,24 +157,23 @@ pub(crate) struct Ev<'a> {
     swapped: bool,
     quiet: bool,
     budget: u32,
-    counted: u32,
-    /// The last `false` came from a geo database still loading or an HTTP request not read,
-    /// so `NOT` keeps it from matching.
+    /// How many address-dependent checks of this rule went unanswered so far.
+    pub(crate) counted: u32,
+    /// The last `false` came from a geo database still loading, an HTTP request not read or
+    /// what a trial has no connection to ask, so `NOT` keeps it from matching.
     pub(crate) unknown: bool,
     /// An HTTP rule was left undecided for want of the request.
     pub(crate) http_gap: bool,
+    pub(crate) trial: bool,
+    pub(crate) needs: Needs,
 }
 
 impl<'a> Ev<'a> {
     /// The names besides `host` an `extended-matching` rule is matched against.
     pub(crate) fn other_hosts(&self) -> [Option<&'a str>; 2] {
-        let state = self.state;
         let host = self.host;
-        let other = |name: Option<&'a str>| name.filter(|name| !name.is_empty() && *name != host);
-        [
-            other(state.dialed.as_deref()),
-            other(state.http.as_deref().map(|http| &*http.host)),
-        ]
+        let other = |name: &'a str| Some(name).filter(|name| !name.is_empty() && *name != host);
+        [other(&self.names.dialed), other(&self.names.http)]
     }
 
     #[allow(
@@ -172,8 +183,8 @@ impl<'a> Ev<'a> {
     pub(crate) fn new(
         flow: &'a FlowMeta,
         state: &'a RouteState,
+        names: &'a Names<'a>,
         geo: &'a GeoStore,
-        dscp: u8,
         replay: u32,
         observed: Observed,
         url_set: &'a UrlSet,
@@ -182,9 +193,9 @@ impl<'a> Ev<'a> {
         Ev {
             flow,
             state,
+            names,
             geo,
-            dscp,
-            host: state.host.as_deref().unwrap_or(""),
+            host: &names.host,
             observed,
             url_set,
             url_hits,
@@ -194,6 +205,8 @@ impl<'a> Ev<'a> {
             counted: 0,
             unknown: false,
             http_gap: false,
+            trial: false,
+            needs: Needs::default(),
         }
     }
 
@@ -203,19 +216,32 @@ impl<'a> Ev<'a> {
         self.counted = 0;
         self.unknown = false;
         self.http_gap = false;
+        self.needs = Needs::default();
+    }
+
+    fn lacks(&mut self, need: Need) -> bool {
+        if self.trial {
+            self.unknown = true;
+            self.needs.add(need);
+        }
+        self.trial
+    }
+
+    fn source(&mut self) -> Option<SocketAddr> {
+        (!self.lacks(Need::Source)).then_some(self.flow.src)
     }
 
     fn dst_unknown(&self) -> bool {
         self.state.ip.is_none() && !self.state.ip_resolved && self.state.host.is_some()
     }
 
-    /// The destination address as this check sees it. `resolves` marks a check
-    /// that, in mihomo, calls the resolver first: it yields when the address is
-    /// still unknown. Checks answered before the yield keep seeing "unknown" when
-    /// the rule is evaluated again, as mihomo does not revisit them.
-    pub(crate) fn dst_ip(&mut self, resolves: bool) -> Result<Option<IpAddr>, Yield> {
-        if self.swapped {
-            return Ok(Some(self.flow.src.ip()));
+    /// The address on one side as this check sees it. `resolves` marks a check
+    /// that, in mihomo, calls the resolver first: it yields when the flow's
+    /// destination is still unknown. Checks answered before the yield keep seeing
+    /// "unknown" when the rule is evaluated again, as mihomo does not revisit them.
+    pub(crate) fn ip(&mut self, src: bool, resolves: bool) -> Result<Option<IpAddr>, Yield> {
+        if src != self.swapped {
+            return Ok(self.source().map(|src| src.ip()));
         }
         if self.budget > 0 {
             self.budget -= 1;
@@ -224,7 +250,7 @@ impl<'a> Ev<'a> {
         }
         if self.dst_unknown() {
             if resolves && !self.quiet {
-                return Err(Yield::Ip(self.counted));
+                return Err(Yield::Ip);
             }
             self.counted += 1;
             return Ok(None);
@@ -232,28 +258,22 @@ impl<'a> Ev<'a> {
         Ok(self.state.ip)
     }
 
-    pub(crate) fn src_ip(&self) -> Option<IpAddr> {
-        if self.swapped {
-            self.state.ip
-        } else {
-            Some(self.flow.src.ip())
-        }
-    }
-
-    fn view_ip(&mut self, src: bool, resolves: bool) -> Result<Option<IpAddr>, Yield> {
-        if src {
-            Ok(self.src_ip())
-        } else {
-            self.dst_ip(resolves)
-        }
-    }
-
-    fn port(&self, kind: PortKind) -> u16 {
+    fn port(&mut self, kind: PortKind) -> Option<u16> {
         match (kind, self.swapped) {
-            (PortKind::Dst, false) | (PortKind::Src, true) => self.flow.dst.port(),
-            (PortKind::Src, false) | (PortKind::Dst, true) => self.flow.src.port(),
-            (PortKind::In, _) => self.flow.inbound.addr.map_or(0, |addr| addr.port()),
+            (PortKind::Dst, false) | (PortKind::Src, true) => Some(self.flow.dst.port()),
+            (PortKind::Src, false) | (PortKind::Dst, true) => self.source().map(|src| src.port()),
+            (PortKind::In, _) => (!self.lacks(Need::Inbound))
+                .then(|| self.flow.inbound.addr.map_or(0, |addr| addr.port())),
         }
+    }
+
+    fn port_in(&mut self, kind: PortKind, ranges: &[PortRange]) -> bool {
+        let held = |port| ranges.iter().any(|range| range.contains(port));
+        ranges.is_empty() || self.port(kind).is_some_and(held)
+    }
+
+    fn lacks_process(&mut self) -> bool {
+        !self.state.process_looked_up && self.lacks(Need::Process)
     }
 
     fn process(&self) -> Result<(&'a str, &'a str, Option<u32>), Yield> {
@@ -266,8 +286,11 @@ impl<'a> Ev<'a> {
     }
 
     fn script(&mut self, id: u32, resolves: bool) -> EvResult {
+        if self.lacks(Need::Script) {
+            return Ok(false);
+        }
         if resolves {
-            self.dst_ip(true)?;
+            self.ip(false, true)?;
         }
         let verdict = self.state.scripts.iter().find(|(asked, _)| *asked == id);
         verdict
@@ -275,8 +298,18 @@ impl<'a> Ev<'a> {
             .ok_or(Yield::Script(id))
     }
 
+    /// A condition within another: `needs` keeps what it asked for only while it is undecided.
+    pub(crate) fn nested(&mut self, node: &Node) -> EvResult {
+        let needs = self.needs;
+        let matched = self.eval(node)?;
+        if matched || !self.unknown {
+            self.needs = needs;
+        }
+        Ok(matched)
+    }
+
     fn not(&mut self, child: &Node) -> EvResult {
-        let matched = self.eval(child)?;
+        let matched = self.nested(child)?;
         if matched {
             self.unknown = false;
         }
@@ -302,7 +335,7 @@ impl<'a> Ev<'a> {
         Ok(match node {
             Node::Match => true,
             Node::Domain(domain) => self.host == &**domain,
-            Node::Suffix(suffix) => has_domain_suffix(self.host, suffix),
+            Node::Suffix(suffix) => has_suffix(self.host, suffix),
             Node::Keyword(keyword) => self.host.contains(&**keyword),
             Node::Wildcard(pattern) => wildcard_match(pattern, self.host.as_bytes(), false),
             Node::Regex(matcher) => matcher.is_match(self.host),
@@ -310,29 +343,21 @@ impl<'a> Ev<'a> {
             Node::GeoIp {
                 country,
                 negate,
-                source,
                 src,
                 resolves,
             } => {
-                let Some(ip) = self.view_ip(*src, *resolves)? else {
+                let Some(ip) = self.ip(*src, *resolves)? else {
                     return Ok(false);
                 };
                 let geo = self.geo;
                 let seen = self.observed.geoip_mut(*src != self.swapped);
-                let matched = match source {
-                    GeoIpSource::Lan => is_lan(ip),
-                    GeoIpSource::Mmdb => seen
-                        .get_or_insert_with(|| geo.country_codes(ip))
-                        .iter()
-                        .any(|code| code == &**country),
-                };
-                matched != *negate
+                country.matches(ip, geo, seen) != *negate
             }
             Node::Asn { .. } if !self.geo.has_asn() => {
                 self.unknown = true;
                 false
             }
-            Node::Asn { asn, src, resolves } => match self.view_ip(*src, *resolves)? {
+            Node::Asn { asn, src, resolves } => match self.ip(*src, *resolves)? {
                 Some(ip) => {
                     let geo = self.geo;
                     let seen = self.observed.asn_mut(*src != self.swapped);
@@ -346,42 +371,28 @@ impl<'a> Ev<'a> {
                 }
                 None => false,
             },
-            Node::Cidr { net, src, resolves } => self
-                .view_ip(*src, *resolves)?
-                .is_some_and(|ip| net.contains(ip)),
+            Node::Cidr { net, src, resolves } => {
+                self.ip(*src, *resolves)?.is_some_and(|ip| net.contains(ip))
+            }
             Node::IpSuffix {
                 ip: rule,
                 bits,
                 src,
                 resolves,
-            } => match self.view_ip(*src, *resolves)? {
+            } => match self.ip(*src, *resolves)? {
                 Some(ip) => ip_suffix_match(*rule, *bits, ip),
                 None => false,
             },
-            Node::Port { kind, ranges } => {
-                let port = self.port(*kind);
-                ranges.is_empty() || ranges.iter().any(|r| r.contains(port))
-            }
-            Node::Dscp(ranges) => {
-                let value = u16::from(self.dscp);
-                ranges.is_empty() || ranges.iter().any(|r| r.contains(value))
-            }
-            Node::InUser(users) => self
-                .flow
-                .inbound
-                .user
-                .as_deref()
-                .is_some_and(|user| users.iter().any(|u| &**u == user)),
-            Node::InName(names) => {
-                let name: &str = &self.flow.inbound.name;
-                names.iter().any(|n| &**n == name)
+            Node::Port { kind, ranges } => self.port_in(*kind, ranges),
+            Node::Dscp(_) | Node::InUser(_) | Node::InName(_) | Node::InType(_) => {
+                self.arrival_rule(node)
             }
             Node::RematchName(names) => {
                 let name = self.state.rematch_name.as_deref().unwrap_or_default();
                 names.iter().any(|n| &**n == name)
             }
-            Node::InType(mask) => mask & inbound_bit(self.flow.inbound.kind) != 0,
             Node::Url(_) | Node::UserAgent(_) => self.http_rule(node),
+            Node::Process { .. } | Node::Uid(_) if self.lacks_process() => false,
             Node::Process { by_name, mode } => {
                 let (name, path, _) = self.process()?;
                 let target = if *by_name { name } else { path };
@@ -422,7 +433,7 @@ impl<'a> Ev<'a> {
             Node::And(children) => {
                 let mut unknown = false;
                 for child in children.iter() {
-                    if !self.eval(child)? {
+                    if !self.nested(child)? {
                         if !self.unknown {
                             return Ok(false);
                         }
@@ -435,7 +446,7 @@ impl<'a> Ev<'a> {
             Node::Or(children) => {
                 let mut unknown = false;
                 for child in children.iter() {
-                    if self.eval(child)? {
+                    if self.nested(child)? {
                         return Ok(true);
                     }
                     unknown |= self.unknown;
@@ -451,6 +462,26 @@ impl<'a> Ev<'a> {
 }
 
 impl Ev<'_> {
+    fn arrival_rule(&mut self, node: &Node) -> bool {
+        if matches!(node, Node::Dscp(ranges) if ranges.is_empty()) {
+            return true;
+        }
+        if self.lacks(Need::Inbound) {
+            return false;
+        }
+        let inbound = &self.flow.inbound;
+        match node {
+            Node::Dscp(ranges) => ranges.iter().any(|r| r.contains(u16::from(self.flow.dscp))),
+            Node::InUser(users) => inbound
+                .user
+                .as_deref()
+                .is_some_and(|user| users.iter().any(|u| &**u == user)),
+            Node::InName(names) => names.iter().any(|n| **n == *inbound.name),
+            Node::InType(mask) => mask & inbound_bit(inbound.kind) != 0,
+            _ => false,
+        }
+    }
+
     /// URL-REGEX and USER-AGENT read the request once it is read; before then USER-AGENT reads
     /// the proxy CONNECT's User-Agent when there was one, and either is undecided otherwise.
     fn http_rule(&mut self, node: &Node) -> bool {
@@ -475,20 +506,12 @@ impl Ev<'_> {
         }
     }
 
-    fn undecided_http(&mut self) -> bool {
+    pub(crate) fn undecided_http(&mut self) -> bool {
+        self.lacks(Need::Http);
         self.unknown = true;
         self.http_gap = true;
         false
     }
-}
-
-pub(crate) fn has_domain_suffix(host: &str, suffix: &str) -> bool {
-    if host == suffix {
-        return true;
-    }
-    host.len() > suffix.len()
-        && host.ends_with(suffix)
-        && host.as_bytes().get(host.len() - suffix.len() - 1) == Some(&b'.')
 }
 
 /// The last `bits` bits of the address equal those of the rule's address.
@@ -517,15 +540,6 @@ pub(crate) fn ip_suffix_match(rule: IpAddr, bits: u8, ip: IpAddr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn suffix_follows_label_boundaries() {
-        assert!(has_domain_suffix("example.com", "example.com"));
-        assert!(has_domain_suffix("a.example.com", "example.com"));
-        assert!(!has_domain_suffix("badexample.com", "example.com"));
-        assert!(!has_domain_suffix("example.com.cn", "example.com"));
-        assert!(!has_domain_suffix("", "example.com"));
-    }
 
     #[test]
     fn ip_suffix_compares_trailing_bits() {

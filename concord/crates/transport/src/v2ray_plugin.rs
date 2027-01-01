@@ -2,20 +2,20 @@ use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll, ready};
 
-use concord_common::layered::{Layered, ReadLayer, WriteLayer};
+use concord_common::layered::{InPlace, Layered, ReadLayer, WriteLayer};
 use concord_common::{BoxStream, Tasks};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
+use crate::mux_cool::{
+    META_MIN_LEN, OPTION_DATA, STATUS_END, STATUS_KEEP, STATUS_KEEP_ALIVE, STATUS_NEW, frame_header,
+};
 use crate::outgoing::Outgoing;
+use crate::read_byte::{poll_fill, poll_within};
 use crate::ws::{self, WsOptions};
 
-const STATUS_NEW: u8 = 0x01;
-const STATUS_KEEP: u8 = 0x02;
-const STATUS_END: u8 = 0x03;
-const STATUS_KEEP_ALIVE: u8 = 0x04;
-const OPTION_DATA: u8 = 0x01;
 const MAX_META: usize = 512;
 const MAX_DATA: usize = u16::MAX as usize;
+const DATA_HEAD: usize = 2 + META_MIN_LEN + 2;
 
 #[derive(Clone, Debug, Default)]
 pub struct V2rayPluginOptions {
@@ -63,6 +63,14 @@ struct MuxWrite {
     ended_sent: bool,
 }
 
+fn put_data_head(head: &mut [u8], len: usize) {
+    let bytes = frame_header(0, STATUS_KEEP, OPTION_DATA);
+    let len = (len as u16).to_be_bytes();
+    for (slot, byte) in head.iter_mut().zip(bytes.into_iter().chain(len)) {
+        *slot = byte;
+    }
+}
+
 fn new_session_frame() -> Vec<u8> {
     let mut frame = vec![0, 0, 0, 0, STATUS_NEW, 0, 0x01, 0, 0];
     frame.push(0x01);
@@ -96,23 +104,13 @@ impl ReadLayer for Read {
             match &mut *self {
                 Read::Ended => return Poll::Ready(Ok(())),
                 Read::MetaLen { buf: raw, have } | Read::DataLen { buf: raw, have } => {
-                    let Some(window) = raw.get_mut(*have..) else {
-                        return Poll::Ready(Err(io::ErrorKind::InvalidData.into()));
-                    };
-                    let mut window = ReadBuf::new(window);
-                    ready!(Pin::new(&mut *io).poll_read(cx, &mut window))?;
-                    let got = window.filled().len();
-                    if got == 0 {
+                    if !ready!(poll_fill(io, cx, raw, have))? {
                         return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
-                    }
-                    *have += got;
-                    if *have < 2 {
-                        continue;
                     }
                     let value = usize::from(u16::from_be_bytes(*raw));
                     let is_meta = matches!(*self, Read::MetaLen { .. });
                     *self = if is_meta {
-                        if !(4..=MAX_META).contains(&value) {
+                        if !(META_MIN_LEN..=MAX_META).contains(&value) {
                             return Poll::Ready(Err(io::Error::new(
                                 io::ErrorKind::InvalidData,
                                 "invalid metalen",
@@ -159,20 +157,7 @@ impl ReadLayer for Read {
                         *self = Read::meta_len();
                         continue;
                     }
-                    let take = (*left).min(buf.remaining());
-                    if take == 0 {
-                        return Poll::Ready(Ok(()));
-                    }
-                    let target = buf.initialize_unfilled_to(take);
-                    let mut window = ReadBuf::new(target);
-                    ready!(Pin::new(&mut *io).poll_read(cx, &mut window))?;
-                    let got = window.filled().len();
-                    if got == 0 {
-                        return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
-                    }
-                    buf.advance(got);
-                    *left -= got;
-                    return Poll::Ready(Ok(()));
+                    return poll_within(io, cx, buf, left);
                 }
             }
         }
@@ -195,10 +180,34 @@ impl WriteLayer for MuxWrite {
                 if let Some(frame) = new_frame.take() {
                     *out = frame;
                 }
-                out.extend_from_slice(&[0, 4, 0, 0, STATUS_KEEP, OPTION_DATA]);
-                out.extend_from_slice(&(chunk.len() as u16).to_be_bytes());
+                let mut head = [0; DATA_HEAD];
+                put_data_head(&mut head, chunk.len());
+                out.extend_from_slice(&head);
                 out.extend_from_slice(chunk);
             })
+    }
+
+    /// The first frame carries the session with it and is copied.
+    fn in_place(&self) -> Option<InPlace> {
+        self.new_frame.is_none().then_some(InPlace {
+            head: DATA_HEAD,
+            max_payload: MAX_DATA,
+        })
+    }
+
+    fn poll_queued<W: AsyncWrite + Unpin + ?Sized>(
+        &mut self,
+        io: &mut W,
+        cx: &mut Context<'_>,
+    ) -> Poll<io::Result<()>> {
+        if self.ended_sent {
+            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+        }
+        self.out.poll_drain(io, cx)
+    }
+
+    fn put_head(&mut self, head: &mut [u8], payload: &[u8]) {
+        put_data_head(head, payload.len());
     }
 
     fn poll_flush<W: AsyncWrite + Unpin + ?Sized>(
@@ -206,8 +215,7 @@ impl WriteLayer for MuxWrite {
         io: &mut W,
         cx: &mut Context<'_>,
     ) -> Poll<io::Result<()>> {
-        ready!(self.out.poll_drain(io, cx))?;
-        Pin::new(io).poll_flush(cx)
+        self.out.poll_flush(io, cx)
     }
 
     fn poll_shutdown<W: AsyncWrite + Unpin + ?Sized>(
@@ -221,7 +229,7 @@ impl WriteLayer for MuxWrite {
             if let Some(frame) = self.new_frame.take() {
                 self.out.queue_raw(&frame);
             }
-            self.out.queue_raw(&[0, 4, 0, 0, STATUS_END, 0]);
+            self.out.queue_raw(&frame_header(0, STATUS_END, 0));
         }
         ready!(self.out.poll_drain(io, cx))?;
         Pin::new(io).poll_shutdown(cx)
@@ -233,6 +241,7 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
 
     use super::*;
+    use crate::wire_gate::{WireGate, flush, payload, relay_buffer, shutdown, write, write_buffer};
 
     #[test]
     fn new_session_frame_matches_the_plugin() {
@@ -362,6 +371,7 @@ mod tests {
             write.poll_flush(&mut io, &mut cx),
             Poll::Ready(Ok(()))
         ));
+        assert_eq!(write.out.capacity(), 0);
 
         let mut want = new_session_frame();
         want.extend_from_slice(&[0, 4, 0, 0, STATUS_KEEP, OPTION_DATA, 0, 10]);
@@ -400,5 +410,79 @@ mod tests {
         let mut want = new_session_frame();
         want.extend_from_slice(&[0, 4, 0, 0, STATUS_END, 0]);
         assert_eq!(io.written, want);
+    }
+
+    fn keep(data: &[u8]) -> Vec<u8> {
+        let mut frame = vec![0, 4, 0, 0, STATUS_KEEP, OPTION_DATA];
+        frame.extend_from_slice(&(data.len() as u16).to_be_bytes());
+        frame.extend_from_slice(data);
+        frame
+    }
+
+    #[test]
+    fn frames_after_the_first_are_built_in_the_relay_buffer_down_to_the_websocket_head() {
+        let gate = WireGate::default();
+        let mut conn = mux(Box::new(ws::WsStream::new(gate.clone(), false)));
+        let (mut buffer, _) = relay_buffer(&conn, b"first");
+        assert!(matches!(
+            write_buffer(&mut conn, &mut buffer),
+            Poll::Ready(Ok(5))
+        ));
+        let sent = gate.lock().written.len();
+
+        let data = payload(32 * 1024);
+        let (mut buffer, at) = relay_buffer(&conn, &data);
+        gate.turns(&[3, 0]);
+        assert!(matches!(
+            write_buffer(&mut conn, &mut buffer),
+            Poll::Ready(Ok(n)) if n == data.len()
+        ));
+        assert!(matches!(flush(&mut conn), Poll::Ready(Ok(()))));
+
+        let wire = gate.lock();
+        let frame = keep(&data);
+        let mut want = vec![0x82, 126];
+        want.extend_from_slice(&(frame.len() as u16).to_be_bytes());
+        want.extend_from_slice(&frame);
+        assert_eq!(wire.written[sent..], want);
+        let [.., first, rest] = wire.writes[..] else {
+            panic!("expected a short write and the rest");
+        };
+        assert_eq!((first.at, first.offered), (at - 4 - DATA_HEAD, want.len()));
+        assert_eq!((rest.at, rest.offered), (first.at + 3, want.len() - 3));
+    }
+
+    #[test]
+    fn an_owned_mux_frame_cut_short_is_finished_by_either_half_before_the_end() {
+        for split in [false, true] {
+            let gate = WireGate::default();
+            let mut conn = mux(Box::new(gate.clone()));
+            gate.turns(&[4, 0, 0, usize::MAX, 100, 0]);
+            assert!(matches!(write(&mut conn, b"first"), Poll::Ready(Ok(5))));
+            let data = payload(300);
+            let (mut buffer, _) = relay_buffer(&conn, &data);
+            assert!(write_buffer(&mut conn, &mut buffer).is_pending());
+            assert_eq!(buffer.as_slice(), data);
+            assert!(matches!(
+                write_buffer(&mut conn, &mut buffer),
+                Poll::Ready(Ok(300))
+            ));
+            if split {
+                let (_read, mut half) = conn.into_split();
+                assert!(matches!(shutdown(&mut half), Poll::Ready(Ok(()))));
+            } else {
+                assert!(matches!(shutdown(&mut conn), Poll::Ready(Ok(()))));
+                let (mut late, _) = relay_buffer(&conn, b"late");
+                assert!(matches!(
+                    write_buffer(&mut conn, &mut late),
+                    Poll::Ready(Err(ref err)) if err.kind() == io::ErrorKind::BrokenPipe
+                ));
+            }
+            let mut want = new_session_frame();
+            want.extend_from_slice(&keep(b"first"));
+            want.extend_from_slice(&keep(&data));
+            want.extend_from_slice(&[0, 4, 0, 0, STATUS_END, 0]);
+            assert_eq!(gate.lock().written, want);
+        }
     }
 }

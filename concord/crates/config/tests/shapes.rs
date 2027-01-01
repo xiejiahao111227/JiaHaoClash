@@ -1,9 +1,10 @@
 //! Which wrongly typed values refuse a profile as it is read, which wait until it is applied, and
 //! which refuse it at neither point.
 
-use concord_config::raw::RawConfig;
-use concord_config::{Capabilities, ConfigError, LoadOptions, Platform, load_raw, parse_raw_str};
-use serde_json::{Value, json};
+use concord_config::proxy::Transport;
+use concord_config::{
+    Capabilities, ConfigError, LoadOptions, Platform, ProxyKind, load_raw, load_str, parse_raw_str,
+};
 
 fn read(text: &str) -> Option<ConfigError> {
     parse_raw_str(text).err()
@@ -11,8 +12,10 @@ fn read(text: &str) -> Option<ConfigError> {
 
 fn apply_on(text: &str, platform: Platform) -> Result<(), ConfigError> {
     let options = LoadOptions {
-        capabilities: Capabilities::default(),
-        platform,
+        capabilities: Capabilities {
+            platform,
+            ..Capabilities::default()
+        },
         ..LoadOptions::default()
     };
     load_raw(parse_raw_str(text)?, &options).map(drop)
@@ -121,6 +124,15 @@ fn a_wrongly_typed_tun_value_is_refused_on_read() {
         ("tun: {exclude-src-port: [70000]}", "tun.exclude-src-port"),
         ("tun: {exclude-dst-port: [{}]}", "tun.exclude-dst-port"),
         ("tun: {route-address: [x]}", "tun.route-address"),
+        ("tun: {auto-redirect: []}", "tun.auto-redirect"),
+        (
+            "tun: {auto-redirect-input-mark: -1}",
+            "tun.auto-redirect-input-mark",
+        ),
+        ("tun: {route-address-set: {}}", "tun.route-address-set"),
+        ("tun: {stack: []}", "tun.stack"),
+        ("tun: {inet6-address: {}}", "tun.inet6-address"),
+        ("tun: {loopback-address: 5}", "tun.loopback-address"),
         (
             "tun: {route-exclude-address: {}}",
             "tun.route-exclude-address",
@@ -176,6 +188,28 @@ fn a_wrongly_typed_ntp_value_is_refused_on_read() {
         ("ntp: {port: ntp}", "ntp.port"),
         ("ntp: {interval: []}", "ntp.interval"),
     ]);
+}
+
+#[test]
+fn a_map_where_a_list_belongs_is_refused() {
+    let cases = [
+        (
+            "dns: {enable: true, nameserver: [1.1.1.1], nameserver-policy: {a.test: {b: 1.1.1.1}}}\n",
+            "nameserver-policy",
+        ),
+        ("hosts: {a.test: {b: 1.1.1.1}}\n", "hosts"),
+        (
+            "sniffer: {enable: true, sniff: {TLS: {ports: {a: 443}}}}\n",
+            "ports",
+        ),
+    ];
+    assert_each(&cases, |(text, key)| {
+        let err = read(text).or_else(|| apply_on(text, Platform::Linux).err());
+        match err {
+            None => Some(format!("applied: {text}")),
+            Some(err) => (!err.to_string().contains(key)).then(|| format!("{text}: {err}")),
+        }
+    });
 }
 
 #[test]
@@ -254,20 +288,13 @@ fn what_the_host_keeps_of_an_enabled_dns_section_is_refused_on_read() {
 }
 
 #[test]
-fn an_auto_redirect_key_is_judged_by_the_platform_that_applies_it() {
-    for (key, value) in [
-        ("auto-redirect-input-mark", "-1"),
-        ("auto-redirect-output-mark", "x"),
-        ("auto-redirect-iproute2-fallback-rule-index", "[1]"),
-        ("route-address-set", "{}"),
-        ("route-exclude-address-set", "[1]"),
-    ] {
-        let text = format!("tun: {{enable: true, auto-redirect: true, {key}: {value}}}");
-        assert_eq!(read(&text), None, "{text}");
-        let err = apply_on(&text, Platform::Linux).expect_err(&text);
-        assert!(err.to_string().contains(key), "{text}: {err}");
-        apply_on(&text, Platform::Android).unwrap_or_else(|err| panic!("{text}: {err}"));
-    }
+fn a_fallback_rule_index_below_zero_is_judged_by_the_platform_that_applies_it() {
+    let key = "auto-redirect-iproute2-fallback-rule-index";
+    let text = format!("tun: {{enable: true, auto-redirect: true, {key}: -1}}");
+    assert_eq!(read(&text), None);
+    let err = apply_on(&text, Platform::Linux).unwrap_err();
+    assert!(err.to_string().contains(key), "{err}");
+    apply_on(&text, Platform::Android).unwrap();
 }
 
 #[test]
@@ -280,6 +307,8 @@ fn weakly_typed_values_still_read_and_load() {
         "tun: {mtu: '1500', gso: 1, device: 5, exclude-dst-port: 53}",
         "sniffer: {enable: 'true', force-domain: a.test}",
         "ntp: {port: '123', interval: 999999999999, server: 1}",
+        "dns: {ipv6-timeout: 18446744073709551616.0}",
+        "ntp: {port: 9223372036854775808.0}",
     ]);
 }
 
@@ -292,102 +321,9 @@ fn values_the_load_does_not_refuse_still_read_and_load() {
         "tuic-server: {enable: []}",
         "ss-config: []\nvmess-config: {}",
         "sniffer: {sniff: {TLS: [], HTTP: {override-destination: []}}}",
-        "tun: {auto-redirect: [], stack: [], inet6-address: {}, loopback-address: 5}",
-        "tun: {auto-redirect-input-mark: x, route-address-set: {}}",
         "iptables: []\nexternal-ui: []\ngeodata-mode: []",
         "dns: {some-future-key: []}\nsome-future-section: []",
     ]);
-}
-
-type Edit = fn(&mut RawConfig, Value);
-
-const EDITS: [(&str, &str, Edit); 5] = [
-    ("general", "ipv6", |raw, value| {
-        raw.general_mut().insert("ipv6".into(), value);
-    }),
-    ("dns", "prefer-h3", |raw, value| {
-        raw.dns_mut().insert("prefer-h3".into(), value);
-    }),
-    ("tun", "strict-route", |raw, value| {
-        raw.tun_mut().insert("strict-route".into(), value);
-    }),
-    ("sniffer", "parse-pure-ip", |raw, value| {
-        raw.sniffer_mut().insert("parse-pure-ip".into(), value);
-    }),
-    ("ntp", "enable", |raw, value| {
-        raw.ntp_mut().insert("enable".into(), value);
-    }),
-];
-
-fn switches(raw: RawConfig) -> Result<[bool; 5], ConfigError> {
-    let profile = load_raw(raw, &LoadOptions::default())?;
-    Ok([
-        profile.general.ipv6,
-        profile.dns.prefer_h3,
-        profile.tun.strict_route,
-        profile.sniffer.parse_pure_ip,
-        profile.ntp.enable,
-    ])
-}
-
-const ALL_ON: &str = "ipv6: true\ndns: {prefer-h3: true}\ntun: {strict-route: true}\nsniffer: {parse-pure-ip: true}\nntp: {enable: true}";
-
-#[test]
-fn a_section_changed_after_reading_loads_as_changed() {
-    let read = parse_raw_str(ALL_ON).unwrap();
-    assert_eq!(switches(read.clone()), Ok([true; 5]));
-    let mut wrong = Vec::new();
-    for (index, (section, key, edit)) in EDITS.into_iter().enumerate() {
-        let mut raw = read.clone();
-        edit(&mut raw, json!(false));
-        let mut expected = [true; 5];
-        expected[index] = false;
-        let loaded = switches(raw);
-        if loaded != Ok(expected) {
-            wrong.push(format!("{section}.{key}: {loaded:?}"));
-        }
-    }
-    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
-    assert_eq!(switches(read), Ok([true; 5]));
-}
-
-#[test]
-fn a_section_made_wrong_after_reading_is_refused() {
-    let read = parse_raw_str(ALL_ON).unwrap();
-    let mut wrong = Vec::new();
-    for (section, key, edit) in EDITS {
-        let mut raw = read.clone();
-        edit(&mut raw, json!([{}]));
-        match switches(raw) {
-            Err(err) if err.to_string().contains(key) => {}
-            loaded => wrong.push(format!("{section}.{key}: {loaded:?}")),
-        }
-    }
-    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
-}
-
-#[test]
-fn a_section_replaced_after_reading_loads_as_replaced() {
-    let mut raw = parse_raw_str(ALL_ON).unwrap();
-    let section = |value: Value| value.as_object().unwrap().clone();
-    let mut general = raw.general().clone();
-    general.insert("ipv6".into(), json!(false));
-    *raw.general_mut() = general;
-    *raw.dns_mut() = section(json!({"default-nameserver": ["1.1.1.1"]}));
-    *raw.tun_mut() = section(json!({}));
-    *raw.sniffer_mut() = section(json!({}));
-    *raw.ntp_mut() = section(json!({}));
-    let profile = load_raw(raw, &LoadOptions::default()).unwrap();
-    assert_eq!(
-        [
-            profile.general.ipv6,
-            profile.dns.prefer_h3,
-            profile.tun.strict_route,
-            profile.sniffer.parse_pure_ip,
-            profile.ntp.enable,
-        ],
-        [false; 5]
-    );
 }
 
 #[test]
@@ -469,9 +405,9 @@ fn a_bad_value_after_one_left_to_the_apply_is_still_refused_on_read() {
 #[test]
 fn a_number_mihomo_reads_is_left_to_the_apply() {
     assert_refused_on_apply(&[
-        ("tun: {mtu: 1500.0}", "tun.mtu"),
-        ("tun: {udp-timeout: 1e3}", "tun.udp-timeout"),
-        ("tun: {udp-timeout: 08}", "tun.udp-timeout"),
+        ("tun: {mtu: 1500.50}", "tun.mtu"),
+        ("tun: {udp-timeout: 15e-1}", "tun.udp-timeout"),
+        ("tun: {udp-timeout: 08.5}", "tun.udp-timeout"),
         ("tun: {udp-timeout: 1__000}", "tun.udp-timeout"),
         ("tun: {udp-timeout: -1e40}", "tun.udp-timeout"),
         (
@@ -495,20 +431,71 @@ fn a_number_mihomo_reads_is_left_to_the_apply() {
             "tun: {include-uid: [-9223372036854775809]}",
             "tun.include-uid",
         ),
+        ("tun: {include-uid: [1000.50]}", "tun.include-uid"),
+        ("tun: {exclude-dst-port: [53.50]}", "tun.exclude-dst-port"),
+        ("dns: {ipv6-timeout: 100.50}", "dns.ipv6-timeout"),
+        ("dns: {fake-ip-ttl: 1.50}", "dns.fake-ip-ttl"),
+        ("dns: {cache-max-size: 15e-1}", "dns.cache-max-size"),
         (
-            "dns: {ipv6-timeout: 18446744073709551616.0}",
-            "dns.ipv6-timeout",
+            "dns: {listen-routing-mark: 1.50}",
+            "dns.listen-routing-mark",
         ),
-        ("ntp: {port: 9223372036854775808.0}", "ntp.port"),
-        ("tun: {include-uid: [1000.0]}", "tun.include-uid"),
-        ("tun: {exclude-dst-port: [53.0]}", "tun.exclude-dst-port"),
-        ("dns: {ipv6-timeout: 100.0}", "dns.ipv6-timeout"),
-        ("dns: {fake-ip-ttl: 1.0}", "dns.fake-ip-ttl"),
-        ("dns: {cache-max-size: 1e3}", "dns.cache-max-size"),
-        ("dns: {listen-routing-mark: 1.0}", "dns.listen-routing-mark"),
-        ("ntp: {port: 123.0}", "ntp.port"),
-        ("ntp: {interval: 3e1}", "ntp.interval"),
+        ("ntp: {port: 123.50}", "ntp.port"),
+        ("ntp: {interval: 35e-1}", "ntp.interval"),
     ]);
+}
+
+#[test]
+fn an_integer_written_as_a_float_is_read_and_text_keeps_its_spelling() {
+    let options = LoadOptions {
+        capabilities: Capabilities::full(),
+        ..LoadOptions::default()
+    };
+    let load = |period: &str| {
+        let text = format!(
+            "proxies:
+  - {{name: 1.10, type: ss, server: a.test, port: 443.0, cipher: aes-128-gcm, password: 30.0}}
+  - name: v
+    type: vless
+    server: a.test
+    port: 443
+    uuid: b831381d-6324-4d53-ad4f-8cda48b30811
+    tls: true
+    network: xhttp
+    reality-opts: {{public-key: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA, short-id: 1e10}}
+    xhttp-opts: {{path: /, reuse-settings: {{h-keep-alive-period: {period}}}}}
+"
+        );
+        load_str(&text, &options)
+    };
+    for (written, expected) in [
+        ("30.0", 30),
+        ("30.5", 30),
+        ("1e3", 1000),
+        ("\"30.0\"", 30),
+        ("-1", -1),
+        ("2147483648", 2_147_483_648),
+    ] {
+        let profile = load(written).unwrap_or_else(|err| panic!("{written}: {err}"));
+        let [ss, vless] = profile.proxies.as_slice() else {
+            panic!("{written}: {:?}", profile.proxies);
+        };
+        let (ProxyKind::Ss(ss_opts), ProxyKind::Vless(vless)) = (&ss.kind, &vless.kind) else {
+            panic!("{written}: {:?}", profile.proxies);
+        };
+        assert_eq!(
+            (ss.name.as_str(), ss_opts.password.as_str(), ss_opts.port),
+            ("1.10", "30.0", 443)
+        );
+        assert_eq!(vless.tls.reality.as_ref().unwrap().short_id, "1e10");
+        let Transport::Xhttp(xhttp) = &vless.transport else {
+            panic!("{written}: {:?}", vless.transport);
+        };
+        let period = xhttp.reuse.as_ref().unwrap().h_keep_alive_period;
+        assert_eq!(period, expected, "{written}");
+    }
+    let err = load("\"30.5\"").unwrap_err().to_string();
+    assert!(err.contains("h-keep-alive-period"), "{err}");
 }
 
 #[test]

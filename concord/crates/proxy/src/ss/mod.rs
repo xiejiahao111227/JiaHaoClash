@@ -1,6 +1,5 @@
 mod chunk;
 pub(crate) mod crypto;
-mod legacy;
 pub(crate) mod udp;
 pub(crate) mod window;
 
@@ -8,44 +7,64 @@ use std::io;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use concord_common::{
-    Address, BoxStream, DialCx, Outbound, OutboundInfo, OutboundKind, PacketSession,
-};
+use concord_common::plugin::SimpleObfsMode;
+use concord_common::{Address, BoxStream, DialCx, Outbound, OutboundInfo, PacketSession, Stream};
 use concord_config::proxy::{ProxyDef, SsOpts, SsPlugin, TlsOpts};
-use concord_transport::{
-    Layer, ObfsMode, ObfsOptions, TransportStack, V2rayPluginOptions, WsOptions,
-};
+use concord_transport::{Layer, ObfsOptions, TransportStack, V2rayPluginOptions, WsOptions};
 use shadowsocks::context::SharedContext;
 use shadowsocks::crypto::CipherKind;
 
 use self::crypto::{ClientStream, SsKey, client_context, parse_method};
 use self::udp::SsUdp;
+use crate::addr_codec::SOCKS;
 use crate::ctx::{BuildCtx, BuildError, Clock};
 use crate::dgram::UdpRelay;
-use crate::lazy::Kick;
+use crate::lazy::{HeadFirst, Kick};
 use crate::link::shadow_tls_layer;
 use crate::node::Link;
+use crate::ssr::{SsrCipher, stream_cipher, stream_udp};
 use crate::tlsmap::{TlsSpec, connector};
 use crate::uot;
+
+enum Cipher {
+    Keyed {
+        key: SsKey,
+        context: SharedContext,
+    },
+    /// `chacha20` and `xchacha20`, which the shadowsocks crate does not have.
+    Stream(SsrCipher),
+}
 
 struct Shadowsocks {
     info: OutboundInfo,
     link: Link,
-    key: SsKey,
-    context: SharedContext,
+    cipher: Cipher,
     uot: Option<u8>,
     clock: Clock,
 }
 
 impl Shadowsocks {
-    async fn open(&self, cx: &DialCx<'_>, target: &Address) -> io::Result<ClientStream<BoxStream>> {
+    /// `kicked` has a read that comes before any write send the header by itself.
+    async fn open(&self, cx: &DialCx<'_>, target: &Address, kicked: bool) -> io::Result<BoxStream> {
+        fn boxed<S: Stream>(stream: S, kicked: bool) -> BoxStream {
+            if kicked {
+                Box::new(Kick::new(stream))
+            } else {
+                Box::new(stream)
+            }
+        }
         let stream = self.link.open(cx).await?;
-        Ok(ClientStream::new(
-            stream,
-            self.context.clone(),
-            &self.key,
-            target,
-        ))
+        Ok(match &self.cipher {
+            Cipher::Keyed { key, context } => boxed(
+                ClientStream::new(stream, context.clone(), key, target),
+                kicked,
+            ),
+            Cipher::Stream(cipher) => {
+                let mut head = Vec::new();
+                SOCKS.write(target, &mut head)?;
+                boxed(HeadFirst::new(stream_cipher(stream, cipher)?, head), kicked)
+            }
+        })
     }
 }
 
@@ -60,7 +79,7 @@ impl Outbound for Shadowsocks {
     }
 
     async fn connect(&self, cx: &DialCx<'_>, dst: &Address) -> io::Result<BoxStream> {
-        Ok(Box::new(Kick::new(self.open(cx, dst).await?)))
+        self.open(cx, dst, true).await
     }
 
     async fn associate(
@@ -69,14 +88,22 @@ impl Outbound for Shadowsocks {
         hint: &Address,
     ) -> io::Result<Arc<dyn PacketSession>> {
         if let Some(version) = self.uot {
-            let stream = self.open(cx, &uot::destination(version)).await?;
-            return uot::session(Box::new(stream), version, hint, self.link.tasks());
+            let stream = self.open(cx, &uot::destination(version), false).await?;
+            return uot::session(stream, version, hint, self.link.tasks());
         }
         let server = self.link.server_socket(cx).await?;
-        let key = &self.key;
-        let codec = SsUdp::new(key.kind, key.key(), key.identity_keys(), self.clock.clone())?;
-        let session = UdpRelay::open(&self.link.egress, cx, server, codec, None).await?;
-        Ok(Arc::new(session))
+        let egress = &self.link.egress;
+        Ok(match &self.cipher {
+            Cipher::Keyed { key, .. } => {
+                let (secret, identities) = (key.key(), key.identity_keys());
+                let codec = SsUdp::new(key.kind, secret, identities, self.clock.clone())?;
+                Arc::new(UdpRelay::open(egress, cx, server, codec, None).await?)
+            }
+            Cipher::Stream(cipher) => {
+                let codec = stream_udp(cipher.clone());
+                Arc::new(UdpRelay::open(egress, cx, server, codec, None).await?)
+            }
+        })
     }
 }
 
@@ -87,11 +114,8 @@ fn plugin_link(def: &ProxyDef, opts: &SsOpts, ctx: &BuildCtx) -> Result<Link, Bu
     let layers = match &opts.plugin {
         None => Vec::new(),
         Some(SsPlugin::Obfs { mode, host }) => {
-            let mode = match mode.as_str() {
-                "tls" => ObfsMode::Tls,
-                "http" => ObfsMode::Http,
-                other => return Err(BuildError::invalid(format!("obfs mode error: {other}"))),
-            };
+            let mode = SimpleObfsMode::parse(mode)
+                .ok_or_else(|| BuildError::invalid(format!("obfs mode error: {mode}")))?;
             vec![Layer::SimpleObfs(ObfsOptions {
                 mode,
                 host: host.clone(),
@@ -178,14 +202,7 @@ fn plugin_link(def: &ProxyDef, opts: &SsOpts, ctx: &BuildCtx) -> Result<Link, Bu
     })
 }
 
-pub(crate) fn build(
-    def: &ProxyDef,
-    opts: &SsOpts,
-    ctx: &BuildCtx,
-) -> Result<Arc<dyn Outbound>, BuildError> {
-    if matches!(opts.cipher.as_str(), "chacha20" | "xchacha20") {
-        return legacy::build(def, opts, ctx);
-    }
+fn keyed(opts: &SsOpts, ctx: &BuildCtx) -> Result<Cipher, BuildError> {
     let kind = parse_method(&opts.cipher)?;
     if opts.password.is_empty() && !kind.is_none() && !kind.is_aead_2022() {
         return Err(BuildError::invalid("missing password"));
@@ -206,40 +223,44 @@ pub(crate) fn build(
         let clock = ctx.clock.clone();
         shadowsocks::relay::tcprelay::set_clock(Box::new(move || clock()));
     }
+    let context = client_context(kind);
+    Ok(Cipher::Keyed { key, context })
+}
+
+pub(crate) fn build(
+    def: &ProxyDef,
+    opts: &SsOpts,
+    ctx: &BuildCtx,
+) -> Result<Arc<dyn Outbound>, BuildError> {
+    let cipher = match SsrCipher::chacha(&opts.cipher, &opts.password) {
+        Some(_) if opts.password.is_empty() => {
+            return Err(BuildError::invalid("missing password"));
+        }
+        Some(cipher) => Cipher::Stream(cipher),
+        None => keyed(opts, ctx)?,
+    };
     let link = plugin_link(def, opts, ctx)?;
-    let info = link.egress.info(
-        OutboundKind::Shadowsocks,
-        &opts.server,
-        opts.port,
-        def.common.udp,
-    );
-    let version = uot_version(opts)?;
+    let info = link.egress.info(def, &opts.server, opts.port);
+    let version = uot::version(
+        opts.udp_over_tcp_version,
+        uot::LEGACY_VERSION,
+        &format!("ss {}", opts.server),
+        "tcp",
+    )?;
     let uot = opts.udp_over_tcp.then_some(version);
     Ok(Arc::new(Shadowsocks {
         info,
         link,
-        key,
-        context: client_context(kind),
+        cipher,
         uot,
         clock: ctx.clock.clone(),
     }))
 }
 
-fn uot_version(opts: &SsOpts) -> Result<u8, BuildError> {
-    match opts.udp_over_tcp_version {
-        0 | uot::LEGACY_VERSION => Ok(uot::LEGACY_VERSION),
-        2 => Ok(2),
-        other => Err(BuildError::invalid(format!(
-            "ss {} unknown udp over tcp protocol version: {other}",
-            opts.server
-        ))),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use concord_config::proxy::ProxyKind;
-    use concord_config::{Capabilities, ProxyParse, parse_proxy};
+    use concord_config::{Capabilities, parse_proxy};
     use concord_tls::TrustStore;
     use serde_json::json;
 
@@ -253,7 +274,7 @@ mod tests {
         let Some(map) = node.as_object() else {
             unreachable!()
         };
-        let Ok(ProxyParse::Ok(def)) = parse_proxy(map, &Capabilities::full()) else {
+        let Ok(def) = parse_proxy(map, &Capabilities::full()) else {
             panic!("{cipher} did not parse");
         };
         let ProxyKind::Ss(opts) = &def.kind else {

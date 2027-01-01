@@ -1,6 +1,5 @@
 use std::io;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 
 use async_trait::async_trait;
@@ -79,7 +78,6 @@ pub struct Resolver {
     pub(crate) default: Arc<Group>,
     pub(crate) hosts: Hosts,
     pub(crate) enhancer: Enhancer,
-    pub(crate) ipv6: AtomicBool,
     pub(crate) clients: Vec<ClientRef>,
     pub(crate) system: Arc<SystemServers>,
     pub(crate) scripts: crate::scripted::ScriptAnswers,
@@ -103,67 +101,43 @@ pub struct DnsMemory {
 
 impl Resolver {
     pub fn memory_usage(&self) -> DnsMemory {
-        let (used, limit, bytes) = self.main.cache_usage();
+        let (used_main, limit, bytes) = self.main.cache_usage();
         let mut groups = std::collections::HashSet::from([Arc::as_ptr(&self.main)]);
-        let resolvers = std::iter::once(self).chain(self.own.as_deref());
-        let cache = resolvers
-            .clone()
+        let cache = self
+            .with_own()
             .flat_map(Self::groups)
             .filter(|group| groups.insert(Arc::as_ptr(group)))
-            .try_fold((used, bytes), |(entries, bytes), group| {
+            .try_fold((used_main, bytes), |(entries, bytes), group| {
                 let (n, _, size) = group.try_cache_usage()?;
                 Some((entries.checked_add(n)?, bytes.checked_add(size)?))
             });
-        let mut pools = std::collections::HashSet::new();
-        let mut storage = Some(0u64);
-        let mut family = |v6| {
-            let mut total = None;
-            for resolver in resolvers.clone() {
-                let enhancer = &resolver.enhancer;
-                let pool = if v6 { &enhancer.pool6 } else { &enhancer.pool4 };
-                let Some(pool) = pool else { continue };
-                if !pools.insert(Arc::as_ptr(pool)) {
-                    continue;
-                }
-                let Some((n, limit, size)) = pool.memory_usage() else {
-                    storage = None;
-                    return None;
-                };
-                storage = storage.and_then(|bytes| bytes.checked_add(size));
-                let (used, capacity) = total.unwrap_or((0u64, 0u64));
-                total = Some((used.checked_add(n)?, capacity.checked_add(limit)?));
-            }
-            total
-        };
-        let fake_ip_v4 = family(false);
-        let fake_ip_v6 = family(true);
+        let family = |pool: &Option<Arc<FakeIpPool>>| pool.as_ref().map(|p| p.memory_usage());
+        let v4 = family(&self.enhancer.pool4);
+        let v6 = family(&self.enhancer.pool6);
+        let storage = [v4, v6]
+            .into_iter()
+            .flatten()
+            .map(|usage| usage.map(|(_, _, size)| size))
+            .reduce(|one, other| one?.checked_add(other?));
+        let used = |(used, limit, _)| (used, limit);
         DnsMemory {
-            main_cache: (used, limit),
+            main_cache: (used_main, limit),
             cache_entries: cache.map(|(entries, _)| entries),
             cache_storage_bytes: cache.map(|(_, bytes)| bytes),
-            fake_ip_v4,
-            fake_ip_v6,
-            fake_ip_storage_bytes: storage.filter(|_| !pools.is_empty()),
+            fake_ip_v4: v4.flatten().map(used),
+            fake_ip_v6: v6.flatten().map(used),
+            fake_ip_storage_bytes: storage.flatten(),
         }
     }
 
     pub fn set_ipv6(&self, enabled: bool) {
-        self.ipv6.store(enabled, Ordering::Relaxed);
-        if let Some(own) = &self.own {
-            own.set_ipv6(enabled);
+        for resolver in self.with_own() {
+            resolver.dial.set_ipv6(enabled);
         }
-    }
-
-    pub fn mode(&self) -> DnsMode {
-        self.enhancer.mode
     }
 
     pub fn hosts(&self) -> &Hosts {
         &self.hosts
-    }
-
-    pub fn fake_ip_enabled(&self) -> bool {
-        self.enhancer.fake_ip_enabled()
     }
 
     pub fn mapping_enabled(&self) -> bool {
@@ -172,14 +146,6 @@ impl Resolver {
 
     pub fn is_fake_ip(&self, ip: IpAddr) -> bool {
         self.enhancer.fake_ip_enabled() && self.enhancer.pools().any(|pool| pool.is_fake(ip))
-    }
-
-    pub fn fake_ip_reverse(&self, ip: IpAddr) -> Option<Host> {
-        self.fake_ip_host(ip)
-    }
-
-    pub fn find_host_by_ip(&self, ip: IpAddr) -> Option<Host> {
-        self.host_for(ip).map(|(host, _)| host)
     }
 
     pub fn find_answer_by_ip(&self, ip: IpAddr) -> Option<(Host, Option<u64>)> {
@@ -250,41 +216,49 @@ impl Resolver {
 
     pub fn clear_cache(&self) {
         self.system.flush();
-        self.clear_groups();
+        self.clear_answers();
     }
 
+    /// Queries still in flight went out on the old network, so no later one may join them.
     pub fn reset_connections(&self) {
         self.system.flush();
         self.reset_clients();
+        self.forget_flights();
     }
 
     pub fn reset_connections_and_clear_cache(&self) {
         self.system.flush();
         self.reset_clients();
-        self.clear_groups();
+        self.clear_answers();
     }
 
-    fn clear_groups(&self) {
-        for group in self.groups() {
-            group.clear_cache();
+    fn clear_answers(&self) {
+        for resolver in self.with_own() {
+            resolver.groups().for_each(|group| group.clear_cache());
+            resolver.scripts.clear();
         }
-        if let Some(own) = &self.own {
-            own.clear_groups();
+    }
+
+    fn forget_flights(&self) {
+        for resolver in self.with_own() {
+            resolver.groups().for_each(|group| group.forget_flights());
+            resolver.scripts.forget_running();
         }
     }
 
     fn reset_clients(&self) {
-        for client in &self.clients {
+        for client in self.with_own().flat_map(|resolver| &resolver.clients) {
             client.reset();
-        }
-        if let Some(own) = &self.own {
-            own.reset_clients();
         }
     }
 
     pub fn set_system_servers(&self, servers: Vec<SocketAddr>) {
         self.system.set(servers);
         self.reset_connections_and_clear_cache();
+    }
+
+    fn with_own(&self) -> impl Iterator<Item = &Resolver> {
+        std::iter::once(self).chain(self.own.as_deref())
     }
 
     fn groups(&self) -> impl Iterator<Item = &Arc<Group>> {
@@ -352,7 +326,7 @@ impl Resolver {
         initiator: Initiator,
         view: &Scope,
     ) -> io::Result<LookupIps> {
-        if version == IpVersion::Ipv6 && !self.ipv6.load(Ordering::Relaxed) {
+        if version == IpVersion::Ipv6 && !self.dial.ipv6() {
             return Err(CoreError::Ipv6Disabled.into());
         }
         let lookup = self.hosts.lookup(host);
@@ -368,17 +342,16 @@ impl Resolver {
             return Ok(found);
         }
         if self.mesh.is_some()
-            && let ipv6 = self.ipv6.load(Ordering::Relaxed)
+            && let ipv6 = self.dial.ipv6()
             && let Some(found) = self.mesh_lookup(host, version, ipv6).await
         {
             return found;
         }
         let group = self.group_for(initiator);
-        match version {
-            IpVersion::Ipv4 => group.lookup_v4(host, initiator).await,
-            IpVersion::Ipv6 => group.lookup_v6(host, initiator).await,
-            _ if self.ipv6.load(Ordering::Relaxed) => group.lookup_dual(host, initiator).await,
-            _ => group.lookup_v4(host, initiator).await,
+        match families(version, self.dial.ipv6()) {
+            (true, true) => group.lookup_dual(host, initiator).await,
+            (false, _) => group.lookup_v6(host, initiator).await,
+            (true, false) => group.lookup_v4(host, initiator).await,
         }
     }
 }
@@ -391,7 +364,7 @@ impl Resolver {
         initiator: Initiator,
         view: &Scope,
     ) -> Option<io::Result<LookupIps>> {
-        let ipv6 = self.ipv6.load(Ordering::Relaxed);
+        let ipv6 = self.dial.ipv6();
         if version == IpVersion::Ipv6 && !ipv6 {
             return Some(Err(CoreError::Ipv6Disabled.into()));
         }
@@ -408,10 +381,15 @@ impl Resolver {
         {
             return None;
         }
-        let v4 = version != IpVersion::Ipv6;
-        let v6 = version == IpVersion::Ipv6 || (version != IpVersion::Ipv4 && ipv6);
+        let (v4, v6) = families(version, ipv6);
         self.group_for(initiator).cached_ips(host, v4, v6)
     }
+}
+
+/// Whether a lookup asks for A and for AAAA records.
+pub(crate) fn families(version: IpVersion, ipv6: bool) -> (bool, bool) {
+    let v6 = version == IpVersion::Ipv6 || (version != IpVersion::Ipv4 && ipv6);
+    (version != IpVersion::Ipv6, v6)
 }
 
 fn local(

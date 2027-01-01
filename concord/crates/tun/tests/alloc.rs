@@ -13,8 +13,8 @@ use std::time::Duration;
 
 use concord_common::stream_buffer::ReadBufferOptions;
 use concord_common::{BoxStream, FlowKey, UdpReply};
-use concord_tun::testing::{FakeNet, fake_device};
-use concord_tun::{FlowSink, IpStack, NetStack, StackOptions};
+use concord_tun::testing::{FakeNet, fake_device, run_stack};
+use concord_tun::{FlowSink, StackOptions};
 use support::{TcpPeer, tcp_payload_len, udp_packet};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Notify;
@@ -168,13 +168,18 @@ struct EchoSink {
 impl FlowSink for EchoSink {
     fn tcp(&self, _flow: FlowKey, _stream: BoxStream) {}
 
-    fn udp(&self, flow: FlowKey, payload: &[u8], reply: &Arc<dyn UdpReply>) {
+    fn udp(
+        &self,
+        flow: FlowKey,
+        payload: concord_common::UdpPayload<'_>,
+        reply: &Arc<dyn UdpReply>,
+    ) {
         self.most_reply_owners
             .0
             .fetch_max(Arc::strong_count(reply), Ordering::Relaxed);
         let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
         let from = concord_common::Address::Socket(flow.dst);
-        let _ = reply.poll_write_back(&mut cx, payload, &from);
+        let _ = reply.poll_write_back(&mut cx, None, payload.as_slice(), &from);
         self.packets.0.fetch_add(1, Ordering::Relaxed);
     }
 }
@@ -186,7 +191,13 @@ impl FlowSink for TcpSink {
         let _ = self.0.send(stream);
     }
 
-    fn udp(&self, _flow: FlowKey, _payload: &[u8], _reply: &Arc<dyn UdpReply>) {}
+    fn udp(
+        &self,
+        _flow: FlowKey,
+        _payload: concord_common::UdpPayload<'_>,
+        _reply: &Arc<dyn UdpReply>,
+    ) {
+    }
 }
 
 async fn pump_udp(net: &FakeNet, datagram: &[u8], out: &mut [u8], count: usize) {
@@ -255,13 +266,15 @@ async fn udp_path(scope: Scope) -> (usize, usize, usize, usize) {
         most_reply_owners: Arc::clone(&owners),
     });
     let stop = CancellationToken::new();
-    let task = tokio::spawn(
-        NetStack::new(StackOptions::new(concord_common::Tasks::current(
+    let task = tokio::spawn(run_stack(
+        StackOptions::new(concord_common::Tasks::current(
             Default::default(),
             Default::default(),
-        )))
-        .run(device, sink, stop.clone()),
-    );
+        )),
+        device,
+        sink,
+        stop.clone(),
+    ));
     let datagram = udp_packet(
         "10.0.0.2:5000".parse().unwrap(),
         "8.8.4.4:9999".parse().unwrap(),
@@ -285,13 +298,15 @@ async fn tcp_path(scope: Scope) -> ((usize, usize), (usize, usize)) {
     let (device, net) = fake_device(512, 2048);
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let stop = CancellationToken::new();
-    let task = tokio::spawn(
-        NetStack::new(StackOptions::new(concord_common::Tasks::current(
+    let task = tokio::spawn(run_stack(
+        StackOptions::new(concord_common::Tasks::current(
             Default::default(),
             Default::default(),
-        )))
-        .run(device, Arc::new(TcpSink(tx)), stop.clone()),
-    );
+        )),
+        device,
+        Arc::new(TcpSink(tx)),
+        stop.clone(),
+    ));
     let mut peer = TcpPeer::new("10.0.0.2:40000", "93.184.216.34:80");
     let mut out = vec![0u8; 2048];
     assert!(net.inject(&peer.syn()));

@@ -68,6 +68,10 @@ impl Platform {
     pub fn host_owns_tun(self) -> bool {
         matches!(self, Platform::Android | Platform::Ios | Platform::Ohos)
     }
+
+    pub fn can_set_clock(self) -> bool {
+        !self.host_owns_tun()
+    }
 }
 
 impl Default for Platform {
@@ -123,10 +127,9 @@ macro_rules! causes {
 }
 
 causes! {
-    ProxyQuarantined: "proxy_quarantined", All;
-    GroupMembersDropped: "group_members_dropped", All;
-    GroupRefused: "group_refused", All;
-    GroupDefaultIgnored: "group_default_ignored", All;
+    ProxyUnavailable: "proxy_unavailable", All;
+    /// A node written wrong that connects all the same, as in mihomo.
+    ProxyMiswritten: "proxy_option", All;
     ProviderEmptied: "provider_emptied", All;
     RuleUnknownScript: "rule_unknown_script", All;
     HostUnknownScript: "invalid_host", All;
@@ -135,12 +138,15 @@ causes! {
     DhcpAsSystem: "dhcp_as_system", All;
     ListenerSkipped: "listener_skipped", All;
     ListenerWithoutTls: "listener_option", All;
+    ListenerClientAuth: "listener_option", All;
+    HostSetting: "not_applied", All;
+    HostNodeOption: "proxy_option", All;
+    HostListenerOption: "listener_option", All;
     PortOutOfRange: "out_of_range", All;
     MitmSection: "mitm_section", All;
     MitmLine: "mitm_line", All;
     TunAddress: "unsupported_key", Desktop;
     TunCapture: "unsupported_key", Linux;
-    TunInvalid: "unsupported_key", All;
     TunDnsMode: "unsupported_key", Desktop;
 }
 

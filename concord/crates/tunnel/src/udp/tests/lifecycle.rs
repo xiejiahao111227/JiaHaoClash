@@ -11,8 +11,7 @@ use concord_common::{
 };
 use concord_download::{FetchError, FetchErrorKind, FetchHead, FetchRequest, Fetcher};
 use concord_group::{
-    BuildFailure, Built, Builtin, GroupDeps, NoDefaults, NodeFactory, Outbounds, RouteMoved,
-    SelectionStore,
+    Builtin, GroupDeps, NoDefaults, NodeFactory, Outbounds, RouteMoved, SelectionStore,
 };
 use concord_platform::{HomeDir, NativePlatform, Platform};
 use concord_rules::geo::GeoStore;
@@ -30,6 +29,7 @@ use crate::runtime::{LiveOptions, Parts, TunnelStatus};
 use crate::sniff::testdata::QUIC_NGINX;
 use crate::sniff::{Dispatcher, DispatcherConfig, DomainMatch, SnifferEntry, SnifferKind};
 use crate::target::Via;
+use crate::udp::assoc::AssocScope;
 
 #[derive(Default)]
 struct AdmissionWire {
@@ -161,12 +161,12 @@ async fn forwarded_udp_case(at: Withdrawal) {
             scope: None,
             target,
             via,
-            closes: inner.table.closes(),
+            closing: &inner.table.closing(),
             deadline: far_off(),
         };
         let flow = pending_flow();
         deliver(&inner, &flow, UdpPayload::Borrowed(payload), &reply);
-        super::nat::connect_and_flush(&inner, &runtime, &flow, &id, &spec)
+        super::nat::connect_and_flush(&inner, &runtime, &flow, &id, None, &spec)
             .await
             .unwrap();
         flow
@@ -237,14 +237,15 @@ async fn own_udp(dst: Address, restrict: bool, retry: bool) {
         Dispatcher::new(DispatcherConfig::default()),
         profile_of("hosts: {sub.test: 100.64.0.9}"),
     );
-    let own = crate::tcp::Own {
+    let own = crate::inner::Own {
         target: &dst,
         proxy: Some("DIRECT"),
+        closing: &inner.table.closing(),
         mesh_use: crate::flow::MeshUse::Allowed,
         live: LiveOptions::default(),
         lookup: None,
     };
-    let session = crate::tcp::associate_inner(&inner, &runtime, own)
+    let session = crate::inner::associate_inner(&inner, &runtime, own)
         .await
         .unwrap();
     let mut pkt = PacketBuf::from_slice(b"dns");
@@ -308,7 +309,7 @@ async fn forwarded_udp_held_address_stays_restricted_while_waiting_for_a_session
         target: socket_of(&first.meta.dst).into(),
         via,
         deadline: far_off(),
-        closes: inner.table.closes(),
+        closing: &inner.table.closing(),
     };
     let next = SessionSpec {
         state: &state,
@@ -386,7 +387,7 @@ async fn udp_carried_for_direct_is_recorded_as_the_node_that_carries_it() {
         target,
         via,
         deadline: far_off(),
-        closes: inner.table.closes(),
+        closing: &inner.table.closing(),
     };
     let recorded = || {
         let records = inner.table.snapshot();
@@ -452,6 +453,8 @@ impl Outbound for Node {
 fn product_direct() -> Arc<dyn Outbound> {
     concord_proxy::builtin::direct(
         "DIRECT",
+        OutboundKind::Direct,
+        None,
         Tasks::current(Default::default(), Default::default()),
     )
 }
@@ -551,14 +554,17 @@ async fn the_cores_own_metered_tcp_through_direct_is_recorded_as_the_node_it_is_
     let (tunnel, inner) = inner();
     let runtime = carrying_runtime(&tunnel, &inner, Arc::default(), "{}");
     let dst = Address::Socket(SocketAddr::new(held_ip(), 443));
-    let own = crate::tcp::Own {
+    let own = crate::inner::Own {
         target: &dst,
         proxy: Some("DIRECT"),
+        closing: &inner.table.closing(),
         mesh_use: crate::flow::MeshUse::Allowed,
         live: LiveOptions::default(),
         lookup: None,
     };
-    let stream = crate::tcp::dial_inner(&inner, &runtime, own).await.unwrap();
+    let stream = crate::inner::dial_inner(&inner, &runtime, own)
+        .await
+        .unwrap();
     let records = inner.table.snapshot();
     assert_eq!(records.len(), 1);
     assert!(!records[0].direct);
@@ -613,14 +619,15 @@ async fn the_cores_own_metered_udp_through_direct_is_recorded_as_the_node_it_is_
         Some(Arc::new(Holding { subnet: false })),
     );
     let dst = Address::Socket(SocketAddr::new(held_ip(), 53));
-    let own = crate::tcp::Own {
+    let own = crate::inner::Own {
         target: &dst,
         proxy: Some("DIRECT"),
+        closing: &inner.table.closing(),
         mesh_use: crate::flow::MeshUse::Allowed,
         live: LiveOptions::default(),
         lookup: None,
     };
-    let session = crate::tcp::associate_inner(&inner, &runtime, own)
+    let session = crate::inner::associate_inner(&inner, &runtime, own)
         .await
         .unwrap();
     let records = inner.table.snapshot();
@@ -663,6 +670,46 @@ proxy-groups:
         .unwrap();
     assert_eq!(&*decision.leaf.info().name, "carried:");
     assert!(crate::tcp::record_of(&state, &decision, &remote).direct);
+}
+
+#[tokio::test]
+async fn a_dial_the_network_takes_over_teaches_the_smart_group_nothing() {
+    let (tunnel, inner) = inner();
+    let yaml = "
+proxy-groups:
+  - {name: s, type: smart, proxies: [DIRECT], url: 'http://probe.test/'}
+rules: ['MATCH,s']
+";
+    let node = Arc::new(Carried {
+        info: GateOutbound::node(TAILSCALE, false).info.clone(),
+        dialer_proxy: None,
+    });
+    let runtime = test_runtime_built(
+        &tunnel,
+        &inner,
+        GateOutbound::direct(true),
+        Dispatcher::new(DispatcherConfig::default()),
+        profile_of(yaml),
+        None,
+        Some((Arc::new(Holding { subnet: false }), node)),
+    );
+    let mut state = udp_state(Address::new("sub.test", 443));
+    state.meta.network = Network::Tcp;
+    let routed = crate::tcp::route_traced(&runtime, &mut state, &LiveOptions::default())
+        .await
+        .unwrap();
+    assert!(routed.smart);
+    let chain = routed.chain.clone();
+    let held = Address::Socket(SocketAddr::new(held_ip(), 443));
+    let (_, decision, tap) = crate::tcp::dial_to(&inner, &runtime, &mut state, routed, held, None)
+        .await
+        .map_err(|failed| failed.error)
+        .unwrap();
+    assert_eq!(decision.target, TAILSCALE);
+    assert!(tap.is_none(), "the group would hear of the traffic");
+    let traffic = runtime.outbounds.smart_traffic(&state.meta, None);
+    let budget = runtime.outbounds.smart_budget(&chain, traffic).unwrap();
+    assert!(budget.short.is_none(), "the group learned a connect time");
 }
 
 /// The joined network's node with no dialer-proxy, whose stream waits to be let through.
@@ -725,7 +772,7 @@ async fn publish(runtime: &Runtime, name: &str) {
 }
 
 #[tokio::test]
-async fn tcp_counts_as_the_node_dialed_when_a_refresh_takes_its_name_meanwhile() {
+async fn tcp_counts_as_the_node_dialed_when_a_provider_publishes_its_name_meanwhile() {
     let file = format!("tsflow-refresh-tcp-{}.yaml", std::process::id());
     let (tunnel, inner) = inner();
     let (runtime, node) = refreshed_runtime(&tunnel, &inner, product_direct(), &file);
@@ -739,13 +786,13 @@ async fn tcp_counts_as_the_node_dialed_when_a_refresh_takes_its_name_meanwhile()
     });
     let _ = std::fs::remove_file(std::env::temp_dir().join(&file));
     let (remote, decision, _) = dialed.map_err(|failed| failed.error).unwrap();
-    let shadow = runtime.outbounds.node(TAILSCALE).unwrap();
-    assert!(matches!(&shadow, concord_group::Node::Leaf(leaf) if leaf.provider().is_some()));
+    let named = runtime.outbounds.node(TAILSCALE).unwrap();
+    assert!(matches!(&named, concord_group::Node::Leaf(leaf) if leaf.provider().is_none()));
     assert!(crate::tcp::record_of(&state, &decision, &remote).direct);
 }
 
 #[tokio::test]
-async fn udp_counts_as_the_node_dialed_when_a_refresh_frees_its_name_first() {
+async fn udp_counts_as_the_node_dialed_when_a_provider_drops_its_name_first() {
     let file = format!("tsflow-refresh-udp-{}.yaml", std::process::id());
     let (tunnel, inner) = inner();
     let (runtime, _node) = refreshed_runtime(&tunnel, &inner, GateOutbound::direct(true), &file);
@@ -771,7 +818,7 @@ async fn udp_counts_as_the_node_dialed_when_a_refresh_frees_its_name_first() {
         target,
         via,
         deadline: far_off(),
-        closes: inner.table.closes(),
+        closing: &inner.table.closing(),
     };
     session_for(&inner, &runtime, &spec).await.unwrap();
     let records = inner.table.snapshot();
@@ -933,7 +980,7 @@ impl Outbound for GateOutbound {
             tokio::time::sleep(self.delay).await;
             return Some(Ok("192.0.2.1".parse::<IpAddr>().unwrap().into()));
         }
-        let kind = match cx.mesh_name() == Some(host) {
+        let kind = match cx.mesh_name().is_some_and(|claimed| claimed.name == host) {
             true => io::ErrorKind::AddrNotAvailable,
             false => io::ErrorKind::Unsupported,
         };
@@ -942,7 +989,10 @@ impl Outbound for GateOutbound {
 
     async fn connect(&self, cx: &DialCx<'_>, dst: &Address) -> io::Result<BoxStream> {
         lock(&self.targets).push(dst.clone());
-        if cx.mesh_name().is_some() && cx.mesh_name() == dst.domain() {
+        if cx
+            .mesh_name()
+            .is_some_and(|claimed| Some(claimed.name) == dst.domain())
+        {
             return Err(io::ErrorKind::AddrNotAvailable.into());
         }
         Err(io::Error::new(
@@ -1002,7 +1052,7 @@ impl NodeFactory for StaticFactory {
     fn build_def(
         &self,
         def: &concord_config::proxy::ProxyDef,
-    ) -> Result<Arc<dyn Outbound>, BuildFailure> {
+    ) -> Result<Arc<dyn Outbound>, concord_config::ConfigError> {
         let node = GateOutbound::node(&def.name, false);
         Ok(match def.name.strip_prefix("carried:") {
             Some(by) => Arc::new(Carried {
@@ -1020,13 +1070,11 @@ impl NodeFactory for StaticFactory {
         &self,
         _map: &serde_json::Map<String, serde_json::Value>,
         _parsed: &mut dyn FnMut(&mut concord_config::proxy::ProxyDef),
-    ) -> Result<Built, String> {
-        Ok(Built::Node(
-            match _map.get("name").and_then(|n| n.as_str()) {
-                Some(TAILSCALE) => GateOutbound::node(TAILSCALE, false),
-                _ => self.0.clone(),
-            },
-        ))
+    ) -> Result<Arc<dyn Outbound>, concord_config::ConfigError> {
+        Ok(match _map.get("name").and_then(|n| n.as_str()) {
+            Some(TAILSCALE) => GateOutbound::node(TAILSCALE, false),
+            _ => self.0.clone(),
+        })
     }
 }
 
@@ -1140,6 +1188,7 @@ fn test_runtime_built(
         &mut profile,
         GroupDeps {
             selections: Arc::new(SelectionStore::new()),
+            memory: Arc::default(),
             env: Arc::new(move |nodes| DialEnv {
                 sockets: env_sockets.clone(),
                 resolver: env_dns.clone(),
@@ -1185,6 +1234,7 @@ fn test_runtime_built(
             ..Default::default()
         },
         refuse_all: profile.refuse_all,
+        pinned: Box::default(),
     });
     tunnel.install(runtime.clone());
     tunnel.set_status(TunnelStatus::Running);
@@ -1465,6 +1515,18 @@ impl PacketSession for LastWaker {
         sent.map_ok(|()| 1)
     }
 
+    fn poll_send_in_place(
+        &self,
+        cx: &mut Context<'_>,
+        batch: &mut [HeldDatagram],
+    ) -> Poll<io::Result<usize>> {
+        let Some(first) = batch.first_mut() else {
+            return Poll::Ready(Ok(0));
+        };
+        let sent = self.poll_send_with(cx, None, &mut first.packet, &Address::Socket(first.dst));
+        sent.map_ok(|()| 1)
+    }
+
     fn poll_recv(&self, _cx: &mut Context<'_>, _buf: &mut PacketBuf) -> Poll<io::Result<Address>> {
         Poll::Pending
     }
@@ -1481,26 +1543,50 @@ async fn a_datagram_arriving_while_another_is_tried_waits_behind_it() {
     use crate::udp::batch::send_batch;
     use crate::udp::session::{dispatch, send};
 
-    for entry in ["single", "flush", "batch"] {
+    for entry in ["single", "flush", "batch", "held"] {
         let (_tunnel, inner) = inner();
         let wire = Arc::new(LastWaker::default());
         let session = session_with(&inner, wire.clone(), Arc::new(Client::default()));
         let to = socket_of(&target());
         let later = {
             let (inner, session) = (inner.clone(), session.clone());
-            move || send(&inner, &session, UdpPayload::Borrowed(b"later"), to.into())
+            move || {
+                send(
+                    &inner,
+                    &session,
+                    0,
+                    UdpPayload::Borrowed(b"later"),
+                    to.into(),
+                )
+            }
         };
         *lock(&wire.during) = Some(Box::new(later));
         let mut want = vec![b"first".to_vec()];
         match entry {
-            "single" => send(&inner, &session, UdpPayload::Borrowed(b"first"), to.into()),
+            "single" => send(
+                &inner,
+                &session,
+                0,
+                UdpPayload::Borrowed(b"first"),
+                to.into(),
+            ),
             "flush" => {
                 let first = Queued::unsent(b"first");
                 assert!(dispatch(&inner, &session, first, to.into()));
             }
+            "held" => {
+                let one = |payload: &[u8]| HeldDatagram {
+                    packet: PacketBuf::from_slice(payload),
+                    payload_len: payload.len(),
+                    dst: to,
+                    framed: false,
+                };
+                send_batch(&inner, &session, &mut [one(b"first"), one(b"second")]);
+                want.push(b"second".to_vec());
+            }
             _ => {
                 let one = |payload| Datagram { payload, dst: to };
-                send_batch(&inner, &session, &[one(b"first"), one(b"second")]);
+                send_batch(&inner, &session, &mut [one(b"first"), one(b"second")]);
                 want.push(b"second".to_vec());
             }
         }
@@ -1567,7 +1653,7 @@ async fn closing_the_session_or_its_association_drops_a_waiting_first_datagram()
         let runtime = test_runtime(&tunnel, &inner, gate.clone());
         let decision = direct_decision(gate);
         let reply: Arc<dyn UdpReply> = Arc::new(Client::default());
-        let scope = CancellationToken::new();
+        let scope = Arc::new(AssocScope::default());
         let state = udp_state(target());
         let spec = SessionSpec {
             scope: by_association.then_some(&scope),
@@ -1579,7 +1665,7 @@ async fn closing_the_session_or_its_association_drops_a_waiting_first_datagram()
             target: socket_of(&target()).into(),
             via: Via::Leaf,
             deadline: far_off(),
-            closes: inner.table.closes(),
+            closing: &inner.table.closing(),
         };
         let (session, _) = session_for(&inner, &runtime, &spec).await.unwrap();
         let id = FlowId {
@@ -1595,7 +1681,7 @@ async fn closing_the_session_or_its_association_drops_a_waiting_first_datagram()
         settle().await;
 
         if by_association {
-            scope.cancel();
+            scope.0.cancel();
         } else {
             session.close();
         }
@@ -1642,7 +1728,7 @@ async fn evicted_flow_with_a_waiting_datagram_detaches_and_lets_replacement_bind
         target: socket_of(&dst).into(),
         via: Via::Leaf,
         deadline: far_off(),
-        closes: inner.table.closes(),
+        closing: &inner.table.closing(),
     };
     let (session_a, _) = session_for(&inner, &runtime, &spec_a)
         .await
@@ -1680,7 +1766,7 @@ async fn evicted_flow_with_a_waiting_datagram_detaches_and_lets_replacement_bind
         target: socket_of(&dst).into(),
         via: Via::Leaf,
         deadline: far_off(),
-        closes: inner.table.closes(),
+        closing: &inner.table.closing(),
     };
     let (session_b, _) = session_for(&inner, &runtime, &spec_b)
         .await
@@ -1770,7 +1856,7 @@ async fn retired_flow_cannot_clobber_reply_after_replacement_binds() {
         target: socket_of(&target_a).into(),
         via: Via::Leaf,
         deadline: far_off(),
-        closes: inner.table.closes(),
+        closing: &inner.table.closing(),
     };
     let (shared, _) = session_for(&inner, &runtime, &spec_a)
         .await
@@ -1791,7 +1877,7 @@ async fn retired_flow_cannot_clobber_reply_after_replacement_binds() {
     // pausing BEFORE `finish_retire` runs its lock-free detach.
     let (taken_a, binding_a) = inner
         .nat
-        .take_flow_for_test(&id, Arc::as_ptr(&flow_a))
+        .take_flow(&id, Arc::as_ptr(&flow_a))
         .expect("A is in NAT table");
     assert!(Arc::ptr_eq(&taken_a, &flow_a));
     assert!(inner.nat.flows.get(&id).is_none());
@@ -1941,7 +2027,7 @@ async fn concurrent_session_for_racers_share_one_session_and_removal_leaves_repl
         target: socket_of(&dst).into(),
         via: Via::Leaf,
         deadline: far_off(),
-        closes: inner.table.closes(),
+        closing: &inner.table.closing(),
     };
     let spec2 = SessionSpec {
         scope: None,
@@ -1953,7 +2039,7 @@ async fn concurrent_session_for_racers_share_one_session_and_removal_leaves_repl
         target: socket_of(&dst).into(),
         via: Via::Leaf,
         deadline: far_off(),
-        closes: inner.table.closes(),
+        closing: &inner.table.closing(),
     };
     let mut f1 = Box::pin(session_for(&inner, &runtime, &spec1));
     let mut f2 = Box::pin(session_for(&inner, &runtime, &spec2));
@@ -2010,7 +2096,7 @@ async fn concurrent_session_for_racers_share_one_session_and_removal_leaves_repl
         target: socket_of(&dst).into(),
         via: Via::Leaf,
         deadline: far_off(),
-        closes: inner.table.closes(),
+        closing: &inner.table.closing(),
     };
     let (replacement_session, _) = session_for(&inner, &runtime, &spec3)
         .await
@@ -2233,7 +2319,7 @@ async fn a_flow_routes_with_the_options_of_the_runtime_it_began_in() {
         conn: 0,
         dst: dst.clone(),
     };
-    let epoch = CloseEpoch::capture(&inner);
+    let closing = inner.table.closing();
     let flow = match inner
         .nat
         .get_or_create_flow(id.clone(), || Flow::new(0, SniffState::Idle, UDP_IDLE))
@@ -2249,8 +2335,9 @@ async fn a_flow_routes_with_the_options_of_the_runtime_it_began_in() {
             scope: None,
             id,
             state: udp_state(dst),
+            quic: false,
             reply,
-            epoch,
+            closing,
         },
     )
     .await;
@@ -2278,7 +2365,7 @@ async fn close_all_after_admission_before_first_poll_blocks_establish() {
     };
 
     // Admit flow and construct the real production `establish` future without polling it yet.
-    let epoch = CloseEpoch::capture(&inner);
+    let closing = inner.table.closing();
     let flow = match inner
         .nat
         .get_or_create_flow(id.clone(), || Flow::new(0, SniffState::Idle, UDP_IDLE))
@@ -2294,8 +2381,9 @@ async fn close_all_after_admission_before_first_poll_blocks_establish() {
             scope: None,
             id: id.clone(),
             state: udp_state(dst.clone()),
+            quic: false,
             reply: reply.clone(),
-            epoch,
+            closing,
         },
     );
 
@@ -2318,7 +2406,7 @@ async fn close_all_after_admission_before_first_poll_blocks_establish() {
 
     // Positive control: without `close_all`, the exact same production `establish` dials,
     // registers one connection, and publishes `FlowPhase::Ready`.
-    let live_epoch = CloseEpoch::capture(&inner);
+    let live_closing = inner.table.closing();
     let live_flow = match inner
         .nat
         .get_or_create_flow(id.clone(), || Flow::new(0, SniffState::Idle, UDP_IDLE))
@@ -2334,8 +2422,9 @@ async fn close_all_after_admission_before_first_poll_blocks_establish() {
             scope: None,
             id,
             state: udp_state(dst),
+            quic: false,
             reply,
-            epoch: live_epoch,
+            closing: live_closing,
         },
     )
     .await;
@@ -2368,7 +2457,7 @@ async fn a_waiter_takes_over_when_the_session_s_dialer_is_dropped() {
         target: socket_of(&dst).into(),
         via: Via::Leaf,
         deadline: far_off(),
-        closes: inner.table.closes(),
+        closing: &inner.table.closing(),
     };
     let mut cx = Context::from_waker(Waker::noop());
     let mut dialer = Box::pin(session_for(&inner, &runtime, &spec));
@@ -2405,7 +2494,7 @@ async fn plain_session_waiter_cancel_keeps_active_dial_slot() {
     let decision = direct_decision(gate.clone());
     let reply: Arc<dyn UdpReply> = Arc::new(Client::default());
     let dst = target();
-    let closes = inner.table.closes();
+    let closing = inner.table.closing();
 
     let state1 = udp_state(dst.clone());
     let state2 = udp_state(dst.clone());
@@ -2421,7 +2510,7 @@ async fn plain_session_waiter_cancel_keeps_active_dial_slot() {
         target: socket_of(&dst).into(),
         via: Via::Leaf,
         deadline: far_off(),
-        closes,
+        closing: &closing,
     };
     let spec1 = make_spec(&state1);
     let spec2 = make_spec(&state2);
@@ -2538,7 +2627,7 @@ async fn plain_session_early_receive_exit_does_not_publish_dead_slot() {
     let decision = direct_decision(gate.clone());
     let reply: Arc<dyn UdpReply> = Arc::new(Client::default());
     let dst = target();
-    let closes = inner.table.closes();
+    let closing = inner.table.closing();
 
     let closed_rx = Mutex::new(closed_rx);
     *lock(&inner.nat.before_plain_publish) = Some(Arc::new(move || {
@@ -2558,7 +2647,7 @@ async fn plain_session_early_receive_exit_does_not_publish_dead_slot() {
         target: socket_of(&dst).into(),
         via: Via::Leaf,
         deadline: far_off(),
-        closes,
+        closing: &closing,
     };
     let first = session_for(&inner, &runtime, &spec1).await;
     assert!(
@@ -2589,7 +2678,7 @@ async fn plain_session_early_receive_exit_does_not_publish_dead_slot() {
         target: socket_of(&dst).into(),
         via: Via::Leaf,
         deadline: far_off(),
-        closes,
+        closing: &closing,
     };
     let (second, _) = session_for(&inner, &runtime, &spec2)
         .await
@@ -2687,7 +2776,7 @@ async fn each_flow_idles_by_its_port_and_their_session_by_the_longest() {
 }
 
 #[test]
-fn start_scanner_runs_on_bound_handle_outside_runtime() {
+fn the_scanner_runs_on_its_bound_handle_outside_a_runtime() {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -2708,10 +2797,10 @@ fn start_scanner_runs_on_bound_handle_outside_runtime() {
         .flows
         .insert(id, Flow::new(0, SniffState::Idle, UDP_IDLE));
 
-    start_scanner(&inner);
+    sweep_by(&inner, 301);
     assert!(
         inner.nat.scanning.load(Ordering::Acquire),
-        "start_scanner must spawn onto its bound runtime handle even outside a runtime"
+        "the scanner must spawn onto its bound runtime handle even outside a runtime"
     );
 
     rt.block_on(async {
@@ -2722,7 +2811,7 @@ fn start_scanner_runs_on_bound_handle_outside_runtime() {
             "scanner must remain active while flows are present"
         );
         inner.nat.flows.clear();
-        tokio::time::advance(Duration::from_secs(2)).await;
+        tokio::time::advance(Duration::from_secs(301)).await;
         tokio::task::yield_now().await;
         assert!(
             !inner.nat.scanning.load(Ordering::Acquire),
@@ -3067,6 +3156,7 @@ async fn take_batch_close_mid_poll_stops_before_write_back() {
         fn poll_write_back(
             &self,
             _cx: &mut Context<'_>,
+            _ticket: Option<&mut concord_common::waiters::Ticket>,
             _payload: &[u8],
             _from: &Address,
         ) -> Poll<io::Result<()>> {
@@ -3149,6 +3239,7 @@ async fn open_session_isolates_overlapping_nat_sessions_for_same_pair() {
         fn poll_write_back(
             &self,
             _cx: &mut Context<'_>,
+            _ticket: Option<&mut concord_common::waiters::Ticket>,
             _payload: &[u8],
             _from: &Address,
         ) -> Poll<io::Result<()>> {
@@ -3191,7 +3282,7 @@ async fn open_session_isolates_overlapping_nat_sessions_for_same_pair() {
         target: socket_of(&dst).into(),
         via: Via::Leaf,
         deadline: far_off(),
-        closes: inner.table.closes(),
+        closing: &inner.table.closing(),
     };
 
     // Session 1 opens dedicated writer #0.
@@ -3242,7 +3333,7 @@ async fn plain_end_session_removes_ready_slot_before_ended_is_visible() {
         target: socket_of(&dst).into(),
         via: Via::Leaf,
         deadline: far_off(),
-        closes: inner.table.closes(),
+        closing: &inner.table.closing(),
     };
     let (s, _) = session_for(&inner, &runtime, &spec).await.unwrap();
     assert!(inner.nat.slots.contains_key(&s.key));
@@ -3270,12 +3361,20 @@ async fn plain_end_session_removes_ready_slot_before_ended_is_visible() {
     closer.join().unwrap();
 }
 
-fn plain_spec_parts(inner: &Arc<Inner>) -> (Decision, Arc<dyn UdpReply>, Address, FlowState, u64) {
+fn plain_spec_parts(
+    inner: &Arc<Inner>,
+) -> (
+    Decision,
+    Arc<dyn UdpReply>,
+    Address,
+    FlowState,
+    CancellationToken,
+) {
     let decision = direct_decision(GateOutbound::arc(false, []));
     let reply: Arc<dyn UdpReply> = Arc::new(Client::default());
     let dst = target();
     let state = udp_state(dst.clone());
-    (decision, reply, dst, state, inner.table.closes())
+    (decision, reply, dst, state, inner.table.closing())
 }
 
 struct CountingSink {
@@ -3327,7 +3426,7 @@ async fn a_claim_whose_decision_fails_leaves_the_flow_address_alone() {
 async fn a_session_keeps_its_outbounds_address_from_being_reused() {
     let (tunnel, inner) = inner();
     let runtime = test_runtime(&tunnel, &inner, GateOutbound::arc(false, []));
-    let (decision, reply, dst, state, closes) = plain_spec_parts(&inner);
+    let (decision, reply, dst, state, closing) = plain_spec_parts(&inner);
     let spec = SessionSpec {
         scope: None,
         state: &state,
@@ -3338,7 +3437,7 @@ async fn a_session_keeps_its_outbounds_address_from_being_reused() {
         target: socket_of(&dst).into(),
         via: Via::Leaf,
         deadline: far_off(),
-        closes,
+        closing: &closing,
     };
     let (_session, _) = session_for(&inner, &runtime, &spec).await.unwrap();
     assert_eq!(Arc::weak_count(&decision.leaf), 1);
@@ -3585,7 +3684,7 @@ proxy-groups:
         Dispatcher::new(DispatcherConfig::default()),
         profile_of(yaml),
     );
-    let mut flow = crate::tcp::inner_flow(&Address::new("x.test", 443), Network::Tcp, Some("s"));
+    let mut flow = crate::inner::inner_flow(&Address::new("x.test", 443), Network::Tcp, Some("s"));
     let live = runtime.live();
     let first = crate::tcp::route_traced(&runtime, &mut flow, &live)
         .await
@@ -3637,7 +3736,7 @@ proxies:
     for (by, direct) in cases {
         let name = format!("carried:{by}");
         let mut flow =
-            crate::tcp::inner_flow(&Address::new("x.test", 443), Network::Tcp, Some(&name));
+            crate::inner::inner_flow(&Address::new("x.test", 443), Network::Tcp, Some(&name));
         let decision = crate::tcp::route_traced(&runtime, &mut flow, &runtime.live())
             .await
             .unwrap();
@@ -3701,7 +3800,7 @@ async fn a_rules_route_carries_its_chain_whether_or_not_it_counts() {
 #[tokio::test]
 async fn sessions_through_two_live_outbounds_have_different_keys() {
     let (_tunnel, inner) = inner();
-    let (first, reply, dst, state, closes) = plain_spec_parts(&inner);
+    let (first, reply, dst, state, closing) = plain_spec_parts(&inner);
     let second = direct_decision(GateOutbound::arc(false, []));
     let key = |decision| {
         Keyed::of(&SessionSpec {
@@ -3714,7 +3813,7 @@ async fn sessions_through_two_live_outbounds_have_different_keys() {
             target: socket_of(&dst).into(),
             via: Via::Leaf,
             deadline: far_off(),
-            closes,
+            closing: &closing,
         })
         .key()
         .clone()
@@ -3757,7 +3856,7 @@ async fn both_families(leaf: Arc<GateOutbound>) -> (bool, [bool; 2]) {
             reply: &reply,
             target: to.into(),
             via: prepared.via,
-            closes: inner.table.closes(),
+            closing: &inner.table.closing(),
             deadline: far_off(),
         };
         keys.push(Keyed::of(&spec).key().clone());
@@ -3804,8 +3903,9 @@ async fn a_lookup_and_the_session_after_it_share_one_deadline() {
         scope: None,
         id,
         state: udp_state(dst),
+        quic: false,
         reply: Arc::new(Client::default()),
-        epoch: CloseEpoch::capture(&inner),
+        closing: inner.table.closing(),
     };
     let began = tokio::time::Instant::now();
     let error = super::nat::connect(&inner, &mut init).await.unwrap_err();
@@ -3835,16 +3935,17 @@ impl concord_common::EventSink for UnwindOnCounterInterest {
 
 #[tokio::test]
 async fn a_writer_error_after_management_close_keeps_the_core_reason() {
-    struct CloseOnWrite(Mutex<Option<(Arc<ConnTable>, String)>>);
+    struct CloseOnWrite(Mutex<Option<(Arc<ConnTable>, u64)>>);
     impl UdpReply for CloseOnWrite {
         fn poll_write_back(
             &self,
             _: &mut Context<'_>,
+            _ticket: Option<&mut concord_common::waiters::Ticket>,
             _: &[u8],
             _: &Address,
         ) -> Poll<io::Result<()>> {
-            let (table, id) = lock(&self.0).take().unwrap();
-            table.close(&id);
+            let (table, seq) = lock(&self.0).take().unwrap();
+            table.close_seqs(&[seq]);
             Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()))
         }
     }
@@ -3863,7 +3964,7 @@ async fn a_writer_error_after_management_close_keeps_the_core_reason() {
     let reply = Arc::new(CloseOnWrite(Mutex::new(None)));
     let session = session_with(&inner, Arc::new(Wire::default()), reply.clone());
     let record = &session.registration.tracked().record;
-    *lock(&reply.0) = Some((table, record.id.clone()));
+    *lock(&reply.0) = Some((table, record.seq));
     assert!(
         !super::recv::write_back(&session, &record.cancel, &PacketBuf::take(), &target()).await
     );
@@ -4033,7 +4134,7 @@ async fn a_wire_made_for_an_attempt_close_all_rejected_is_closed() {
         target: socket_of(&dst).into(),
         via: Via::Leaf,
         deadline: far_off(),
-        closes: inner.table.closes(),
+        closing: &inner.table.closing(),
     };
     inner.table.close_all();
 
@@ -4050,6 +4151,7 @@ async fn a_wire_is_closed_when_opening_the_reply_unwinds() {
         fn poll_write_back(
             &self,
             _: &mut Context<'_>,
+            _ticket: Option<&mut concord_common::waiters::Ticket>,
             _: &[u8],
             _: &Address,
         ) -> Poll<io::Result<()>> {
@@ -4079,7 +4181,7 @@ async fn a_wire_is_closed_when_opening_the_reply_unwinds() {
         target: socket_of(&dst).into(),
         via: Via::Leaf,
         deadline: far_off(),
-        closes: inner.table.closes(),
+        closing: &inner.table.closing(),
     };
     let mut made = Box::pin(session_for(&inner, &runtime, &spec));
 
@@ -4180,7 +4282,7 @@ rules: ['MATCH,{}']",
     tunnel.set_live(Default::default());
     let group = runtime.outbounds.group("s").unwrap();
     let live = runtime.live();
-    let mut state = crate::tcp::inner_flow(&Address::new("203.0.113.8", 53), Network::Udp, None);
+    let mut state = crate::inner::inner_flow(&Address::new("203.0.113.8", 53), Network::Udp, None);
     let mut decision = crate::tcp::route_traced(&runtime, &mut state, &live)
         .await
         .unwrap();
@@ -4203,7 +4305,7 @@ rules: ['MATCH,{}']",
         scope: None,
         target,
         via,
-        closes: inner.table.closes(),
+        closing: &inner.table.closing(),
         deadline: far_off(),
     };
     let mut choices = Vec::new();
@@ -4213,7 +4315,7 @@ rules: ['MATCH,{}']",
             async {
                 outbound.entered.notified().await;
                 if run.network_changes {
-                    runtime.outbounds.network_changed();
+                    runtime.outbounds.network_changed(None);
                 }
                 outbound.release.notify_one();
             }
@@ -4294,4 +4396,103 @@ async fn a_refusal_from_the_udp_target_is_not_the_members_failure() {
         .await,
         ["DIRECT"; 5]
     );
+}
+
+fn own_through<'a>(
+    proxy: &'a str,
+    target: &'a Address,
+    closing: &'a CancellationToken,
+) -> crate::inner::Own<'a> {
+    crate::inner::Own {
+        target,
+        proxy: Some(proxy),
+        closing,
+        mesh_use: crate::flow::MeshUse::Allowed,
+        live: LiveOptions::default(),
+        lookup: None,
+    }
+}
+
+#[tokio::test]
+async fn closing_every_connection_ends_the_cores_own_dial_under_way() {
+    let (tunnel, inner) = inner();
+    let gate = GateOutbound::arc(true, []);
+    let runtime = test_runtime(&tunnel, &inner, gate.clone());
+    let (dst, closing) = (target(), inner.table.closing());
+    let entered = gate.entered.notified();
+    let own = own_through("DIRECT", &dst, &closing);
+    let dialing = crate::inner::associate_inner(&inner, &runtime, own);
+    let close = async {
+        entered.await;
+        inner.table.close_all();
+        gate.release.notify_waiters();
+    };
+    let (dialed, ()) = tokio::join!(dialing, close);
+    assert_eq!(
+        dialed.err().map(|err| err.kind()),
+        Some(io::ErrorKind::ConnectionAborted)
+    );
+    assert!(inner.table.snapshot().is_empty());
+}
+
+#[tokio::test]
+async fn a_flow_that_took_the_old_runtime_is_ended_by_the_close_all_after_the_new_one() {
+    const ROUNDS: usize = 20_000;
+    let (tunnel, inner) = inner();
+    let runtimes = [0, 1].map(|_| test_runtime(&tunnel, &inner, GateOutbound::direct(true)));
+    let step = Barrier::new(2);
+    let mut left_open = 0;
+    std::thread::scope(|threads| {
+        threads.spawn(|| {
+            for round in 0..ROUNDS {
+                step.wait();
+                tunnel.install(runtimes[round % 2].clone());
+                tunnel.table().close_all();
+                step.wait();
+            }
+        });
+        for round in 0..ROUNDS {
+            step.wait();
+            let entered = inner.enter(InboundKind::Inner);
+            step.wait();
+            let (runtime, closing) = entered.unwrap();
+            let old = !Arc::ptr_eq(&runtime, &runtimes[round % 2]);
+            left_open += usize::from(old && !closing.is_cancelled());
+        }
+    });
+    assert_eq!(left_open, 0);
+}
+
+#[tokio::test]
+async fn the_cores_own_udp_that_a_member_refuses_has_its_group_tested() {
+    let (tunnel, inner) = inner();
+    let member = Arc::new(Unassociable {
+        direct: GateOutbound::arc(false, []),
+        error: || io::ErrorKind::ConnectionRefused.into(),
+        entered: Notify::new(),
+        release: Notify::new(),
+        tested: Notify::new(),
+    });
+    let runtime = test_runtime_with_profile(
+        &tunnel,
+        &inner,
+        member.clone(),
+        Dispatcher::new(DispatcherConfig::default()),
+        profile_of(
+            "proxy-groups: [{name: g, type: url-test, proxies: [DIRECT], url: 'http://probe.test/'}]",
+        ),
+    );
+    let quiet = timeout(Duration::from_millis(50), member.tested.notified()).await;
+    assert!(quiet.is_err(), "tested before anything failed");
+    member.release.notify_one();
+    let (dst, closing) = (target(), inner.table.closing());
+    let own = own_through("g", &dst, &closing);
+    assert!(
+        crate::inner::associate_inner(&inner, &runtime, own)
+            .await
+            .is_err()
+    );
+    timeout(Duration::from_secs(5), member.tested.notified())
+        .await
+        .expect("the group was not tested");
 }

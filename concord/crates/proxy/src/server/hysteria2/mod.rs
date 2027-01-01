@@ -17,9 +17,12 @@ use std::time::Instant;
 
 use bytes::Bytes;
 use concord_common::serve::{InboundCx, Peer, ServeFuture};
-use concord_common::{Address, InboundKind, PacketBuf};
+use concord_common::{Address, InboundKind};
 use concord_config::listener::{Hysteria2Obfs, Hysteria2Server};
-use concord_quic::{BbrProfile, Brutal, ObfsSpec, QuicStream, Sessions, SwitchFactory, bbr_window};
+use concord_quic::{
+    Brutal, GeckoOptions, ObfsSpec, QuicStream, Sessions, SwitchFactory, bbr_window,
+};
+use concord_transport::server::stamp_date;
 use quinn::congestion::ControllerFactory;
 use quinn::crypto::rustls::QuicServerConfig;
 use quinn::{AsyncUdpSocket, Incoming, VarInt};
@@ -34,7 +37,7 @@ use super::mux::Mux;
 use super::packets::{IdleSession, IdleTimer, UdpSender};
 use super::quic::{self, BoundSocket, QuicServer};
 use super::{ServerEnv, ServerError, TlsSetup, bounded, flows, packets, user};
-use crate::hysteria2::udp::{HEADROOM, Sender};
+use crate::hysteria2::udp::Sender;
 use crate::hysteria2::wire::{
     MAX_UDP, UdpMessage, padding, parse_udp, read_tcp_request, tcp_response,
 };
@@ -42,6 +45,7 @@ use crate::hysteria2::{
     AUTH_OK, DEFAULT_CONN_WINDOW, DEFAULT_STREAM_WINDOW, DEFAULT_UDP_MTU, Side, transport, window,
 };
 use crate::lazy::HeadFirst;
+use crate::quic::bbr_profile;
 use crate::util::parse_bps;
 
 /// quic-go's `http.DefaultMaxHeaderBytes`, which sing-quic's HTTP/3 server keeps
@@ -82,14 +86,14 @@ impl Hysteria2 {
                 password,
                 min_packet_size,
                 max_packet_size,
-            } => ObfsSpec::Gecko {
-                password: password.as_bytes().to_vec(),
-                min: *min_packet_size,
-                max: *max_packet_size,
-            },
+            } => GeckoOptions::new(
+                password.as_bytes().to_vec(),
+                *min_packet_size,
+                *max_packet_size,
+            )
+            .map(ObfsSpec::Gecko)
+            .map_err(|err| ServerError::Invalid(err.to_string()))?,
         };
-        obfs.check()
-            .map_err(|err| ServerError::Invalid(err.to_string()))?;
         let realm = server
             .realm
             .as_deref()
@@ -111,7 +115,7 @@ impl Hysteria2 {
                 0 => DEFAULT_UDP_MTU,
                 mtu => usize::try_from(mtu).unwrap_or(usize::MAX),
             },
-            bbr: BbrProfile::parse(&server.bbr_profile).hysteria2_factory(bbr_window(server.cwnd)),
+            bbr: bbr_profile(server.bbr_profile).hysteria2_factory(bbr_window(server.cwnd)),
             crypto: Arc::new(crypto),
             stream_window: window(
                 server.initial_stream_window,
@@ -213,7 +217,9 @@ impl QuicServer for Hysteria2 {
         _state: (),
     ) -> ServeFuture {
         Box::pin(async move {
-            let controllers = SwitchFactory::new(Arc::new(concord_quic::cubic()));
+            let controllers = SwitchFactory::new(Arc::new(concord_quic::cubic(
+                concord_quic::INITIAL_PACKET_SIZE,
+            )));
             let config = Arc::new(self.connection_config(Some(controllers.clone())));
             let Ok(connecting) = incoming.accept_with(config) else {
                 return;
@@ -340,7 +346,7 @@ impl Conn {
         response
             .headers_mut()
             .insert(http::header::CONTENT_LENGTH, http::HeaderValue::from(0));
-        masquerade::stamp_date(response.headers_mut());
+        stamp_date(response.headers_mut());
         if stream.send_response(response).await.is_err() {
             return;
         }
@@ -471,21 +477,17 @@ impl Conn {
 pub(super) struct TimedSender(pub(super) Sender, pub(super) IdleTimer);
 
 impl UdpSender for TimedSender {
-    fn poll_send_with(
+    fn poll_send(
         &self,
         _cx: &mut Context<'_>,
         _ticket: Option<&mut concord_common::waiters::Ticket>,
-        pkt: &mut PacketBuf,
+        payload: &[u8],
         dst: &Address,
     ) -> Poll<io::Result<()>> {
-        let res = Sender::send(&self.0, pkt, dst);
+        let res = Sender::send(&self.0, payload, dst);
         if res.is_ok() {
             self.1.touch();
         }
         Poll::Ready(res)
-    }
-
-    fn headroom(&self) -> usize {
-        HEADROOM
     }
 }

@@ -76,6 +76,41 @@ pub(super) struct ClientSession {
     side: Arc<ClientSide>,
 }
 
+/// Held by the pool while it keeps the session, and by each stream on it.
+pub(super) struct Lease(ClientSession);
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        let session = &self.0;
+        if !session.is_closed() && !lock(&session.streams).retire() {
+            // Closing takes the pool's lock, which whoever drops this may hold.
+            let closing = session.clone();
+            session.side.tasks.spawn(async move { closing.close() });
+        }
+    }
+}
+
+impl Lease {
+    pub(super) fn new(session: ClientSession) -> Arc<Lease> {
+        Arc::new(Lease(session))
+    }
+
+    pub(super) fn open_stream(
+        self: &Arc<Self>,
+        head: Vec<u8>,
+    ) -> io::Result<super::stream::AnyTlsStream> {
+        Ok(self.0.open_stream(head)?.holding(self.clone()))
+    }
+}
+
+impl Deref for Lease {
+    type Target = ClientSession;
+
+    fn deref(&self) -> &ClientSession {
+        &self.0
+    }
+}
+
 impl Deref for ClientSession {
     type Target = Arc<Session>;
 
@@ -582,16 +617,13 @@ impl ClientSession {
                 return Err(io::ErrorKind::BrokenPipe.into());
             }
             let sid = table.alloc_sid();
-            let wrote = !head.is_empty();
             // Queued by the stream's first read or write (sing-anytls `session.go:151-162`).
             let flow = Arc::new(Flow::opening(Payload::Open {
                 sid,
                 head,
                 client: self.clone(),
             }));
-            if wrote {
-                flow.wrote();
-            }
+            flow.wrote();
             table.map.insert(sid, Entry::new(tx, flow.clone()));
             (sid, flow)
         };
@@ -888,10 +920,11 @@ mod tests {
         let pool = Pool::new(false, 0, crate::testing::test_tasks());
         let padding = Arc::new(ArcSwap::from_pointee(Padding::parse(b"stop=0").unwrap()));
         let session = Session::start(Box::new(near), 1, &pool, padding, "");
-        let mut stream = opened(&session, Vec::new()).await;
+        let mut stream = opened(&session, b"dst".to_vec()).await;
         stream.write_all(b"start").await.unwrap();
         assert_eq!(read_frame(&mut far).await.0, CMD_SETTINGS);
         assert_eq!(read_frame(&mut far).await.0, CMD_SYN);
+        assert_eq!(read_frame(&mut far).await.2, b"dst");
         assert_eq!(read_frame(&mut far).await.2, b"start");
 
         for (payload, shared) in [(b"start".as_slice(), false), (b"next", true)] {
@@ -1174,9 +1207,9 @@ mod tests {
             let pool = Pool::new(false, 0, crate::testing::test_tasks());
             let padding = Arc::new(ArcSwap::from_pointee(Padding::parse(b"stop=0").unwrap()));
             let session = Session::start(Box::new(probe), 1, &pool, padding, "");
-            let mut stream = opened(&session, Vec::new()).await;
+            let mut stream = opened(&session, b"dst".to_vec()).await;
             stream.write_all(b"start").await.unwrap();
-            for _ in 0..3 {
+            for _ in 0..4 {
                 read_frame(&mut far).await;
             }
             let mut frame = relay_buffer(HEADER, b"parks");
@@ -1315,7 +1348,7 @@ mod tests {
             Padding::parse(scheme.as_bytes()).unwrap(),
         ));
         let session = Session::start(Box::new(near), 1, &pool, padding, "");
-        let mut stream = opened(&session, Vec::new()).await;
+        let mut stream = opened(&session, b"dst".to_vec()).await;
         for (owned, payload) in writes {
             if *owned {
                 let mut buffer = relay_buffer(HEADER, payload);
@@ -1324,7 +1357,8 @@ mod tests {
                 stream.write_all(payload).await.unwrap();
             }
         }
-        let total: usize = writes.iter().map(|(_, payload)| payload.len()).sum();
+        let written: usize = writes.iter().map(|(_, payload)| payload.len()).sum();
+        let total = b"dst".len() + written;
         let mut frames = Vec::new();
         let mut data = 0;
         while data < total {
@@ -1584,8 +1618,8 @@ mod tests {
         let pool = Pool::new(false, 0, crate::testing::test_tasks());
         let padding = Arc::new(ArcSwap::from_pointee(Padding::parse(b"stop=0").unwrap()));
         let session = Session::start(Box::new(near), 1, &pool, padding, "meta");
-        assert!(pool.register(session.clone(), pool.ticket()));
-        let mut stream = session.open_stream(Vec::new()).unwrap();
+        assert!(pool.register(&Lease::new(session.clone()), pool.ticket()));
+        let mut stream = session.open_stream(b"dst".to_vec()).unwrap();
         stream.write_all(b"hello").await.unwrap();
 
         let (cmd, sid, body) = read_frame(&mut far).await;
@@ -1593,6 +1627,7 @@ mod tests {
         let settings = String::from_utf8(body).unwrap();
         assert!(settings.starts_with("v=2\nclient=meta\npadding-md5="));
         assert_eq!(read_frame(&mut far).await, (CMD_SYN, 1, Vec::new()));
+        assert_eq!(read_frame(&mut far).await, (CMD_PSH, 1, b"dst".to_vec()));
         assert_eq!(read_frame(&mut far).await, (CMD_PSH, 1, b"hello".to_vec()));
 
         far.write_all(&frame(CMD_SERVER_SETTINGS, 0, b"v=2"))
@@ -1756,7 +1791,7 @@ mod tests {
         let pool = Pool::new(false, 0, crate::testing::test_tasks());
         let padding = Arc::new(ArcSwap::from_pointee(Padding::parse(b"stop=0").unwrap()));
         let session = Session::start(Box::new(near), 1, &pool, padding, "");
-        let mut stream = opened(&session, Vec::new()).await;
+        let mut stream = opened(&session, b"dst".to_vec()).await;
         let early: Vec<u8> = (0..MAX_FRAME).map(|i| i.to_le_bytes()[1]).collect();
         far.write_all(&frame(CMD_PSH, 1, &early)).await.unwrap();
         let writer = BufferRequirements {
@@ -1796,9 +1831,9 @@ mod tests {
         let pool = Pool::new(false, 0, crate::testing::test_tasks());
         let padding = Arc::new(ArcSwap::from_pointee(Padding::parse(b"stop=0").unwrap()));
         let session = Session::start(Box::new(near), 1, &pool, padding, "");
-        assert!(pool.register(session.clone(), pool.ticket()));
-        let mut stream = opened(&session, Vec::new()).await;
-        for byte in *b"ab" {
+        assert!(pool.register(&Lease::new(session.clone()), pool.ticket()));
+        let mut stream = opened(&session, b"dst".to_vec()).await;
+        for byte in *b"xyz" {
             far.write_all(&frame(CMD_PSH, 1, &[byte])).await.unwrap();
             let mut got = [0];
             stream.read_exact(&mut got).await.unwrap();
@@ -1819,7 +1854,7 @@ mod tests {
         stream.read_exact(&mut got).await.unwrap();
         assert_eq!(got, *b"c");
         assert!(matches!(*lock(&session.reader), LentReader::Lent { .. }));
-        for expected in [CMD_SETTINGS, CMD_SYN, CMD_HEART_RESPONSE] {
+        for expected in [CMD_SETTINGS, CMD_SYN, CMD_PSH, CMD_HEART_RESPONSE] {
             assert_eq!(read_frame(&mut far).await.0, expected);
         }
 
@@ -1920,7 +1955,7 @@ mod tests {
         far.write_all(&late[50..]).await.unwrap();
         let next = pool.take_idle().unwrap();
         assert_eq!(next.client_seq(), session.client_seq());
-        let mut stream = opened(&next, Vec::new()).await;
+        let mut stream = opened(&next, b"dst".to_vec()).await;
         far.write_all(&frame(CMD_PSH, 2, b"next")).await.unwrap();
         let mut got = [0; 4];
         stream.read_exact(&mut got).await.unwrap();
@@ -1952,8 +1987,8 @@ mod tests {
             let pool = Pool::new(false, 0, crate::testing::test_tasks());
             let padding = Arc::new(ArcSwap::from_pointee(Padding::parse(b"stop=0").unwrap()));
             let session = Session::start(Box::new(near), 1, &pool, padding, "");
-            assert!(pool.register(session.clone(), pool.ticket()));
-            let mut stream = opened(&session, Vec::new()).await;
+            assert!(pool.register(&Lease::new(session.clone()), pool.ticket()));
+            let mut stream = opened(&session, b"dst".to_vec()).await;
             let data: Vec<u8> = (0..size).map(|i| i.to_le_bytes()[0]).collect();
             tokio::join!(
                 async {
@@ -1963,6 +1998,7 @@ mod tests {
                     let (cmd, sid, _) = read_frame(&mut far).await;
                     assert_eq!((cmd, sid), (CMD_SETTINGS, 0));
                     assert_eq!(read_frame(&mut far).await, (CMD_SYN, 1, Vec::new()));
+                    assert_eq!(read_frame(&mut far).await.2, b"dst");
                     let mut got = Vec::new();
                     while got.len() < data.len() {
                         let (cmd, sid, body) = read_frame(&mut far).await;
@@ -1983,8 +2019,8 @@ mod tests {
         let pool = Pool::new(false, 0, crate::testing::test_tasks());
         let padding = Arc::new(ArcSwap::from_pointee(Padding::parse(b"stop=0").unwrap()));
         let session = Session::start(Box::new(near), 1, &pool, padding, "meta");
-        assert!(pool.register(session.clone(), pool.ticket()));
-        let stream: BoxStream = Box::new(opened(&session, Vec::new()).await);
+        assert!(pool.register(&Lease::new(session.clone()), pool.ticket()));
+        let stream: BoxStream = Box::new(opened(&session, b"dst".to_vec()).await);
         let (mut read, mut write) = stream.into_split();
         let reader = tokio::spawn(async move {
             let mut got = [0u8; 5];
@@ -1992,7 +2028,7 @@ mod tests {
             (got, read)
         });
         write.write_all(b"hello").await.unwrap();
-        for expected in [CMD_SETTINGS, CMD_SYN] {
+        for expected in [CMD_SETTINGS, CMD_SYN, CMD_PSH] {
             assert_eq!(read_frame(&mut far).await.0, expected);
         }
         assert_eq!(read_frame(&mut far).await, (CMD_PSH, 1, b"hello".to_vec()));
@@ -2015,7 +2051,7 @@ mod tests {
         let pool = Pool::new(false, 0, crate::testing::test_tasks());
         let padding = Arc::new(ArcSwap::from_pointee(Padding::default_scheme()));
         let session = Session::start(Box::new(near), 1, &pool, padding, "");
-        let mut stream = opened(&session, Vec::new()).await;
+        let mut stream = opened(&session, b"dst".to_vec()).await;
         far.write_all(&frame(CMD_SYNACK, 1, b"dial failed"))
             .await
             .unwrap();
@@ -2034,7 +2070,7 @@ mod tests {
         let pool = Pool::new(false, 0, crate::testing::test_tasks());
         let padding = Arc::new(ArcSwap::from_pointee(Padding::default_scheme()));
         let session = Session::start(Box::new(near), 1, &pool, padding, "");
-        let mut stream = opened(&session, Vec::new()).await;
+        let mut stream = opened(&session, b"dst".to_vec()).await;
         drop(far);
         assert!(stream.read(&mut [0u8; 4]).await.is_err());
         assert!(session.is_closed());
@@ -2048,7 +2084,7 @@ mod tests {
             Padding::parse(b"stop=4\n1=120-120\n2=20-20\n3=30-30").unwrap(),
         ));
         let session = Session::start(Box::new(near), 1, &pool, padding, "m");
-        assert!(pool.register(session.clone(), pool.ticket()));
+        assert!(pool.register(&Lease::new(session.clone()), pool.ticket()));
 
         let first = opened(&session, b"dest1".to_vec()).await;
         assert_eq!(read_frame(&mut far).await.0, CMD_SETTINGS);
@@ -2080,7 +2116,7 @@ mod tests {
         let pool = Pool::new(false, 0, crate::testing::test_tasks());
         let padding = Arc::new(ArcSwap::from_pointee(Padding::parse(b"stop=0").unwrap()));
         let session = Session::start(Box::new(near), 1, &pool, padding, "");
-        assert!(pool.register(session.clone(), pool.ticket()));
+        assert!(pool.register(&Lease::new(session.clone()), pool.ticket()));
 
         let mut first = opened(&session, b"d1".to_vec()).await;
         assert_eq!(read_frame(&mut far).await.0, CMD_SETTINGS);
@@ -2425,7 +2461,7 @@ mod tests {
         let ticket = pool.ticket();
         let padding = Arc::new(ArcSwap::from_pointee(Padding::parse(b"stop=0").unwrap()));
         let session = Session::start(conn, seq, &pool, padding, "test");
-        assert!(pool.register(session.clone(), ticket));
+        assert!(pool.register(&Lease::new(session.clone()), ticket));
         (pool, session)
     }
 
@@ -2705,18 +2741,16 @@ mod tests {
         let token = CancellationToken::new();
         let tasks = Tasks::current(tracker.clone(), token.clone());
         let (_pool, session) = start_pooled(Box::new(client), 15, &tasks);
-        let stream = opened(&session, Vec::new()).await;
+        let stream = opened(&session, b"dst".to_vec()).await;
         let (mut read_half, _write_half) = Box::new(stream).into_split();
 
-        peer.write_all(&frame(CMD_PSH, 1, b"a")).await.unwrap();
-        peer.flush().await.unwrap();
         let mut buf = [0u8; 16];
-        let n1 = read_half.read(&mut buf).await.unwrap();
-        assert_eq!(&buf[..n1], b"a");
-        peer.write_all(&frame(CMD_PSH, 1, b"b")).await.unwrap();
-        peer.flush().await.unwrap();
-        let n2 = read_half.read(&mut buf).await.unwrap();
-        assert_eq!(&buf[..n2], b"b");
+        for byte in *b"abc" {
+            peer.write_all(&frame(CMD_PSH, 1, &[byte])).await.unwrap();
+            peer.flush().await.unwrap();
+            let got = read_half.read(&mut buf).await.unwrap();
+            assert_eq!(buf[..got], [byte]);
+        }
         assert!(
             matches!(*lock(&session.reader), LentReader::Lent { .. }),
             "reader must be lent before parent cancel"
@@ -3135,7 +3169,7 @@ mod tests {
         let padding = Arc::new(ArcSwap::from_pointee(Padding::parse(b"stop=0").unwrap()));
         let ticket = pool.ticket();
         let session = Session::start(Box::new(gate), 1, &pool, padding, "");
-        assert!(pool.register(session.clone(), ticket));
+        assert!(pool.register(&Lease::new(session.clone()), ticket));
 
         let mut stream = opened(&session, b"hello".to_vec()).await;
         tokio::time::timeout(Duration::from_secs(2), async {
@@ -3235,7 +3269,7 @@ mod tests {
             let padding = Arc::new(ArcSwap::from_pointee(Padding::parse(b"stop=0").unwrap()));
             let ticket = pool.ticket();
             let session = Session::start(Box::new(gate), 1, &pool, padding, "");
-            assert!(pool.register(session.clone(), ticket));
+            assert!(pool.register(&Lease::new(session.clone()), ticket));
             let stream = opened(&session, b"dst".to_vec()).await;
             while session.out.capacity() == 0 || lock(&ctrl.written).is_empty() {
                 tokio::task::yield_now().await;
@@ -3498,7 +3532,7 @@ mod tests {
             let padding = Arc::new(ArcSwap::from_pointee(Padding::parse(b"stop=0").unwrap()));
             let ticket = pool.ticket();
             let session = Session::start(Box::new(gate), 1, &pool, padding, "");
-            assert!(pool.register(session.clone(), ticket));
+            assert!(pool.register(&Lease::new(session.clone()), ticket));
             let stream = opened(&session, b"dst".to_vec()).await;
             while session.out.capacity() == 0 || lock(&ctrl.written).is_empty() {
                 tokio::task::yield_now().await;
@@ -4083,9 +4117,9 @@ mod tests {
         let padding = Arc::new(ArcSwap::from_pointee(Padding::parse(b"stop=0").unwrap()));
         let session = Session::start(Box::new(gate), 1, &pool, padding, "");
 
-        let mut s1 = opened(&session, Vec::new()).await;
+        let mut s1 = opened(&session, b"dst".to_vec()).await;
         s1.write_all(b"prime").await.unwrap();
-        let s2 = opened(&session, Vec::new()).await;
+        let s2 = opened(&session, b"dst".to_vec()).await;
         for _ in 0..2 {
             let mut buf = relay_buffer(HEADER, b"ok");
             assert_eq!(write_buffer(&mut s1, &mut buf).await.unwrap(), 2);
@@ -4147,7 +4181,7 @@ mod tests {
         let limit = concord_transport::MAX_INCOMING_STREAMS;
         let mut streams = Vec::with_capacity(limit + 1);
         for _ in 0..=limit {
-            streams.push(opened(&session, Vec::new()).await);
+            streams.push(opened(&session, b"dst".to_vec()).await);
         }
         let last = streams.pop().unwrap();
         drop(streams);
@@ -4673,7 +4707,7 @@ mod tests {
         drop(s1);
         let _ = collect_until_frame(&ctrl, &mut cursor, CMD_FIN, 1).await;
         let reused = pool.take_idle().expect("session must return to idle pool");
-        assert!(Arc::ptr_eq(&reused, &session));
+        assert!(Arc::ptr_eq(&***reused, &session));
         (pool, session, peer, ctrl, cursor, tracker)
     }
 
@@ -5134,5 +5168,19 @@ mod tests {
         let _ = collect_until_heart(&ctrl, &mut 0, 1).await;
         assert_eq!(session.peer_version(), 2);
         assert!(ctrl.max_read_buf.load(Ordering::Acquire) <= 4096);
+    }
+
+    #[tokio::test]
+    async fn a_frame_goes_back_to_the_pool_once_all_of_it_is_read() {
+        let (mut stream, _queue, _sender) = queued_stream();
+        *stream.test_frame() = relay_buffer(0, &[7; 3000]);
+        let mut got = [0; 3000];
+        let (first, rest) = got.split_at_mut(1000);
+        stream.read_exact(first).await.unwrap();
+        assert_eq!(stream.test_frame().len(), 2000);
+        stream.read_exact(rest).await.unwrap();
+        let frame = stream.test_frame();
+        assert_eq!(frame.headroom() + frame.len() + frame.tailroom(), 0);
+        assert_eq!(got, [7; 3000]);
     }
 }

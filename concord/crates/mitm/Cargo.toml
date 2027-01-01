@@ -37,7 +37,6 @@ http-body-util = { workspace = true }
 futures-util = { workspace = true }
 fancy-regex = { workspace = true }
 regex = { workspace = true }
-aho-corasick = { workspace = true }
 regex-syntax = { workspace = true }
 jaq-core = { workspace = true }
 jaq-std = { workspace = true }
@@ -62,6 +61,10 @@ rquickjs = { workspace = true, optional = true }
 
 [target.'cfg(any(target_os = "android", target_env = "ohos"))'.dependencies]
 rquickjs = { workspace = true, optional = true, features = ["bindgen"] }
+
+# The iOS library's global allocator gives freed memory back to the system; libc's does not.
+[target.'cfg(target_os = "ios")'.dependencies]
+rquickjs = { workspace = true, optional = true, features = ["bindgen", "rust-alloc"] }
 
 [dev-dependencies]
 concord-test-support = { workspace = true }

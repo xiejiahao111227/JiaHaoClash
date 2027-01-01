@@ -1,14 +1,12 @@
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
-use socket2::{Domain, Protocol, SockAddr, Socket, Type};
+use concord_common::addr::unmap_socket;
+use concord_platform::listener_socket;
+use socket2::{Domain, SockAddr, Socket, Type};
 use tokio::net::{TcpListener, UdpSocket};
 
 use crate::transparent::Transparent;
-
-/// The kernel lowers it to its own limit (Linux and macOS `somaxconn`; Windows `SOMAXCONN`
-/// asks the provider for its maximum), the limit Go reads for every listener.
-pub const LISTEN_BACKLOG: i32 = i32::MAX;
 
 /// Where a listener is asked to bind, before the port is resolved.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,64 +48,19 @@ pub(crate) fn resolve_host(allow_lan: bool, bind_address: &str) -> io::Result<Bi
     }
 }
 
-fn candidates(host: BindHost, port: u16) -> Vec<SocketAddr> {
-    match host {
-        BindHost::Ip(ip) => vec![SocketAddr::new(ip, port)],
-        BindHost::Wildcard => vec![
-            SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), port),
-            SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), port),
-        ],
-    }
-}
-
-/// A wildcard that cannot be bound as IPv6 falls back to IPv4; a taken port
-/// does not, because the IPv4 attempt would only hide the conflict.
 fn first_bound<T>(
     host: BindHost,
     port: u16,
     mut bind: impl FnMut(SocketAddr) -> io::Result<T>,
 ) -> io::Result<T> {
-    let mut last = None;
-    for addr in candidates(host, port) {
-        match bind(addr) {
-            Ok(bound) => return Ok(bound),
-            Err(err)
-                if matches!(
-                    err.kind(),
-                    io::ErrorKind::AddrInUse | io::ErrorKind::PermissionDenied
-                ) =>
-            {
-                return Err(err);
-            }
-            Err(err) => last = Some(err),
-        }
+    match host {
+        BindHost::Ip(ip) => bind(SocketAddr::new(ip, port)),
+        BindHost::Wildcard => concord_platform::bind_wildcard(port, bind),
     }
-    Err(last.unwrap_or_else(|| io::Error::from(io::ErrorKind::AddrNotAvailable)))
 }
 
-fn apply_mark(socket: &Socket, mark: u32) -> io::Result<()> {
-    if mark != 0 {
-        concord_platform::set_routing_mark(socket, mark)?;
-    }
-    Ok(())
-}
-
-fn new_socket(
-    addr: SocketAddr,
-    ty: Type,
-    protocol: Option<Protocol>,
-    wildcard: bool,
-    mark: u32,
-) -> io::Result<Socket> {
-    let domain = Domain::for_address(addr);
-    let socket = match Socket::new(domain, ty, protocol) {
-        Ok(socket) => socket,
-        Err(_) if protocol.is_some() => Socket::new(domain, ty, None)?,
-        Err(err) => return Err(err),
-    };
-    concord_platform::prepare_listener(&socket, addr.is_ipv6() && wildcard)?;
-    apply_mark(&socket, mark)?;
-    Ok(socket)
+fn is_v6_wildcard(addr: SocketAddr) -> bool {
+    addr.is_ipv6() && addr.ip().is_unspecified()
 }
 
 pub(crate) fn bind_tcp(
@@ -121,12 +74,18 @@ pub(crate) fn bind_tcp(
         .filter(|_| transparent.is_none());
     first_bound(key.host, key.port, |addr| {
         let wildcard = key.host == BindHost::Wildcard;
-        let socket = new_socket(addr, Type::STREAM, protocol, wildcard, key.mark)?;
+        let socket = listener_socket(
+            addr,
+            Type::STREAM,
+            protocol,
+            addr.is_ipv6() && wildcard,
+            key.mark,
+        )?;
         if let Some(transparent) = transparent {
             transparent.make_transparent(&socket, addr.is_ipv6())?;
         }
         socket.bind(&SockAddr::from(addr))?;
-        socket.listen(LISTEN_BACKLOG)?;
+        socket.listen(concord_platform::LISTEN_BACKLOG)?;
         socket.set_nonblocking(true)?;
         TcpListener::from_std(socket.into())
     })
@@ -137,8 +96,8 @@ pub(crate) fn bind_udp(
     transparent: Option<&dyn Transparent>,
     mark: u32,
 ) -> io::Result<UdpSocket> {
-    let wildcard = tcp_local.ip().is_unspecified();
-    let socket = new_socket(tcp_local, Type::DGRAM, None, wildcard, mark)?;
+    let dual_stack = is_v6_wildcard(tcp_local);
+    let socket = listener_socket(tcp_local, Type::DGRAM, None, dual_stack, mark)?;
     finish_udp(socket, tcp_local, transparent)
 }
 
@@ -157,13 +116,12 @@ fn finish_udp(
 }
 
 pub(crate) fn ephemeral_addr(local: SocketAddr) -> SocketAddr {
-    match local {
-        SocketAddr::V4(v4) => SocketAddr::V4(SocketAddrV4::new(*v4.ip(), 0)),
-        SocketAddr::V6(v6) => match v6.ip().to_ipv4_mapped() {
-            Some(v4) => SocketAddr::V4(SocketAddrV4::new(v4, 0)),
-            None => SocketAddr::V6(SocketAddrV6::new(*v6.ip(), 0, 0, v6.scope_id())),
-        },
+    let mut addr = unmap_socket(local);
+    addr.set_port(0);
+    if let SocketAddr::V6(v6) = &mut addr {
+        v6.set_flowinfo(0);
     }
+    addr
 }
 
 /// Ephemeral UDP relay socket for one SOCKS5 UDP association without `SO_REUSEADDR`.
@@ -172,7 +130,9 @@ pub(crate) fn bind_udp_ephemeral(
     mark: u32,
 ) -> io::Result<(UdpSocket, SocketAddr)> {
     let socket = Socket::new(Domain::for_address(addr), Type::DGRAM, None)?;
-    apply_mark(&socket, mark)?;
+    if mark != 0 {
+        concord_platform::set_routing_mark(&socket, mark)?;
+    }
     let udp = finish_udp(socket, addr, None)?;
     let bound = udp.local_addr()?;
     Ok((udp, bound))
@@ -182,13 +142,7 @@ pub(crate) fn bind_udp_ephemeral(
 /// address, so SO_REUSEADDR stays off: on Linux it would let a second process share it.
 pub(crate) fn bind_udp_alone(key: &BindKey) -> io::Result<UdpSocket> {
     first_bound(key.host, key.port, |addr| {
-        let socket = new_socket(
-            addr,
-            Type::DGRAM,
-            None,
-            addr.ip().is_unspecified(),
-            key.mark,
-        )?;
+        let socket = listener_socket(addr, Type::DGRAM, None, is_v6_wildcard(addr), key.mark)?;
         socket.set_reuse_address(false)?;
         finish_udp(socket, addr, None)
     })
@@ -196,6 +150,8 @@ pub(crate) fn bind_udp_alone(key: &BindKey) -> io::Result<UdpSocket> {
 
 #[cfg(test)]
 mod tests {
+    use std::net::{Ipv6Addr, SocketAddrV4, SocketAddrV6};
+
     use super::*;
 
     #[test]

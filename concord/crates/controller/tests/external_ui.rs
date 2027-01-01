@@ -56,6 +56,7 @@ impl Rig {
             .control
             .config_apply(ConfigApplyParams {
                 source: ApplySource::Whole {
+                    sha256: None,
                     path: rig.home().join("config.yaml").to_str().unwrap().into(),
                     setup: Default::default(),
                 },
@@ -64,8 +65,11 @@ impl Rig {
             .unwrap();
         rig.control
             .config_patch(ConfigPatchParams {
-                external_controller: Some(format!("127.0.0.1:{}", rig.port)),
-                secret: Some(SECRET.to_string()),
+                host: HostSettings {
+                    external_controller: Some(format!("127.0.0.1:{}", rig.port)),
+                    secret: Some(SECRET.to_string()),
+                    ..HostSettings::default()
+                },
                 ..ConfigPatchParams::default()
             })
             .await

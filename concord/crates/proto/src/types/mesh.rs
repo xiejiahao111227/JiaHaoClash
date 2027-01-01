@@ -23,18 +23,30 @@ pub enum MeshState {
     Failed,
 }
 
-/// Where an interactive login stands.
+/// What `mesh.login` signs in with.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum MeshLoginBy {
+    /// A link the user opens.
+    #[default]
+    Link,
+    /// The configured auth key, even one a logout set aside. A refusal ends the login: it is
+    /// not sent again, and no link takes its place.
+    AuthKey,
+}
+
+/// Where a login stands.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "state", rename_all = "camelCase")]
 pub enum MeshLogin {
     /// None is under way.
     #[default]
     Idle,
-    /// A link has been asked for and has not arrived.
+    /// Under way, with no link to open yet.
     Fetching,
     /// The link the user has to open.
     Ready { url: String },
-    /// Why there is no link. `mesh.login` asks again; nothing else does.
+    /// Why. A bad key, a refusal or a browser login ends one by `authKey`; all else is retried.
     Failed { error: String },
 }
 
@@ -44,12 +56,17 @@ pub enum MeshLogin {
 pub enum MeshPath {
     Direct,
     Relay,
-    Peer,
 }
 
 dto! {
     pub struct MeshParams {
         pub network: MeshNetwork,
+    }
+
+    pub struct MeshLoginParams {
+        pub network: MeshNetwork,
+        #[serde(default)]
+        pub by: MeshLoginBy,
     }
 
     pub struct MeshWatchParams {
@@ -97,14 +114,6 @@ dto! {
         pub peers: Vec<MeshPeer>,
     }
 
-    /// Acts on the node running when the call is served. Success means that node took the
-    /// choice, even if another replaced it before the reply; the replacement is not changed.
-    pub struct MeshExitNodeParams {
-        pub network: MeshNetwork,
-        /// A peer's address or name, `auto:any`, or empty for none.
-        pub exit_node: String,
-    }
-
     pub struct MeshPingParams {
         pub network: MeshNetwork,
         /// A peer's address in the network.
@@ -116,8 +125,7 @@ dto! {
     pub struct MeshPingResult {
         pub latency_us: u64,
         pub path: MeshPath,
-        /// The peer's endpoint for `direct`, the relay's region for `relay`, the peer relay's
-        /// endpoint (`ip:port:vni:<id>`) for `peer`.
+        /// The peer's endpoint for `direct`, the relay's region for `relay`.
         pub via: String,
     }
 }

@@ -1,4 +1,4 @@
-use concord_config::{Level, LoadOptions, Platform, Profile, load_str};
+use concord_config::{Capabilities, Level, LoadOptions, Platform, Profile, load_str};
 
 const NODES: &str = "\
 proxies:
@@ -9,7 +9,10 @@ proxies:
 /// Linux, where every key mihomo acts on anywhere is acted on.
 fn load(text: &str) -> Profile {
     let options = LoadOptions {
-        platform: Platform::Linux,
+        capabilities: Capabilities {
+            platform: Platform::Linux,
+            ..Capabilities::default()
+        },
         ..LoadOptions::default()
     };
     load_str(text, &options).unwrap()
@@ -33,22 +36,21 @@ fn assert_reported(text: &str, level: Level, code: &'static str, path: &str) {
 
 #[test]
 fn what_changes_where_traffic_goes_or_which_nodes_work_is_a_warning() {
-    let groups = format!(
-        "{NODES}proxy-groups:\n  - {{name: mixed, type: select, proxies: [a, ts]}}\n  \
-         - {{name: only, type: select, proxies: [ts]}}\n  \
-         - {{name: dflt, type: select, proxies: [a, ts], default-selected: ts}}\n"
+    let used = format!(
+        "{NODES}  - {{name: b, type: socks5, server: 127.0.0.1, port: 1, dialer-proxy: ts}}\n\
+         proxy-groups:\n  - {{name: g, type: select, proxies: [a, ts], default-selected: ts}}\n"
     );
-    for (code, path) in [
-        ("proxy_quarantined", "proxies.ts"),
-        ("group_members_dropped", "proxy-groups.mixed"),
-        ("group_refused", "proxy-groups.only"),
-        ("group_default_ignored", "proxy-groups.dflt"),
-    ] {
-        assert_reported(&groups, Level::Warning, code, path);
-    }
-    let chained = "proxies:\n  - {name: ts, type: zerotier}\n  \
-                   - {name: b, type: socks5, server: 127.0.0.1, port: 1, dialer-proxy: ts}\n";
-    assert_reported(chained, Level::Warning, "proxy_quarantined", "proxies.b");
+    let found = levels(&used);
+    let of_the_node = (
+        Level::Warning,
+        "proxy_unavailable",
+        "proxies.ts".to_string(),
+    );
+    assert_eq!(
+        found,
+        [of_the_node],
+        "one warning, and none for what names it"
+    );
     assert_reported(
         "proxy-providers:\n  sub:\n    type: inline\n    override:\n      override-expr: ['.udp = true']\n",
         Level::Warning,
@@ -271,6 +273,52 @@ fn an_entry_hosts_skips_and_a_default_listener_option_are_info() {
         Level::Info,
         "listener_option",
         "tuic-server.cwnd",
+    );
+}
+
+#[test]
+fn a_value_that_falls_back_to_a_default_is_info() {
+    let cubic = "unknown name; Cubic is used";
+    let node = "proxies: [{name: n, server: x, port: 1, congestion-controller: fast, type: ";
+    for keys in [
+        "tuic, uuid: u, password: p",
+        "trusttunnel, username: u, password: p",
+        "masque, private-key: k, public-key: k, ip: 10.0.0.2",
+    ] {
+        assert_said_at_info(&format!("{node}{keys}}}]\n"), "proxies[0]", cubic);
+    }
+    let listener = "listeners: [{name: n, port: 7000, certificate: c, private-key: k, type: ";
+    let user = "{username: u, password: p}";
+    for (keys, said) in [
+        (
+            "tuic, users: {9d0cb9d0-964f-4ef6-897d-6c6b3ccf9e68: p}, congestion-controller: fast"
+                .to_string(),
+            cubic,
+        ),
+        (
+            format!("trusttunnel, users: [{user}], congestion-controller: fast"),
+            cubic,
+        ),
+        (
+            format!("trusttunnel, users: [{user}], network: [tcp, sctp]"),
+            "unknown network type sctp",
+        ),
+        (
+            format!("trusttunnel, users: [{user}, {user}]"),
+            "is listed again",
+        ),
+    ] {
+        assert_said_at_info(&format!("{listener}{keys}}}]\n"), "listeners[0]", said);
+    }
+}
+
+fn assert_said_at_info(text: &str, path: &str, said: &str) {
+    let found = load(text).warnings();
+    assert!(
+        found
+            .iter()
+            .any(|w| w.level() == Level::Info && w.path() == path && w.message().contains(said)),
+        "{path} {said:?} not in {found:?}\n{text}"
     );
 }
 

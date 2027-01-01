@@ -1,6 +1,7 @@
 use std::io;
 
 use bytes::Bytes;
+use concord_common::varint::get_varint;
 use concord_quic::Fragment;
 use rand::RngExt;
 #[cfg(feature = "server")]
@@ -12,7 +13,6 @@ pub(crate) const FRAME_TCP_REQUEST: u64 = 0x401;
 pub(crate) const MAX_MESSAGE: u64 = 2048;
 pub(crate) const MAX_PADDING: u64 = 4096;
 pub(crate) const MAX_UDP: usize = 4096;
-pub(crate) const MAX_RESPONSE_HEAD: usize = 1 + 8 + MAX_MESSAGE as usize + 8 + MAX_PADDING as usize;
 
 const PADDING_CHARS: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
 
@@ -43,18 +43,6 @@ pub(crate) fn put_varint(out: &mut Vec<u8>, value: u64) {
         4 => out.extend_from_slice(&(value as u32 | 0x8000_0000).to_be_bytes()),
         _ => out.extend_from_slice(&(value | 0xc000_0000_0000_0000).to_be_bytes()),
     }
-}
-
-/// Reads one varint, or `None` when `input` ends inside it.
-pub(crate) fn get_varint(input: &[u8]) -> Option<(u64, usize)> {
-    let first = *input.first()?;
-    let len = 1usize << (first >> 6);
-    let bytes = input.get(..len)?;
-    let mut value = u64::from(first & 0x3f);
-    for byte in bytes.iter().skip(1) {
-        value = (value << 8) | u64::from(*byte);
-    }
-    Some((value, len))
 }
 
 pub(crate) fn tcp_request(addr: &str) -> Vec<u8> {

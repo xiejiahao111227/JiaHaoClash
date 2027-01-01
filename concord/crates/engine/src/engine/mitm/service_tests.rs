@@ -16,6 +16,37 @@ use tokio_util::task::TaskTracker;
 
 use super::*;
 
+impl MitmService {
+    pub(crate) fn pressure(&self) -> i32 {
+        i32::from(
+            self.active
+                .load()
+                .as_ref()
+                .map_or(0, |active| active.mitm.pressure_level()),
+        )
+    }
+
+    pub(crate) fn interceptor(
+        &self,
+    ) -> Option<Arc<dyn concord_common::intercept::ConnInterceptor>> {
+        self.active
+            .load_full()
+            .map(|active| active.mitm.interceptor())
+    }
+
+    pub(crate) fn resource_store(&self) -> Option<Arc<ResourceStore>> {
+        self.active.load_full().map(|active| active.store.clone())
+    }
+
+    pub(crate) fn gate(&self) -> Arc<tokio::sync::Mutex<()>> {
+        self.gate.clone()
+    }
+
+    pub(crate) fn current_mitm(&self) -> Option<Arc<Mitm>> {
+        self.active.load_full().map(|active| active.mitm.clone())
+    }
+}
+
 #[tokio::test]
 async fn aggregated_module_fetch_over_64_mib_emits_failed_keeps_old_file_and_cleans_temps() {
     const URL: &str = "https://example.test/mod.js";
@@ -78,13 +109,26 @@ async fn aggregated_module_fetch_over_64_mib_emits_failed_keeps_old_file_and_cle
         None,
     );
     let service = Arc::new(MitmService::new(table, fetcher.clone(), ordered));
-    let pressure =
-        crate::oom::PressureArbiter::new(service.clone(), tasks.clone(), Default::default());
-    service.set_running(true);
+    let pressure = Arc::new(crate::oom::PressureArbiter::new(
+        service.clone(),
+        tasks.clone(),
+        Default::default(),
+        false,
+    ));
     service
-        .start(&home, &tunnel, tasks.clone(), &pressure)
-        .await
-        .unwrap();
+        .start(
+            &home,
+            &tunnel,
+            tasks.clone(),
+            &pressure,
+            &Default::default(),
+            HostSettings {
+                running: true,
+                capture: false,
+                trusted_ca: None,
+            },
+        )
+        .await;
 
     let mut module = AppliedModule {
         spec: ModuleSpec {
@@ -116,11 +160,12 @@ async fn aggregated_module_fetch_over_64_mib_emits_failed_keeps_old_file_and_cle
             trust,
             Default::default(),
             tasks.clone(),
+            true,
         )
         .await
         .unwrap();
-    let post = service.commit_apply_locked(prepared, None);
-    service.finish_post_commit(post).await;
+    let post = prepared.commit(None);
+    post.finish().await;
 
     let wait_idle = || async {
         tracker.close();
@@ -136,7 +181,7 @@ async fn aggregated_module_fetch_over_64_mib_emits_failed_keeps_old_file_and_cle
     assert_eq!(std::fs::read(&stored_path).unwrap(), b"kept-module-script");
 
     fetcher.0.store(true, Ordering::SeqCst);
-    service.fetch_module(None).unwrap();
+    service.fetch_module(None, None).unwrap();
     wait_idle().await;
     assert_eq!(store.stored(URL).as_deref(), Some(stored_name.as_str()));
     assert_eq!(std::fs::read(&stored_path).unwrap(), b"kept-module-script");

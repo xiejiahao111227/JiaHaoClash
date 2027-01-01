@@ -188,6 +188,31 @@ async fn a_rule_left_in_concords_range_is_swept() {
 
 #[tokio::test]
 #[ignore = "needs root in a network namespace of its own; creates a TUN interface"]
+async fn rules_deleted_from_outside_come_back_until_the_stop() {
+    let (starting, exclusions) = start(&options());
+    let finished = starting.finished();
+    let runner = match starting.wait().await {
+        Ok(runner) => runner,
+        Err(StartError { detail, .. }) => panic!("{detail}"),
+    };
+    let held = left_over();
+    for family in ["-4", "-6"] {
+        while ip(&[family, "rule", "del", "table", "2022"]).0 {}
+    }
+    assert_ne!(left_over(), held);
+    let back = timeout(Duration::from_secs(5), async {
+        while left_over() != held {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    });
+    assert!(back.await.is_ok(), "{:?}", left_over());
+    runner.stop().await;
+    ended(finished).await;
+    closed_clean(&exclusions, "after rules came back");
+}
+
+#[tokio::test]
+#[ignore = "needs root in a network namespace of its own; creates a TUN interface"]
 async fn without_auto_route_a_stale_copy_of_the_rule_is_replaced_and_others_stay() {
     let without = TunOptions {
         auto_route: false,
@@ -311,4 +336,23 @@ async fn a_conflicting_route_in_the_private_table_fails_start_and_stays_intact()
     ]);
     assert!(ok);
     closed_clean(&exclusions, "after route conflict rollback");
+}
+
+#[tokio::test]
+#[ignore = "needs root in a network namespace of its own; creates a TUN interface"]
+async fn an_idle_device_deleted_from_outside_ends_the_stack() {
+    let (starting, exclusions) = start(&options());
+    let finished = starting.finished();
+    let runner = starting.wait().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!runner.is_finished());
+    assert!(ip(&["link", "del", NAME]).0);
+    let mut exit = runner.stack_exit();
+    timeout(Duration::from_secs(5), exit.wait())
+        .await
+        .expect("the stack still waits on a device that is gone");
+    assert!(runner.is_finished());
+    runner.stop().await;
+    ended(finished).await;
+    closed_clean(&exclusions, "deleted from outside");
 }

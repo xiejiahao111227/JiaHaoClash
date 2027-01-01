@@ -1,14 +1,10 @@
-//! `xtask dist --target <triple> --out <dir>`: a release core for `<triple>` with the Tailscale
-//! library it pins, and with `--easytier` the EasyTier library too, all put in `<dir>` with
-//! `dist.json` naming them and what they were built from. A host takes the manifest only from a run that succeeded: once the old one is removed,
-//! a run that fails before the new one is renamed into place leaves none.
+//! `xtask dist`: a release core for a target, with the `dist.json` a host reads. A run that fails leaves no `dist.json`.
 
-mod easytier;
 mod environment;
 mod inputs;
 
 use std::collections::BTreeSet;
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -18,14 +14,13 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 const MANIFEST: &str = "dist.json";
-const USAGE: &str = "usage: xtask dist --target <triple> --out <dir> [--easytier] \
+const USAGE: &str = "usage: xtask dist --target <triple> --out <dir> \
      [--macos-info-plist <file>] [--remap <dir>=<name>]...";
 
 #[derive(Debug)]
 struct Options {
     target: String,
     out: PathBuf,
-    easytier: bool,
     plist: Option<PathBuf>,
     remaps: Vec<(PathBuf, String)>,
 }
@@ -33,10 +28,6 @@ struct Options {
 #[derive(Debug)]
 struct Built {
     core: PathBuf,
-    library: PathBuf,
-    /// The hash the core was built to demand of the library.
-    pin: Option<String>,
-    easytier: Option<easytier::Plugin>,
     version: String,
     inputs: inputs::Inputs,
 }
@@ -63,13 +54,8 @@ fn parse(args: Vec<String>) -> Result<Options, String> {
     let absolute =
         |path: String| std::path::absolute(&path).map_err(|err| format!("{path}: {err}"));
     let (mut target, mut out, mut plist, mut remaps) = (None, None, None, Vec::new());
-    let mut easytier = false;
     let mut args = args.into_iter();
     while let Some(flag) = args.next() {
-        if flag == "--easytier" {
-            easytier = true;
-            continue;
-        }
         let value = args.next().ok_or(USAGE)?;
         match flag.as_str() {
             "--target" => target = Some(value),
@@ -92,31 +78,17 @@ fn parse(args: Vec<String>) -> Result<Options, String> {
     Ok(Options {
         target: target.ok_or(USAGE)?,
         out: out.ok_or(USAGE)?,
-        easytier,
         plist,
         remaps,
     })
 }
 
-fn android(target: &str) -> bool {
-    target.contains("-android")
-}
-
 fn build(workspace: &Path, options: &Options) -> Result<Built, String> {
+    let package = package(&options.target)?;
     let deployment =
         environment::deployment_target(&options.target, |name| std::env::var(name).ok());
     let deployment = deployment.as_deref();
-    let mut metadata = metadata(workspace, &options.target, deployment)?;
-    let plugin_workspace = options
-        .easytier
-        .then(|| workspace.join(easytier::DIRECTORY));
-    if let Some(plugin_workspace) = &plugin_workspace {
-        let plugin_metadata = self::metadata(plugin_workspace, &options.target, deployment)?;
-        metadata.build_dirs.extend(plugin_metadata.build_dirs);
-        metadata
-            .local_manifests
-            .extend(plugin_metadata.local_manifests);
-    }
+    let metadata = metadata(workspace, &options.target, deployment)?;
     let request = environment::Request {
         workspace,
         target: &options.target,
@@ -127,29 +99,8 @@ fn build(workspace: &Path, options: &Options) -> Result<Built, String> {
     let toolchain = environment::Toolchain::of(workspace, deployment)?;
     let changes = environment::release(&request, &toolchain, |name| std::env::var(name).ok())?;
 
-    let package = if android(&options.target) {
-        "android"
-    } else {
-        "desktop"
-    };
     let sdk = macos_sdk(&options.target)?;
-    let (plugin, plugin_listed) = match &plugin_workspace {
-        Some(directory) => {
-            let (plugin, listed) = easytier::build(
-                directory,
-                &options.target,
-                &changes,
-                deployment,
-                sdk.as_deref(),
-            )?;
-            (Some(plugin), listed)
-        }
-        None => (None, Vec::new()),
-    };
     let mut cargo = build_command(workspace, &options.target, package, &changes, deployment);
-    // Empty where the target pins nothing, which also overrides a pin the caller set.
-    let plugin_pin = plugin.as_ref().and_then(|plugin| plugin.pin.as_deref());
-    cargo.env(easytier::PIN, plugin_pin.unwrap_or_default());
     if let Some(sdk) = sdk {
         cargo.env("SDKROOT", sdk);
     }
@@ -166,7 +117,7 @@ fn build(workspace: &Path, options: &Options) -> Result<Built, String> {
 
     // A binary's dep-info names every local source and every path a build script watches.
     let this = std::env::current_exe().map_err(|err| format!("xtask's own path: {err}"))?;
-    let mut listed = plugin_listed;
+    let mut listed = Vec::new();
     for artifact in [&artifacts.core, &this] {
         let path = artifact.with_extension("d");
         let text = fs::read_to_string(&path).map_err(|err| format!("{}: {err}", path.display()))?;
@@ -177,12 +128,25 @@ fn build(workspace: &Path, options: &Options) -> Result<Built, String> {
         .map_err(|err| format!("collecting inputs: {err}"))?;
     Ok(Built {
         core: artifacts.core,
-        library: artifacts.library,
-        pin: artifacts.pin,
-        easytier: plugin,
         version: artifacts.version,
         inputs,
     })
+}
+
+/// The package under `bins` a host of `target` takes.
+fn package(target: &str) -> Result<&'static str, String> {
+    const DESKTOP: [&str; 4] = ["-apple-darwin", "-pc-windows-", "-linux-gnu", "-linux-musl"];
+    if target.contains("-linux-android") {
+        Ok("android")
+    } else if target.ends_with("-linux-ohos") {
+        Ok("ohos")
+    } else if target.ends_with("-apple-ios") || target.ends_with("-apple-ios-sim") {
+        Ok("ios")
+    } else if DESKTOP.iter().any(|system| target.contains(system)) {
+        Ok("desktop")
+    } else {
+        Err(format!("no core is released for {target}"))
+    }
 }
 
 fn build_command(
@@ -225,60 +189,47 @@ fn macos_sdk(target: &str) -> Result<Option<OsString>, String> {
 #[derive(Debug)]
 struct Artifacts {
     core: PathBuf,
-    library: PathBuf,
-    pin: Option<String>,
     version: String,
 }
 
 fn artifacts(messages: &str, manifest: &Path) -> Result<Artifacts, String> {
-    let (mut core, mut library) = (None, None);
+    let (mut core, mut version) = (None, None);
     for line in messages.lines() {
         let Ok(message) = serde_json::from_str::<Value>(line) else {
             continue;
         };
         let text = |value: &Value| value.as_str().unwrap_or_default().to_string();
         let id = text(&message["package_id"]);
+        let value = |name: &str| {
+            let pairs = message["env"].as_array()?;
+            let found = pairs.iter().find(|pair| pair[0] == name)?;
+            found[1].as_str().map(str::to_string)
+        };
         match message["reason"].as_str() {
             Some("compiler-artifact")
-                if message["target"]["name"] == "concord"
-                    && Path::new(&text(&message["manifest_path"])) == manifest =>
+                if Path::new(&text(&message["manifest_path"])) == manifest =>
             {
-                // The Android package is also an rlib; the host loads the shared object.
+                // The Android package is also an rlib; the host takes the shared object.
                 let path = message["executable"].as_str().or_else(|| {
                     let files = message["filenames"].as_array()?;
                     files
                         .iter()
                         .filter_map(Value::as_str)
-                        .find(|file| file.ends_with(".so"))
+                        .find(|file| file.ends_with(".so") || file.ends_with(".a"))
                 });
                 if let Some(path) = path {
-                    let version = id.rsplit(['#', '@']).next().unwrap_or_default();
-                    core = Some((PathBuf::from(path), version.to_string()));
+                    core = Some(PathBuf::from(path));
                 }
             }
-            Some("build-script-executed") if id.contains("#concord-tsnet@") => {
-                let value = |name: &str| {
-                    let pairs = message["env"].as_array()?;
-                    let found = pairs.iter().find(|pair| pair[0] == name)?;
-                    found[1].as_str().map(str::to_string)
-                };
-                if let Some(file) = value("CONCORD_TSNET_LIBRARY") {
-                    let path = Path::new(&text(&message["out_dir"])).join(file);
-                    library = Some((path, value("CONCORD_TSNET_SHA256")));
-                }
+            Some("build-script-executed") if id.contains("#concord-common@") => {
+                version = value("CONCORD_VERSION");
             }
             _ => {}
         }
     }
-    let (core, version) = core.ok_or("cargo reported no core")?;
-    let (library, pin) = library.ok_or("cargo reported no Tailscale library")?;
-    let pin = pin.ok_or("the Tailscale build script reported no pin")?;
-    Ok(Artifacts {
-        core,
-        library,
-        pin: Some(pin).filter(|pin| !pin.is_empty()),
-        version,
-    })
+    let core = core.ok_or("cargo reported no core")?;
+    let version = version.ok_or("the build script of concord-common reported no version")?;
+    Ok(Artifacts { core, version })
 }
 
 /// What dep-info lists, with what cargo reads besides: its configuration and the manifests of
@@ -362,68 +313,26 @@ fn publish(options: &Options, built: &Built) -> Result<(), String> {
     let staging = out.join(".staging");
     absent(fs::remove_dir_all(&staging)).map_err(at(&staging))?;
     fs::create_dir_all(&staging).map_err(at(&staging))?;
-    let stage = |source: &Path| {
-        let name = source.file_name().ok_or("an artifact without a name")?;
-        let staged = staging.join(name);
-        fs::copy(source, &staged).map_err(at(source))?;
-        let bytes = fs::read(&staged).map_err(at(&staged))?;
-        let hash: String = Sha256::digest(&bytes)
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
-        Ok::<_, String>((name.to_os_string(), bytes, hash))
-    };
-    let core = stage(&built.core)?;
-    let library = stage(&built.library)?;
-    let plugin = match &built.easytier {
-        Some(plugin) => Some((stage(&plugin.library)?, plugin.pin.as_deref())),
-        None => None,
-    };
-    let android = android(&options.target);
-    check_pin(
-        android,
-        "Tailscale",
-        built.pin.as_deref(),
-        &library.2,
-        &core.1,
-    )?;
-    if let Some((plugin, pin)) = &plugin {
-        check_pin(android, "EasyTier", *pin, &plugin.2, &core.1)?;
-    }
-    let staged_plugin = plugin.as_ref().map(|(plugin, _)| plugin);
-    for (name, bytes, _) in [&core, &library].into_iter().chain(staged_plugin) {
-        let destination = out.join(name);
-        let staged = staging.join(name);
-        // An unchanged file keeps its modification time, so the host sees nothing new.
-        if published(&destination, &staged, bytes) {
-            continue;
-        }
+    let name = built.core.file_name().ok_or("an artifact without a name")?;
+    let staged = staging.join(name);
+    fs::copy(&built.core, &staged).map_err(at(&built.core))?;
+    let bytes = fs::read(&staged).map_err(at(&staged))?;
+    let hash = hex::encode(Sha256::digest(&bytes));
+    let destination = out.join(name);
+    if !published(&destination, &staged, &bytes) {
         fs::rename(&staged, &destination).map_err(at(&destination))?;
     }
 
-    let name = |name: &OsStr| name.to_string_lossy().into_owned();
-    let mut content = json!({
+    let content = json!({
         "schema": 1,
         "target": options.target,
         "version": built.version,
-        "core": { "file": name(&core.0), "sha256": core.2 },
-        "tsnet": {
-            "file": name(&library.0),
-            "sha256": library.2,
-            "pinned": built.pin.is_some(),
-        },
+        "core": { "file": name.to_string_lossy(), "sha256": hash },
         "inputs": {
             "files": listed(&built.inputs.files)?,
             "directories": listed(&built.inputs.directories)?,
         },
     });
-    if let Some((plugin, pin)) = &plugin {
-        content["easytier"] = json!({
-            "file": name(&plugin.0),
-            "sha256": plugin.2,
-            "pinned": pin.is_some(),
-        });
-    }
     let partial = staging.join(MANIFEST);
     fs::write(&partial, format!("{content:#}\n")).map_err(at(&partial))?;
     fs::rename(&partial, &manifest).map_err(at(&manifest))?;
@@ -431,28 +340,6 @@ fn publish(options: &Options, built: &Built) -> Result<(), String> {
     let _ = fs::remove_dir_all(&staging);
     println!("{}", manifest.display());
     Ok(())
-}
-
-/// The pin is what the core demands of the file at run time, so it is looked for in the core's
-/// bytes and not taken from what the build was told.
-fn check_pin(
-    android: bool,
-    library: &str,
-    pin: Option<&str>,
-    hash: &str,
-    core: &[u8],
-) -> Result<(), String> {
-    match (android, pin) {
-        (true, Some(_)) => Err("an Android build pins no library".to_string()),
-        (false, None) => Err(format!("the core does not pin the {library} library")),
-        (false, Some(pin)) if pin != hash => Err(format!(
-            "the core pins {pin}, not the {library} library's {hash}"
-        )),
-        (false, Some(pin)) if !core.windows(pin.len()).any(|found| found == pin.as_bytes()) => {
-            Err(format!("the core does not hold the {library} pin {pin}"))
-        }
-        _ => Ok(()),
-    }
 }
 
 /// What is there already is the staged file: a regular file, not a link to one, with its bytes

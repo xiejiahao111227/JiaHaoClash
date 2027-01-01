@@ -49,7 +49,7 @@ const GEOX_INERT: &[&str] = &["geoip"];
 
 /// How mihomo's stacks run: which stack, gVisor's goroutines per channel, the most it hands the
 /// kernel in one GSO write, and which darwin syscalls move packets. Concord has one stack of its
-/// own.
+/// own, so a value is only checked.
 const TUN_INERT: &[&str] = &[
     "stack",
     "gso-max-size",
@@ -226,6 +226,7 @@ pub const DNS_T0: &[&str] = &[
     "fake-ip-filter",
     "fake-ip-filter-mode",
     "fake-ip-ttl",
+    "fake-ip-disable-mapping",
     "ipv6",
 ];
 
@@ -416,6 +417,7 @@ pub fn dns_defaults() -> Map {
         "fake-ip-filter": ["dns.msftncsi.com", "www.msftncsi.com", "www.msftconnecttest.com"],
         "fake-ip-filter-mode": "blacklist",
         "fake-ip-ttl": 1,
+        "fake-ip-disable-mapping": false,
         "default-nameserver": ["114.114.114.114", "223.5.5.5", "8.8.8.8", "1.0.0.1"],
         "cache-algorithm": "",
         "cache-max-size": 0,
@@ -510,7 +512,7 @@ pub(crate) const FIELD_SECTIONS: [(&str, IsField); 3] = [
 ];
 
 /// The keys a derived `Deserialize` struct reads, aliases included, as serde lists them.
-fn struct_fields<T: serde::de::DeserializeOwned>() -> &'static [&'static str] {
+pub(crate) fn struct_fields<T: serde::de::DeserializeOwned>() -> &'static [&'static str] {
     use serde::de::{Error, Visitor, value};
     struct Fields<'a>(&'a mut &'static [&'static str]);
     impl<'de> serde::Deserializer<'de> for Fields<'_> {
@@ -576,7 +578,8 @@ pub fn mesh_tailscale_defaults() -> Map {
     }))
 }
 
-pub(crate) fn default_at<'a>(mut path: impl Iterator<Item = &'a str>) -> Option<Value> {
+/// The default of the key at `path`, a path of keys from the top.
+pub fn default_at<'a>(mut path: impl Iterator<Item = &'a str>) -> Option<Value> {
     let value = match path.next()? {
         "dns" => dns_defaults(),
         "tun" => tun_defaults(),

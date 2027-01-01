@@ -3,15 +3,18 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use concord_common::Refresh;
-use concord_common::budget::{DEFAULT_RESOURCE_LIMIT, read_chunks_bounded};
-use concord_common::stream_buffer::COPY_BUFFER_SIZE;
-use concord_download::{FetchHead, Spilled};
+use concord_common::budget::DEFAULT_RESOURCE_LIMIT;
+use concord_config::provider::HttpSource;
+use concord_download::{
+    FetchError, FetchHead, FetchRequest, Fetcher, Spilled, digest_open_stream, download_spilled,
+};
 use concord_platform::{HomeDir, ReplaceError};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 
 const ETAG_DIR: &str = "etag-cache";
+
+pub const PROVIDER_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Held while one source's body is read, written or published. It holds the digest of the body
 /// last published, which only the holder changes.
@@ -22,22 +25,46 @@ pub type CacheGuard = tokio::sync::OwnedMutexGuard<Option<[u8; 32]>>;
 /// A body to publish and, unless it was read from the source's own file, where it is cached.
 pub enum Payload {
     Read(Vec<u8>),
-    Downloaded(Spilled, PathBuf, Option<[u8; 32]>),
+    Downloaded(Box<Downloaded>),
     SideLoad(Vec<u8>, PathBuf),
+}
+
+pub struct Downloaded {
+    body: Spilled,
+    etag: Option<String>,
+    held: Option<[u8; 32]>,
+    asked: Revalidation,
+}
+
+impl Downloaded {
+    /// An ETag's record counts only while the file holds the body it names, so both are written
+    /// in one go, which a cancelled caller cannot split.
+    fn write(&self, home: &HomeDir) -> Result<(), ReplaceError> {
+        let (sha256, path) = (self.body.sha256(), &self.asked.path);
+        let written = if self.held == Some(sha256) && home.touch(path).is_ok() {
+            Ok(())
+        } else {
+            self.body.replace(home, path)
+        };
+        if !matches!(written, Err(ReplaceError::Kept(_))) {
+            self.asked.remember(home, sha256, self.etag.as_deref());
+        }
+        written
+    }
 }
 
 impl Payload {
     /// What tells bodies apart, so collision resistant: an equal one is not parsed again.
     pub fn sha256(&self) -> [u8; 32] {
         match self {
-            Payload::Downloaded(spilled, ..) => spilled.sha256(),
+            Payload::Downloaded(download) => download.body.sha256(),
             Payload::Read(bytes) | Payload::SideLoad(bytes, _) => Sha256::digest(bytes).into(),
         }
     }
 
     pub fn with_bytes<R>(&self, limit: u64, parse: impl FnOnce(&[u8]) -> R) -> io::Result<R> {
         match self {
-            Payload::Downloaded(spilled, ..) => Ok(parse(&spilled.bytes_bounded(limit)?)),
+            Payload::Downloaded(download) => Ok(parse(&download.body.bytes_bounded(limit)?)),
             Payload::Read(bytes) | Payload::SideLoad(bytes, _) => Ok(parse(bytes)),
         }
     }
@@ -57,12 +84,7 @@ pub async fn commit_cache(
     let home = home.clone();
     let (gate, written) = with_cache_gate(gate, move || match &*payload {
         Payload::Read(_) => Ok(()),
-        Payload::Downloaded(spilled, dest, held) => {
-            if *held == Some(spilled.sha256()) && home.touch(dest).is_ok() {
-                return Ok(());
-            }
-            spilled.replace(&home, dest)
-        }
+        Payload::Downloaded(download) => download.write(&home),
         Payload::SideLoad(bytes, dest) => home.replace_atomic(dest, bytes),
     })
     .await
@@ -71,18 +93,14 @@ pub async fn commit_cache(
             "cache commit task failed (disk state unknown): {err}"
         ))
     })?;
-    match written {
-        Ok(()) => {}
-        Err(ReplaceError::Unsynced(err)) => {
-            tracing::warn!("[Provider] {provider} cache replaced but directory sync failed: {err}")
-        }
-        Err(ReplaceError::Kept(err)) => return Err(err),
-    }
+    ReplaceError::settled(written, |err| {
+        tracing::warn!("[Provider] {provider} cache replaced but directory sync failed: {err}");
+    })?;
     Ok(gate)
 }
 
 /// Keeps the gate in the blocking task until its I/O completes, including on cancellation.
-pub async fn with_cache_gate<T: Send + 'static>(
+pub(crate) async fn with_cache_gate<T: Send + 'static>(
     gate: CacheGuard,
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Result<(CacheGuard, T), tokio::task::JoinError> {
@@ -111,12 +129,8 @@ pub fn warn_unusable_cache(provider: &str, path: &Path, err: &dyn std::error::Er
 }
 
 fn file_digest(home: &HomeDir, path: &Path, limit: u64) -> Option<[u8; 32]> {
-    let digest = home.open_read(path).and_then(|file| {
-        let mut sha256 = Sha256::new();
-        read_chunks_bounded(file, limit, COPY_BUFFER_SIZE, |chunk| sha256.update(chunk))?;
-        Ok(sha256.finalize().into())
-    });
-    digest
+    home.open_read(path)
+        .and_then(|file| digest_open_stream(file, limit))
         .inspect_err(|err| {
             if err.kind() != io::ErrorKind::NotFound {
                 tracing::debug!("[Provider] {} not compared: {err}", path.display());
@@ -128,6 +142,26 @@ fn file_digest(home: &HomeDir, path: &Path, limit: u64) -> Option<[u8; 32]> {
 pub enum Response {
     NotModified,
     Body { body: Spilled, etag: Option<String> },
+}
+
+pub fn ask_unless(etag: &str, headers: &mut Vec<(String, String)>) {
+    headers.retain(|(name, _)| !name.eq_ignore_ascii_case("if-none-match"));
+    headers.push(("If-None-Match".to_string(), etag.to_string()));
+}
+
+/// `Err` carries a status that is neither a body nor the 304 a `conditional` download asked for.
+pub fn read_response(conditional: bool, head: &FetchHead, body: Spilled) -> Result<Response, u16> {
+    if conditional && head.status == 304 {
+        return Ok(Response::NotModified);
+    }
+    if !head.is_success() {
+        return Err(head.status);
+    }
+    let etag = head.header("etag").filter(|etag| !etag.is_empty());
+    Ok(Response::Body {
+        body,
+        etag: etag.map(str::to_string),
+    })
 }
 
 /// mihomo's `HTTPVehicle.Read` asks with `If-None-Match` only while the body its ETag was given for
@@ -147,7 +181,7 @@ impl Revalidation {
         Revalidation {
             path: path.to_path_buf(),
             limit,
-            record: etag_support.then(|| Path::new(ETAG_DIR).join(hex(&digest))),
+            record: etag_support.then(|| Path::new(ETAG_DIR).join(hex::encode(digest))),
             sent: None,
         }
     }
@@ -167,41 +201,46 @@ impl Revalidation {
         let read = tokio::task::spawn_blocking(move || {
             let (sha256, etag) = recorded(&home, &record)?;
             let held = file_digest(&home, &path, limit)?;
-            (hex(&held) == sha256).then_some((etag, held))
+            (hex::encode(held) == sha256).then_some((etag, held))
         });
         this.sent = read.await.ok().flatten();
         this
     }
 
-    fn without_condition(&self) -> Revalidation {
+    pub(crate) fn without_condition(&self) -> Revalidation {
         Revalidation {
             sent: None,
             ..self.clone()
         }
     }
 
-    pub fn condition(&self, headers: &mut Vec<(String, String)>) {
+    pub async fn download(
+        &self,
+        fetcher: &dyn Fetcher,
+        source: &HttpSource,
+        home: &HomeDir,
+    ) -> Result<(FetchHead, Result<Response, u16>), FetchError> {
+        let mut headers = source
+            .header
+            .iter()
+            .flat_map(|(name, values)| values.iter().map(|value| (name.clone(), value.clone())))
+            .collect();
         if let Some((etag, _)) = &self.sent {
-            headers.retain(|(name, _)| !name.eq_ignore_ascii_case("if-none-match"));
-            headers.push(("If-None-Match".to_string(), etag.clone()));
+            ask_unless(etag, &mut headers);
         }
+        let request = FetchRequest {
+            url: source.url.clone(),
+            headers,
+            via_proxy: Some(source.proxy.clone()).filter(|proxy| !proxy.is_empty()),
+            limit: self.limit,
+            timeout: PROVIDER_TIMEOUT,
+        };
+        let (head, body) = download_spilled(fetcher, request, home, home.root()).await?;
+        let response = read_response(self.sent.is_some(), &head, body);
+        Ok((head, response))
     }
 
-    /// `Err` carries a status that is neither a body nor the 304 this download asked for.
-    pub fn answer(&self, head: &FetchHead, body: Spilled) -> Result<Response, u16> {
-        if self.sent.is_some() && head.status == 304 {
-            return Ok(Response::NotModified);
-        }
-        if !head.is_success() {
-            return Err(head.status);
-        }
-        Ok(Response::Body {
-            body,
-            etag: head.header("etag").map(str::to_string),
-        })
-    }
-
-    async fn held(&self, home: &Arc<HomeDir>) -> Option<[u8; 32]> {
+    pub(crate) async fn held(&self, home: &Arc<HomeDir>) -> Option<[u8; 32]> {
         let (home, path, limit) = (home.clone(), self.path.clone(), self.limit);
         tokio::task::spawn_blocking(move || file_digest(&home, &path, limit))
             .await
@@ -209,47 +248,7 @@ impl Revalidation {
             .flatten()
     }
 
-    /// mihomo's `Fetcher.Update` over an `HTTPVehicle`. The file is read again before the gate is
-    /// taken, and a 304 it no longer backs is followed by a download of the whole body.
-    pub async fn run<E, Fetched, Loaded>(
-        mut self,
-        gate: &Arc<CacheGate>,
-        home: &Arc<HomeDir>,
-        download: impl Fn(Revalidation) -> Fetched,
-        load: impl FnOnce(CacheGuard, Payload) -> Loaded,
-        kept: impl FnOnce(),
-        io_error: impl Fn(io::Error) -> E,
-    ) -> Result<Refresh, E>
-    where
-        Fetched: Future<Output = Result<Response, E>>,
-        Loaded: Future<Output = Result<Refresh, E>>,
-    {
-        loop {
-            match download(self.clone()).await? {
-                Response::Body { body, etag } => {
-                    let held = self.held(home).await;
-                    let payload = Payload::Downloaded(body, self.path.clone(), held);
-                    let digest = payload.sha256();
-                    let refresh = load(gate.clone().lock_owned().await, payload).await?;
-                    self.remember(home, digest, etag).await;
-                    return Ok(refresh);
-                }
-                Response::NotModified => {
-                    if let Some(_gate) = self.keep(gate, home).await.map_err(&io_error)? {
-                        kept();
-                        return Ok(Refresh::Unchanged);
-                    }
-                    tracing::debug!(
-                        "[Provider] {} not modified, but the file is not what was published",
-                        self.path.display()
-                    );
-                    self = self.without_condition();
-                }
-            }
-        }
-    }
-
-    async fn keep(
+    pub(crate) async fn keep(
         &self,
         gate: &Arc<CacheGate>,
         home: &Arc<HomeDir>,
@@ -271,26 +270,30 @@ impl Revalidation {
         Ok(touched.is_ok().then_some(gate))
     }
 
-    /// Keeps the ETag a loaded body came with, after it is published and outside the gate: a
-    /// record counts only while the file holds the body it names.
-    pub async fn remember(&self, home: &Arc<HomeDir>, sha256: [u8; 32], etag: Option<String>) {
-        let Some(record) = self.record.clone() else {
+    pub fn payload(self, body: Spilled, etag: Option<String>, held: Option<[u8; 32]>) -> Payload {
+        Payload::Downloaded(Box::new(Downloaded {
+            body,
+            etag,
+            held,
+            asked: self,
+        }))
+    }
+
+    fn remember(&self, home: &HomeDir, sha256: [u8; 32], etag: Option<&str>) {
+        let Some(record) = &self.record else {
             return;
         };
-        let home = home.clone();
-        let kept =
-            tokio::task::spawn_blocking(move || match etag.filter(|etag| !etag.is_empty()) {
-                Some(etag) => {
-                    let text = json!({ "sha256": hex(&sha256), "etag": etag }).to_string();
-                    home.write_private(&record, text.as_bytes())
-                }
-                None => match home.remove_file(&record) {
-                    Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
-                    removed => removed,
-                },
-            })
-            .await;
-        if let Ok(Err(err)) = kept {
+        let kept = match etag {
+            Some(etag) => {
+                let text = json!({ "sha256": hex::encode(sha256), "etag": etag }).to_string();
+                home.write_private(record, text.as_bytes())
+            }
+            None => match home.remove_file(record) {
+                Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+                removed => removed,
+            },
+        };
+        if let Err(err) = kept {
             tracing::debug!("[Provider] ETag not kept: {err}");
         }
     }
@@ -301,10 +304,6 @@ fn recorded(home: &HomeDir, record: &Path) -> Option<(String, String)> {
     let value: Value = serde_json::from_slice(&bytes).ok()?;
     let field = |name| Some(value.get(name)?.as_str()?.to_string());
     Some((field("sha256")?, field("etag")?)).filter(|(_, etag)| !etag.is_empty())
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// A source's path under the home directory, refused in the core's own ETag records.

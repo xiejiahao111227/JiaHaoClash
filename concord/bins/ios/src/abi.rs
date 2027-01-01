@@ -7,7 +7,7 @@ use concord_engine::HostProfile;
 use crate::core::{Core, DEFAULT_WORKERS};
 use crate::log;
 
-/// What the extension may choose for its core. A zero field keeps the core's own value.
+/// What the host may choose for its core. A zero field keeps the core's own value.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ConcordIosOptions {
@@ -60,7 +60,7 @@ pub unsafe extern "C" fn concord_start(options: *const ConcordIosOptions) -> i32
     if CORE.start(log, build) { 0 } else { -1 }
 }
 
-/// The system's memory pressure as `core.setPressure` takes it: 0 none, 2 warning, 3 critical.
+/// The system's memory pressure as `core.setPressure` takes it: 0 none, 1 warning, 2 and up critical.
 /// Does nothing before the core runs.
 #[unsafe(no_mangle)]
 pub extern "C" fn concord_memory_pressure(level: i32) {
@@ -98,7 +98,7 @@ mod tests {
         let (host, workers) = ConcordIosOptions {
             worker_threads: 3,
             memory_limit: 30 << 20,
-            memory_safety_margin: 0,
+            ..Default::default()
         }
         .resolve();
         assert_eq!(workers.get(), 3);

@@ -2,11 +2,11 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use concord_api::{Control, ControlService, DelayTarget, Delivery, Origin, Reload};
+use concord_api::{Control, ControlService, DelayTarget, Origin, Reload};
 use concord_common::Tasks;
 use concord_proto::types::{
-    ConnectionCloseParams, DelayRunEvent, DnsQueryParams, Empty, ProviderKind, ProxySelectParams,
-    ProxyStatesParams,
+    ConnectionCloseParams, DnsQueryParams, Empty, ProviderKind, ProxyGroupsParams,
+    ProxySelectParams, ProxyStatesParams,
 };
 use concord_proto::{ApiError, ErrorData, MAX_MESSAGE};
 use futures_util::StreamExt;
@@ -104,7 +104,11 @@ impl Routes {
     }
 
     async fn catalog(&self) -> Option<Catalog> {
-        let groups = self.control.proxy_groups(Empty {}).await.ok()?;
+        let groups = self
+            .control
+            .proxy_groups(ProxyGroupsParams::default())
+            .await
+            .ok()?;
         let states = self
             .control
             .proxy_states(ProxyStatesParams::default())
@@ -290,21 +294,13 @@ impl Routes {
             _ => return error(StatusCode::GATEWAY_TIMEOUT, ALL_TIMED_OUT),
         };
         let url = query(request.uri(), "url");
-        let mut events = self.control.delay_run_of(
-            targets,
-            url,
-            expected,
-            timeout,
-            Some(GROUP_DELAY_CONCURRENCY),
-        );
+        let mut results =
+            self.control
+                .delay_run_of(targets, url, expected, timeout, GROUP_DELAY_CONCURRENCY);
         let mut delays: HashMap<String, i32> = HashMap::new();
-        while let Some(Delivery::Event { data, .. }) = events.next().await {
-            match data {
-                DelayRunEvent::Result { name, value, .. } if value > 0 => {
-                    delays.insert(name, value);
-                }
-                DelayRunEvent::Result { .. } => {}
-                DelayRunEvent::Done => break,
+        while let Some((name, delay)) = results.next().await {
+            if delay > 0 {
+                delays.insert(name, delay);
             }
         }
         if delays.is_empty() {
@@ -486,7 +482,7 @@ impl Routes {
         match self.control.dns_query(params).await {
             Ok(result) => json(&shapes::dns(&result)),
             Err(err) if matches!(err.data, ErrorData::InvalidParams { .. }) => {
-                error(StatusCode::BAD_REQUEST, "invalid query type")
+                error(StatusCode::BAD_REQUEST, &err.message)
             }
             Err(err) => error(StatusCode::INTERNAL_SERVER_ERROR, &err.message),
         }
@@ -568,7 +564,8 @@ impl Routes {
     /// for, not refused.
     async fn update_geo(&self) -> Response<Body> {
         let mut pending = Vec::new();
-        for (index, kind) in GEO_KINDS.into_iter().enumerate() {
+        let kinds = Control::geo_kinds();
+        for (index, kind) in kinds.into_iter().enumerate() {
             match self.control.geo_update_outcome(kind) {
                 Ok(outcome) => pending.push((kind, outcome)),
                 Err(err) => {
@@ -577,7 +574,7 @@ impl Routes {
                         let started: Vec<_> = pending.iter().map(|(kind, _)| *kind).collect();
                         message.push_str(&format!("; {} still updating", started.join(", ")));
                     }
-                    let skipped = &GEO_KINDS[index + 1..];
+                    let skipped = &kinds[index + 1..];
                     if !skipped.is_empty() {
                         message.push_str(&format!("; {} not started", skipped.join(", ")));
                     }
@@ -598,10 +595,9 @@ impl Routes {
     }
 }
 
-const GEO_KINDS: [&str; 3] = ["MMDB", "ASN", "GEOSITE"];
 /// `groupbase.go:259`.
 const ALL_TIMED_OUT: &str = "get delay: all proxies timeout";
-const GROUP_DELAY_CONCURRENCY: u32 = 10;
+const GROUP_DELAY_CONCURRENCY: usize = 10;
 
 fn method_not_allowed() -> Response<Body> {
     empty(StatusCode::METHOD_NOT_ALLOWED)

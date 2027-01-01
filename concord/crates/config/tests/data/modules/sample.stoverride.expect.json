@@ -6,10 +6,7 @@
     "author": "Sample Author",
     "icon": "https://cdn.example.com/icon.png",
     "homepage": "https://example.com/sample",
-    "category": "Samples",
-    "system": null,
-    "requirement": null,
-    "argumentsDesc": null
+    "category": "Samples"
   },
   "off": null,
   "arguments": [],
@@ -123,7 +120,7 @@
       "detail": "unknown action response"
     },
     {
-      "line": 30,
+      "line": 29,
       "reason": "setting",
       "detail": "http.map-local"
     }

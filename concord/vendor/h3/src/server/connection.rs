@@ -7,6 +7,7 @@ use std::{
     future::poll_fn,
     option::Option,
     result::Result,
+    sync::Arc,
     task::{ready, Context, Poll},
 };
 
@@ -147,11 +148,27 @@ where
         stream: FrameStream<C::BidiStream, B>,
     ) -> RequestResolver<C, B> {
         RequestResolver {
+            // Concord: from here on, so that a request dropped before its headers ends too.
+            request_end: Arc::new(RequestEnd {
+                request_end: self.request_end_send.clone(),
+                stream_id: stream.send_id(),
+            }),
             frame_stream: stream,
-            request_end_send: self.request_end_send.clone(),
             send_grease_frame: self.inner.send_grease_frame,
             max_field_section_size: self.max_field_section_size,
             shared: self.inner.shared.clone(),
+        }
+    }
+
+    /// Drive the control stream until peer SETTINGS arrive and report HTTP datagram support.
+    // Concord: a server may send HTTP datagrams only once the client's SETTINGS allow them.
+    pub fn poll_peer_datagrams(&mut self, cx: &mut Context<'_>) -> Poll<Result<bool, ConnectionError>> {
+        if let Poll::Ready(Err(error)) = self.poll_control(cx) {
+            return Poll::Ready(Err(error));
+        }
+        match self.inner.shared.received_settings() {
+            Some(settings) => Poll::Ready(Ok(settings.enable_datagram())),
+            None => Poll::Pending,
         }
     }
 

@@ -9,7 +9,7 @@ use concord_common::cidr::IpCidrSet;
 
 use super::{DNS_PORT, Inputs};
 use crate::options::IdRange;
-use crate::route::{Family, Os, auto_route_ranges};
+use crate::route::Family;
 
 const PREROUTING: &str = "concord-prerouting";
 const MAC: &str = "concord-mac";
@@ -90,14 +90,10 @@ impl Table {
 }
 
 fn prefixes(set: &IpCidrSet, family: Family) -> Vec<(IpAddr, u8)> {
-    let mut out = Vec::new();
-    let _ = set.try_prefixes(|prefix| {
-        if prefix.0.is_ipv4() == (family == Family::V4) {
-            out.push(prefix);
-        }
-        Ok::<_, std::convert::Infallible>(())
-    });
-    out
+    set.prefixes()
+        .filter(|net| net.is_ipv4() == (family == Family::V4))
+        .map(|net| (net.addr, net.prefix))
+        .collect()
 }
 
 fn source_mac([a, b, c, d, e, f]: [u8; 6]) -> String {
@@ -187,22 +183,15 @@ impl Inputs<'_> {
         for name in &self.options.include_interface {
             nat.rule(PREROUTING, format!("-i {name} -g {next}"));
         }
-        if self.narrowed() {
-            let mut routed = IpCidrSet::default();
-            for prefix in auto_route_ranges(self.options, Os::Linux) {
-                routed.add_prefix(prefix.addr(), prefix.len());
-            }
-            routed.merge();
+        if let Some(routed) = self.routed() {
             for (address, bits) in prefixes(&routed, family) {
                 nat.rule(ROUTED, format!("-d {address}/{bits} -g {TAKE}"));
             }
         } else {
             nat.rule(ROUTED, format!("-g {TAKE}"));
         }
-        if self.resolver(family).is_some() {
-            let of_family =
-                |to: &Option<IpAddr>| to.is_none_or(|ip| ip.is_ipv4() == (family == Family::V4));
-            for to in self.hijacked().into_iter().filter(of_family) {
+        if self.options.resolver(family).is_some() {
+            for to in self.hijacked(family) {
                 let to = to.map(|ip| format!("-d {ip} ")).unwrap_or_default();
                 for protocol in ["udp", "tcp"] {
                     nat.rule(
@@ -231,7 +220,7 @@ impl Inputs<'_> {
         nat.chain(DNS);
         nat.chain(LOCAL);
         let local = prefixes(self.local, family);
-        if let Some(resolver) = self.resolver(family) {
+        if let Some(resolver) = self.options.resolver(family) {
             for (address, bits) in &local {
                 nat.rule(
                     DNS,

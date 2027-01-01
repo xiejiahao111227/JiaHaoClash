@@ -9,7 +9,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use crate::http1::invalid;
 use crate::outgoing::Outgoing;
-use crate::read_byte::poll_byte;
+use crate::read_byte::{poll_byte, poll_fill};
 
 const FRONT_HEADROOM: usize = 6 + 10;
 
@@ -175,7 +175,7 @@ impl<S: Stream> AsyncWrite for GunStream<S> {
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         ready!(this.poll_pending(cx))?;
-        Pin::new(&mut this.io).poll_flush(cx)
+        this.write.out.poll_flush(&mut this.io, cx)
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -196,6 +196,7 @@ impl<S: Stream> GunStream<S> {
 
 impl<S: Stream> Stream for GunStream<S> {
     concord_common::stream_policy!(io;
+        forward: write_closed;
         own: into_split, write_requirements, poll_write_buffer;
         default: read_requirements, poll_read_buffer, tcp, peer_addr, needs_handshake, direct, into_tcp);
 
@@ -264,31 +265,17 @@ impl ReadLayer for Read {
         loop {
             match &mut *self {
                 Read::Header { buf: head, have } => {
-                    let Some(window) = head.get_mut(*have..) else {
-                        return Poll::Ready(Err(invalid("gRPC header overflow")));
+                    if !ready!(poll_fill(io, cx, head, have))? {
+                        return Poll::Ready(Ok(()));
+                    }
+                    let [compressed, len @ ..] = *head;
+                    if compressed != 0 {
+                        return Poll::Ready(Err(invalid("compressed gRPC message")));
+                    }
+                    *self = match u64::from(u32::from_be_bytes(len)) {
+                        0 => Read::header(),
+                        msg_len => Read::Tag { msg_len },
                     };
-                    let mut window = ReadBuf::new(window);
-                    ready!(Pin::new(&mut *io).poll_read(cx, &mut window))?;
-                    let got = window.filled().len();
-                    if got == 0 {
-                        if *have == 0 {
-                            return Poll::Ready(Ok(()));
-                        }
-                        return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
-                    }
-                    *have += got;
-                    if *have == head.len() {
-                        if head[0] != 0 {
-                            return Poll::Ready(Err(invalid("compressed gRPC message")));
-                        }
-                        let msg_len =
-                            u64::from(u32::from_be_bytes([head[1], head[2], head[3], head[4]]));
-                        *self = if msg_len == 0 {
-                            Read::header()
-                        } else {
-                            Read::Tag { msg_len }
-                        };
-                    }
                 }
                 Read::Tag { msg_len } => {
                     if ready!(poll_byte(io, cx))? != 0x0A {
@@ -391,7 +378,7 @@ impl WriteLayer for GunWrite {
         ready!(self.poll_drain_pending(io, cx, |io, cx, buf| {
             stream_buffer::poll_write_buffer(io, cx, buf)
         }))?;
-        Pin::new(io).poll_flush(cx)
+        self.out.poll_flush(io, cx)
     }
 
     fn poll_shutdown<W: AsyncWrite + Unpin + ?Sized>(
@@ -703,6 +690,7 @@ mod tests {
             write.poll_flush(&mut io, &mut cx),
             Poll::Ready(Ok(()))
         ));
+        assert_eq!(write.out.capacity(), 0);
 
         let mut want = Vec::new();
         encode_message(&mut want, b"FIRST-LONG");
@@ -855,5 +843,24 @@ mod tests {
         encode_message(&mut want, b"FIRST-LONG");
         encode_message(&mut want, b"HI");
         assert_eq!(wire, want);
+    }
+
+    #[test]
+    fn a_flushed_gun_stream_holds_no_message() {
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        let mut sender = GunStream {
+            io: GateStream(crate::outgoing::GateWriter::new(6)),
+            read: Read::header(),
+            write: GunWrite::new(),
+        };
+        let first = Pin::new(&mut sender).poll_write(&mut cx, b"FIRST-LONG");
+        assert!(matches!(first, Poll::Ready(Ok(10))), "got {first:?}");
+        assert!(Pin::new(&mut sender).poll_flush(&mut cx).is_pending());
+        sender.io.0.budget = usize::MAX;
+        assert!(Pin::new(&mut sender).poll_flush(&mut cx).is_ready());
+        assert_eq!(sender.write.out.capacity(), 0);
+        let mut want = Vec::new();
+        encode_message(&mut want, b"FIRST-LONG");
+        assert_eq!(sender.io.0.written, want);
     }
 }

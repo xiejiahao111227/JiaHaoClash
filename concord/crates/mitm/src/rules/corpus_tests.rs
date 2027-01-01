@@ -14,9 +14,10 @@ use concord_config::mitm::modules::{AppliedModule, ModuleSpec, compose};
 
 use crate::config::{Config, ParseEnv};
 use crate::heads::Heads;
+use crate::pattern::Pattern;
 use crate::rules::Rules;
 use crate::rules::index::UrlIndex;
-use crate::script::ScriptHost;
+use crate::script::{Script, ScriptHost, ScriptKind};
 
 fn stored_name(url: &str) -> String {
     let id = url.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
@@ -31,11 +32,12 @@ fn corpus_rules(resources: &Path) -> Rules {
         PathBuf::from,
     );
     let empty = BTreeMap::new();
-    let environment = Environment::current(String::new());
+    let environment = Environment::current(String::new(), String::new());
     let input = ModuleInput {
         arguments: &empty,
         attachments: &empty,
         environment: &environment,
+        limit: concord_config::mitm::module::ModuleLimit::default(),
     };
     std::fs::create_dir_all(resources).unwrap();
     let mut modules = Vec::new();
@@ -52,7 +54,7 @@ fn corpus_rules(resources: &Path) -> Rules {
         }
         let text = std::fs::read_to_string(&path).unwrap();
         let started = Instant::now();
-        let def = read_module(&text, &input);
+        let def = read_module(&text, &input).unwrap();
         reading += started.elapsed();
         for resource in &def.resources {
             let body = match resource.kind {
@@ -79,6 +81,8 @@ fn corpus_rules(resources: &Path) -> Rules {
     let env = ParseEnv {
         resources: crate::rules::ResourceDir::from_dir(resources),
         scripts: Arc::new(ScriptHost::default()),
+        ceilings: None,
+        regexes: Arc::default(),
     };
     let started = Instant::now();
     let config =
@@ -94,6 +98,53 @@ fn corpus_rules(resources: &Path) -> Rules {
     );
     let Config { rules, .. } = config;
     rules
+}
+
+impl UrlIndex {
+    fn heap_bytes(&self) -> usize {
+        self.literals.heap_bytes() + self.regex_set_owners.capacity() * std::mem::size_of::<usize>()
+    }
+}
+
+/// Each list with its length and an index of its own.
+fn lists(rules: &Rules) -> [(&'static str, usize, UrlIndex); 6] {
+    fn list<'p>(
+        name: &'static str,
+        patterns: impl Iterator<Item = Option<&'p Pattern>>,
+    ) -> (&'static str, usize, UrlIndex) {
+        let patterns: Vec<_> = patterns.collect();
+        (name, patterns.len(), UrlIndex::new(patterns))
+    }
+    let http = |script: &&Arc<Script>| {
+        matches!(
+            script.kind,
+            ScriptKind::HttpRequest | ScriptKind::HttpResponse
+        )
+    };
+    let scripts = rules.scripts.iter().filter(http);
+    [
+        list(
+            "url-rewrite",
+            rules.url_rewrites.iter().map(|rule| Some(&rule.pattern)),
+        ),
+        list(
+            "header-rewrite",
+            rules.header_rewrites.iter().map(|rule| Some(&rule.pattern)),
+        ),
+        list(
+            "body-rewrite",
+            rules.body_rewrites.iter().map(|rule| Some(&rule.pattern)),
+        ),
+        list(
+            "map-local",
+            rules.map_locals.iter().map(|rule| Some(&rule.pattern)),
+        ),
+        list(
+            "request-mock",
+            rules.request_mocks.iter().map(|rule| Some(&rule.pattern)),
+        ),
+        list("script", scripts.map(|script| script.pattern())),
+    ]
 }
 
 fn per_request(rules: &Rules, url: &str) -> usize {
@@ -131,14 +182,19 @@ fn corpus_lookups() {
         "https://www.example.com/index.html?x=1",
         "https://api.a.test/x/v2/feed/index?build=1",
     ];
-    for (name, total, always, bytes) in rules.index_report() {
+    let lists = lists(&rules);
+    for (name, total, index) in &lists {
+        let (always, bytes) = (index.always().len(), index.heap_bytes());
         println!(
             "MM-INDEX {name}: {total} rules, {always} tried for every URL, index {} KiB",
             bytes >> 10
         );
     }
     for url in urls {
-        for (name, tried) in rules.candidate_counts(url) {
+        for (name, _, index) in &lists {
+            let mut tried = Vec::new();
+            index.collect_candidates(url, &mut tried);
+            let tried = tried.len();
             println!("MM-CANDIDATES {url} {name}: {tried}");
         }
     }

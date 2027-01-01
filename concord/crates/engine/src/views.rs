@@ -1,17 +1,19 @@
 use std::sync::{Arc, Weak};
+use std::time::SystemTime;
 
 pub use concord_common::{GeneralView, TunView};
 pub use concord_config::Warning as WarningView;
 use concord_config::tun::TunConfig;
 use concord_config::{Level, Platform, Profile};
 use concord_group::Outbounds;
+pub use concord_group::{SubscriptionInfo, VehicleType};
+use concord_rules::{Behavior, Format};
 use concord_tun::{Congestion, TunDevice};
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct MemoryStats {
     pub rss: u64,
     pub shared_idle_bytes: Option<u64>,
-    pub tailscale_bytes: Option<u64>,
     pub main_table_bytes: Option<usize>,
     pub program_estimated_bytes: Option<usize>,
     pub mitm: Option<concord_mitm::MemoryUsage>,
@@ -52,7 +54,7 @@ pub struct Features {
 }
 
 /// `seq` is the change this select made, or the last change when it made none.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Selected {
     pub changed: bool,
     pub seq: u64,
@@ -72,6 +74,14 @@ pub struct RuleView {
 }
 
 #[derive(Clone, Debug)]
+pub struct ListedRule {
+    pub index: usize,
+    pub kind: &'static str,
+    pub payload: String,
+    pub target: String,
+}
+
+#[derive(Clone, Debug)]
 pub struct ValidationIssue {
     pub index: usize,
     pub message: String,
@@ -83,29 +93,39 @@ pub struct RuleSetInfo {
     pub format: &'static str,
 }
 
+/// A config may give one name to a provider of each kind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProviderKind {
+    Proxy,
+    Rule,
+}
+
 #[derive(Clone, Debug)]
 pub struct ProviderView {
     pub name: String,
-    pub kind: &'static str,
-    pub vehicle_type: &'static str,
+    pub vehicle: VehicleType,
     pub count: usize,
     pub path: String,
-    pub update_at: String,
-    pub subscription_info: Option<SubscriptionInfo>,
-    /// Proxy providers: the health check's URL and expected statuses.
-    pub test_url: String,
-    pub expected_status: String,
-    /// Rule providers: `domain`, `ipcidr` or `classical`, and `yaml`, `text` or `mrs`.
-    pub behavior: &'static str,
-    pub format: &'static str,
+    pub updated_at: Option<SystemTime>,
+    pub holds: ProviderHolds,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct SubscriptionInfo {
-    pub upload: i64,
-    pub download: i64,
-    pub total: i64,
-    pub expire: i64,
+#[derive(Clone, Debug)]
+pub enum ProviderHolds {
+    Proxies {
+        subscription: Option<SubscriptionInfo>,
+        /// The health check's, empty for none.
+        test_url: String,
+        expected_status: String,
+    },
+    /// Unknown until the set has loaded, unless its definition says.
+    Rules {
+        behavior: Option<Behavior>,
+        format: Option<Format>,
+        /// Why its last load failed, while none has succeeded.
+        load_error: Option<String>,
+        from_module: bool,
+    },
 }
 
 /// A config's warnings: those its load settled, then those of the nodes its proxy providers hold
@@ -183,36 +203,29 @@ fn tun_offload_note(tun: &TunConfig, offloads: bool) -> Option<WarningView> {
     })
 }
 
-/// The keys only a host sets on a core it drives: a profile's own are ignored, and a host's
-/// saved apply never keeps them.
-pub(crate) const HOST_OWNED_KEYS: [&str; 5] = [
-    "external-controller",
-    "secret",
-    "external-controller-cors",
-    "external-ui",
-    "external-ui-name",
-];
-
+/// Clears the keys only a host sets on a core it drives, which its file or saved apply may hold.
 pub(crate) fn host_owns_controller(
     general: &mut concord_config::general::General,
     warnings: &mut Vec<WarningView>,
 ) {
     const MESSAGE: &str = "the host sets this; the profile's value is ignored";
-    let [controller, secret, cors, ui, ui_name] = HOST_OWNED_KEYS;
     let written = [
         (
-            controller,
+            "external-controller",
             !std::mem::take(&mut general.external_controller).is_empty(),
         ),
-        (secret, !std::mem::take(&mut general.secret).is_empty()),
+        ("secret", !std::mem::take(&mut general.secret).is_empty()),
         (
-            cors,
+            "external-controller-cors",
             std::mem::take(&mut general.external_controller_cors)
                 != concord_config::general::ControllerCors::default(),
         ),
-        (ui, !std::mem::take(&mut general.external_ui).is_empty()),
         (
-            ui_name,
+            "external-ui",
+            !std::mem::take(&mut general.external_ui).is_empty(),
+        ),
+        (
+            "external-ui-name",
             !std::mem::take(&mut general.external_ui_name).is_empty(),
         ),
     ];

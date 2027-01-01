@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::io;
 use std::net::IpAddr;
 use std::sync::Mutex;
@@ -13,7 +14,7 @@ use hickory_proto::rr::RecordType;
 use crate::dialer::{Cx, passing, through};
 use crate::engine::Resolver;
 use crate::fakeip::FakeIpPool;
-use crate::hosts::{HostLookup, HostValue};
+use crate::hosts::{HostLookup, Hosted};
 use crate::lru::LruCache;
 use crate::matchers::Skipper;
 use crate::msg;
@@ -36,6 +37,8 @@ pub(crate) struct Enhancer {
     pub skipper: Option<Skipper>,
     pub fake_ttl: u32,
     pub mapping: Option<Mutex<Mapping>>,
+    /// Off, only `hosts` answers are remembered.
+    pub map_answers: bool,
     pub use_hosts: bool,
     pub ipv6: bool,
 }
@@ -49,6 +52,7 @@ impl Enhancer {
             skipper: None,
             fake_ttl: 1,
             mapping: None,
+            map_answers: true,
             use_hosts,
             ipv6,
         }
@@ -107,28 +111,32 @@ impl Enhancer {
     }
 }
 
-enum HostAnswer {
-    Alias(Alias),
-    Value(HostValue),
+enum HostAnswer<'a> {
+    Alias(Alias<'a>),
+    Ips(Cow<'a, [IpAddr]>),
+    Cname(&'a str),
     Miss,
 }
 
-impl HostLookup<'_> {
-    fn answer(&self, query: &Query) -> HostAnswer {
-        let want_domain = !matches!(query.query_type, RecordType::A | RecordType::AAAA);
-        match self.search(want_domain) {
-            (Some(record), false) if record.is_domain => HostAnswer::Alias(Alias(record.domain)),
-            (Some(record), true) => HostAnswer::Value(record),
+impl<'h> HostLookup<'h, '_> {
+    fn answer(&self, query: &Query) -> HostAnswer<'h> {
+        match query.query_type {
+            RecordType::A | RecordType::AAAA => match self.resolve() {
+                Some(Hosted::Ips(ips)) => HostAnswer::Ips(ips),
+                Some(Hosted::Alias(target)) => HostAnswer::Alias(Alias(target)),
+                None => HostAnswer::Miss,
+            },
+            RecordType::CNAME => self.alias().map_or(HostAnswer::Miss, HostAnswer::Cname),
             _ => HostAnswer::Miss,
         }
     }
 }
 
-struct Alias(String);
+struct Alias<'a>(&'a str);
 
-impl Alias {
+impl Alias<'_> {
     fn rewrite(&self, asked: &Asked<'_>) -> Asked<'static> {
-        match msg::fqdn_name(&self.0) {
+        match msg::fqdn_name(self.0) {
             Some(name) => asked.renamed(name),
             None => asked.to_owned(),
         }
@@ -138,7 +146,7 @@ impl Alias {
         let req = asked.message();
         resp.metadata.id = req.metadata.id;
         resp.queries.clone_from(&req.queries);
-        if let Some(cname) = msg::cname_record(&asked.query().name, HOSTS_TTL, &self.0) {
+        if let Some(cname) = msg::cname_record(&asked.query().name, HOSTS_TTL, self.0) {
             resp.answers.insert(0, cname);
         }
         resp
@@ -183,11 +191,17 @@ impl Resolver {
                 let resp = self.serve_past_hosts(&rewritten, &host, origin).await?;
                 return Ok(alias.restore(&asked, resp));
             }
-            HostAnswer::Value(record) => {
+            HostAnswer::Ips(ips) => {
                 let map = matches!(origin, Origin::Listener(_)).then_some(host.as_str());
-                if let Some(resp) = self.hosts_reply(&asked, map, &record) {
-                    return Ok(resp);
-                }
+                let mut resp = msg::empty_answer(req);
+                self.push_ips(&mut resp, query, map, &ips, HOSTS_TTL);
+                return Ok(resp);
+            }
+            HostAnswer::Cname(target) => {
+                let mut resp = msg::empty_answer(req);
+                resp.answers
+                    .extend(msg::cname_record(&query.name, HOSTS_TTL, target));
+                return Ok(resp);
             }
             HostAnswer::Miss => {}
         }
@@ -209,7 +223,7 @@ impl Resolver {
             resp.queries = req.queries.clone();
             return Ok(Some(resp));
         }
-        let generation = self.scripts.generation();
+        let era = self.scripts.era();
         let mut resp = msg::empty_answer(req);
         match self.scripts.answer(script, host).await {
             DnsScriptAnswer::Addresses { ips, ttl } => {
@@ -220,34 +234,12 @@ impl Resolver {
             }
             DnsScriptAnswer::Servers(servers) => {
                 resp = self
-                    .ask_script_servers(script, host, generation, &servers, req, initiator)
+                    .ask_script_servers(script, host, era, &servers, req, initiator)
                     .await?;
             }
             DnsScriptAnswer::Resolve => return Ok(None),
         }
         Ok(Some(resp))
-    }
-
-    fn hosts_reply(
-        &self,
-        asked: &Asked<'_>,
-        host: Option<&str>,
-        record: &HostValue,
-    ) -> Option<Message> {
-        let query = asked.query();
-        let mut resp = msg::empty_answer(asked.message());
-        match query.query_type {
-            RecordType::A | RecordType::AAAA => {
-                self.push_ips(&mut resp, query, host, &record.ips, HOSTS_TTL);
-            }
-            RecordType::CNAME => {
-                if let Some(cname) = msg::cname_record(&query.name, HOSTS_TTL, &record.domain) {
-                    resp.answers.insert(0, cname);
-                }
-            }
-            _ => return None,
-        }
-        Some(resp)
     }
 
     fn push_ips(
@@ -323,15 +315,13 @@ impl Resolver {
         let req = asked.message();
         let record = match query.query_type {
             RecordType::A => {
-                let Some(IpAddr::V4(ip)) = en.pool4.as_ref().and_then(|pool| pool.lookup(host))
-                else {
+                let Some(IpAddr::V4(ip)) = en.pool4.as_ref().map(|pool| pool.lookup(host)) else {
                     return Some(msg::empty_answer(req));
                 };
                 msg::a_record(&query.name, FAKE_RECORD_TTL, ip)
             }
             RecordType::AAAA => {
-                let Some(IpAddr::V6(ip)) = en.pool6.as_ref().and_then(|pool| pool.lookup(host))
-                else {
+                let Some(IpAddr::V6(ip)) = en.pool6.as_ref().map(|pool| pool.lookup(host)) else {
                     return Some(msg::empty_answer(req));
                 };
                 msg::aaaa_record(&query.name, FAKE_RECORD_TTL, ip)
@@ -353,7 +343,7 @@ impl Resolver {
     ) -> io::Result<Message> {
         let (resp, queries) = traced(self.resolve_asked(asked, Origin::Listener(initiator))).await;
         let resp = resp?;
-        if msg::is_ip_request(asked.query()) {
+        if self.enhancer.map_answers && msg::is_ip_request(asked.query()) {
             let ips = msg::ips_in(&resp).filter(|ip| concord_platform::is_global_unicast(*ip));
             self.enhancer
                 .insert_mappings(ips, host, queries.last().copied());
@@ -412,6 +402,6 @@ impl Resolver {
     }
 
     pub(crate) fn fake_ip_host(&self, ip: IpAddr) -> Option<Host> {
-        self.enhancer.pools().find_map(|pool| pool.name_of(ip))
+        self.enhancer.pools().find_map(|pool| pool.look_back(ip))
     }
 }

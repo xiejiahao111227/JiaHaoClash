@@ -8,7 +8,7 @@ use concord_quic::TrackedRuntime;
 use hickory_proto::op::Message;
 use quinn::crypto::rustls::QuicClientConfig;
 
-use crate::client::{Client, ClientRef, Params, by_deadline, checked_with_id, decode, encode};
+use crate::client::{Client, ClientRef, Params, checked_with_id, decode, encode};
 use crate::dialer::{Connector, Cx};
 use crate::doh::DohTarget;
 use crate::dot::tls_options;
@@ -23,6 +23,12 @@ struct Session {
     _endpoint: quinn::Endpoint,
     conn: quinn::Connection,
     requests: Requests,
+}
+
+impl Session {
+    fn takes_queries(&self) -> bool {
+        self.conn.close_reason().is_none() && !self.requests.peer_going_away()
+    }
 }
 
 /// `https://` over HTTP/3.
@@ -118,19 +124,19 @@ impl Client for Doh3Client {
         let mut query = req.clone();
         query.metadata.id = 0;
         let bytes = encode(&query)?;
-        let mut resp = by_deadline(
-            cx,
-            self.session.exchange(
-                |session| session.conn.close_reason().is_none(),
+        let mut resp = self
+            .session
+            .exchange(
+                cx,
+                Session::takes_queries,
                 || self.dial(cx),
                 async |session| {
                     let answer = self.round_trip(session.requests.clone(), &bytes).await?;
                     checked_with_id(&query, answer)
                 },
-                close,
-            ),
-        )
-        .await?;
+                retire,
+            )
+            .await?;
         resp.metadata.id = original;
         Ok(resp)
     }
@@ -148,6 +154,12 @@ fn close(session: Option<Arc<Session>>) {
     if let Some(session) = session {
         session.conn.close(0u32.into(), b"");
     }
+}
+
+/// A server that is going away still answers the queries it took (RFC 9114 section 5.2), and
+/// the last of them to let go of the session closes it.
+fn retire(session: Option<Arc<Session>>) {
+    close(session.filter(|session| !session.requests.peer_going_away()));
 }
 
 /// `prefer-h3`: the first answer decides, as mihomo's probe of QUIC against TLS does.
@@ -230,3 +242,6 @@ impl Client for PreferH3Client {
         *choice = Arc::new(None);
     }
 }
+
+#[cfg(test)]
+mod tests;

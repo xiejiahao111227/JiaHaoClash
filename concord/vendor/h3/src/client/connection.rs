@@ -146,6 +146,12 @@ where
     T: quic::OpenStreams<B>,
     B: Buf,
 {
+    /// Whether the peer sent a GOAWAY, after which [`Self::send_request`] opens no stream.
+    // Concord: lets a client leave the connection before a request is refused.
+    pub fn peer_going_away(&self) -> bool {
+        self.is_closing()
+    }
+
     /// Send an HTTP/3 request to the server
     #[cfg_attr(feature = "tracing", instrument(skip_all, level = "trace"))]
     pub async fn send_request(
@@ -403,6 +409,13 @@ where
             Some(settings) => Poll::Ready(Ok(settings.enable_datagram())),
             None => Poll::Pending,
         }
+    }
+
+    /// Whether the peer's SETTINGS allow extended CONNECT; `None` until they arrive.
+    // Concord: a client sends no extended CONNECT to a server that does not allow one (RFC 9220 section 3).
+    pub fn peer_extended_connect(&self) -> Option<bool> {
+        let settings = self.inner.shared.received_settings()?;
+        Some(settings.enable_extended_connect())
     }
 
     /// Initiate a graceful shutdown, accepting `max_push` potentially in-flight server pushes

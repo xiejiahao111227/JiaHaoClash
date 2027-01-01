@@ -9,18 +9,21 @@ use std::io;
 use std::net::{SocketAddr, TcpListener as StdListener, UdpSocket as StdUdpSocket};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use common::*;
 use concord_common::serve::{
     InboundCx, OnUdp, Protocol, ReloadOutcome, StartedUdp, UdpEndpoint, UdpEndpointService,
     UdpReload, UdpServe,
 };
-use concord_common::{InboundKind, Tasks};
+use concord_common::{FlowKey, InboundKind, ProcessInfo, RawSocket, Tasks};
 use concord_inbound::{
-    ListenError, ListenSpec, ListenerId, Listeners, NamedListener, ProxyAuth, Service,
+    ListenError, ListenSpec, ListenerId, Listeners, NamedListener, PlatformTransparent, ProxyAuth,
+    Service,
 };
+use concord_platform::{InterfaceInfo, Platform, Protection};
 use concord_test_support::port_to_bind_later;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::watch;
 
@@ -32,6 +35,8 @@ fn named(name: &str, bind: SocketAddr, service: Service) -> NamedListener {
         binds: vec![bind],
         routing_mark: 0,
         special: None,
+        shown: None,
+        settings: Default::default(),
         service,
     }
 }
@@ -66,7 +71,7 @@ fn loopback(port: u16) -> SocketAddr {
 #[tokio::test]
 async fn a_named_listener_takes_its_new_service_on_the_socket_it_kept() {
     let addr = loopback(port_to_bind_later());
-    let (listeners, fake) = (Listeners::new(), Fake::echo());
+    let (listeners, fake) = (listeners(), Fake::echo());
     assert!(
         apply(&listeners, vec![named("side", addr, socks())], &fake)
             .await
@@ -81,8 +86,7 @@ async fn a_named_listener_takes_its_new_service_on_the_socket_it_kept() {
             .await
             .is_empty()
     );
-    live.write_all(b"still").await.unwrap();
-    assert_eq!(read_exact(&mut live, 5).await, b"still");
+    assert!(read_to_close(&mut live).await.is_empty());
     let mut fresh = connect(addr).await;
     fresh
         .write_all(b"CONNECT next.test:80 HTTP/1.1\r\nHost: next.test:80\r\n\r\n")
@@ -100,7 +104,7 @@ async fn a_named_port_that_could_not_bind_is_tried_again_and_its_neighbour_runs(
     let taken = StdListener::bind("127.0.0.1:0").unwrap();
     let busy = taken.local_addr().unwrap();
     let free = loopback(port_to_bind_later());
-    let (listeners, fake) = (Listeners::new(), Fake::echo());
+    let (listeners, fake) = (listeners(), Fake::echo());
     let wanted = || vec![named("busy", busy, socks()), named("free", free, socks())];
 
     let errors = apply(&listeners, wanted(), &fake).await;
@@ -117,7 +121,7 @@ async fn a_named_port_that_could_not_bind_is_tried_again_and_its_neighbour_runs(
 #[tokio::test]
 async fn stopping_releases_every_named_port() {
     let addr = loopback(port_to_bind_later());
-    let (listeners, fake) = (Listeners::new(), Fake::echo());
+    let (listeners, fake) = (listeners(), Fake::echo());
     assert!(
         apply(&listeners, vec![named("side", addr, socks())], &fake)
             .await
@@ -131,7 +135,7 @@ async fn stopping_releases_every_named_port() {
 #[tokio::test]
 async fn a_listener_listed_twice_runs_once_and_its_port_is_still_released() {
     let addr = loopback(port_to_bind_later());
-    let (listeners, fake) = (Listeners::new(), Fake::echo());
+    let (listeners, fake) = (listeners(), Fake::echo());
     let tunnel = |addr| NamedListener {
         id: ListenerId::Tunnel(format!("tcp,{addr},example.com:80").into()),
         ..named("", addr, socks())
@@ -155,6 +159,7 @@ impl UdpEndpoint for EchoEndpoint {
     fn start(
         self: Arc<Self>,
         socket: StdUdpSocket,
+        _port: Arc<InboundCx>,
         cx: Arc<InboundCx>,
     ) -> io::Result<StartedUdp<UdpReload<Self>>> {
         self.starts.fetch_add(1, Ordering::Relaxed);
@@ -203,6 +208,7 @@ impl UdpEndpoint for AltEndpoint {
     fn start(
         self: Arc<Self>,
         socket: StdUdpSocket,
+        _port: Arc<InboundCx>,
         _cx: Arc<InboundCx>,
     ) -> io::Result<StartedUdp<UdpReload<Self>>> {
         self.starts.fetch_add(1, Ordering::Relaxed);
@@ -277,7 +283,7 @@ async fn an_endpoint_keeps_its_socket_on_compatible_reload_rebinds_on_change_and
     let addr = loopback(port_to_bind_later());
     let starts = Arc::new(AtomicUsize::new(0));
     let alt_starts = Arc::new(AtomicUsize::new(0));
-    let (listeners, fake) = (Listeners::new(), Fake::echo());
+    let (listeners, fake) = (listeners(), Fake::echo());
 
     assert!(
         apply(
@@ -335,4 +341,92 @@ async fn an_endpoint_keeps_its_socket_on_compatible_reload_rebinds_on_change_and
         StdUdpSocket::bind(addr).is_ok(),
         "the UDP port is still held"
     );
+}
+
+/// Names the app of every connection to `0`, and of no other.
+struct Names(Option<SocketAddr>);
+
+#[async_trait::async_trait]
+impl Platform for Names {
+    fn protect(&self, _socket: RawSocket) -> Protection {
+        unreachable!("a listener dials nothing")
+    }
+
+    async fn find_owner(&self, flow: &FlowKey) -> Option<ProcessInfo> {
+        (Some(flow.dst) == self.0).then(|| ProcessInfo {
+            uid: Some(10_231),
+            name: "app".to_owned(),
+            path: String::new(),
+        })
+    }
+
+    fn default_interface(&self) -> Option<InterfaceInfo> {
+        None
+    }
+
+    fn system_dns(&self) -> Option<Vec<SocketAddr>> {
+        None
+    }
+
+    fn is_local_ip(&self, _ip: std::net::IpAddr) -> bool {
+        false
+    }
+
+    fn local_prefixes(&self) -> Vec<(std::net::IpAddr, u8)> {
+        Vec::new()
+    }
+}
+
+const MIXED_PORT: u16 = 7890;
+const HOST_AUTH: &str = "Proxy-Authorization: Basic aDpz\r\n";
+
+async fn system_proxy(listeners: &Listeners, addr: SocketAddr, fake: &Arc<Fake>) {
+    let spec = ListenSpec {
+        authentication: vec![("user".into(), "pass".into())],
+        host_credential: Some(("h".into(), "s".into())),
+        ..Default::default()
+    };
+    let named = vec![NamedListener::system_proxy(addr, MIXED_PORT)];
+    let tasks = Tasks::current(Default::default(), Default::default());
+    let errors = listeners
+        .reconcile_with(&spec, named, fake.clone(), None, tasks)
+        .await;
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[tokio::test]
+async fn the_system_proxy_closes_on_a_client_whose_app_nobody_names() {
+    let listeners = Listeners::new(Arc::new(Names(None)), Arc::new(PlatformTransparent));
+    let (addr, fake) = (loopback(port_to_bind_later()), Fake::echo());
+    system_proxy(&listeners, addr, &fake).await;
+    let mut client = connect(addr).await;
+    let _ = client
+        .write_all(format!("CONNECT a.test:80 HTTP/1.1\r\n{HOST_AUTH}\r\n").as_bytes())
+        .await;
+    let mut answer = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(5), client.read_to_end(&mut answer))
+        .await
+        .expect("the connection stayed open");
+    assert!(answer.is_empty(), "{answer:?}");
+    assert_eq!(fake.flow_count(), 0);
+}
+
+#[tokio::test]
+async fn the_system_proxy_serves_an_app_without_a_login_as_the_mixed_port() {
+    let (addr, fake) = (loopback(port_to_bind_later()), Fake::echo());
+    let listeners = Listeners::new(Arc::new(Names(Some(addr))), Arc::new(PlatformTransparent));
+    system_proxy(&listeners, addr, &fake).await;
+    for (index, auth) in ["", HOST_AUTH].into_iter().enumerate() {
+        let mut client = connect(addr).await;
+        client
+            .write_all(format!("CONNECT a.test:80 HTTP/1.1\r\n{auth}\r\n").as_bytes())
+            .await
+            .unwrap();
+        let head = read_until(&mut client, b"\r\n\r\n").await;
+        assert!(head.starts_with(b"HTTP/1.1 200"), "{head:?}");
+        let flow = fake.flow(index);
+        assert_eq!(flow.inbound.addr, Some(loopback(MIXED_PORT)));
+        assert_eq!(flow.arrived_at(), Some(addr));
+        assert_eq!(flow.inbound.host, !auth.is_empty());
+    }
 }

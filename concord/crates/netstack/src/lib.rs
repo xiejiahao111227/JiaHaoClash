@@ -13,9 +13,11 @@ mod readiness;
 mod seq;
 mod stream;
 mod tcp;
+#[cfg(any(test, feature = "testing"))]
+pub mod testing;
 pub mod wire;
 
-pub use attach::{Gather, INLINE_WRITE_SUPPORTED as INLINE_RX_SUPPORTED};
+pub use attach::Gather;
 pub use buffer::{ChunkPool, POOL_LIMIT, POOL_LIMIT_MIN};
 pub use cc::Congestion;
 pub use engine::{

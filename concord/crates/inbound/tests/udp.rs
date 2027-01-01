@@ -231,7 +231,7 @@ impl concord_common::FlowHandler for Sessions {
 #[tokio::test]
 async fn a_session_that_outlives_its_listener_does_not_hold_the_udp_port() {
     let sessions = std::sync::Arc::new(Sessions::default());
-    let listeners = concord_inbound::Listeners::new();
+    let listeners = listeners();
     let bind: SocketAddr = format!("127.0.0.1:{}", concord_test_support::port_to_bind_later())
         .parse()
         .unwrap();
@@ -243,6 +243,8 @@ async fn a_session_that_outlives_its_listener_does_not_hold_the_udp_port() {
         binds: vec![bind],
         routing_mark: 0,
         special: None,
+        shown: None,
+        settings: Default::default(),
         service: concord_inbound::Service::Tunnel {
             tcp: false,
             udp: true,
@@ -429,7 +431,7 @@ async fn a_declared_port_admits_only_itself_and_port_zero_replies_to_the_latest_
 #[tokio::test]
 async fn a_reply_handed_out_before_the_client_moves_reaches_where_it_moved() {
     let sessions = std::sync::Arc::new(Sessions::default());
-    let listeners = concord_inbound::Listeners::new();
+    let listeners = listeners();
     assert!(
         open(&listeners, &mixed(), sessions.clone())
             .await
@@ -453,7 +455,7 @@ async fn a_reply_handed_out_before_the_client_moves_reaches_where_it_moved() {
         .unwrap();
     wait_for(|| lock(&sessions.replies).len() == 2).await;
     let from = Address::new("1.2.3.4", 53);
-    std::future::poll_fn(|cx| reply.poll_write_back(cx, b"late", &from))
+    std::future::poll_fn(|cx| reply.poll_write_back(cx, None, b"late", &from))
         .await
         .unwrap();
     assert_eq!(recv(&moved).await, datagram(&header, b"late"));
@@ -463,7 +465,7 @@ async fn a_reply_handed_out_before_the_client_moves_reaches_where_it_moved() {
 #[tokio::test]
 async fn closing_control_connection_rejects_in_flight_replies_and_frees_relay_port() {
     let sessions = std::sync::Arc::new(Sessions::default());
-    let listeners = concord_inbound::Listeners::new();
+    let listeners = listeners();
     assert!(
         open(&listeners, &mixed(), sessions.clone())
             .await
@@ -484,7 +486,7 @@ async fn closing_control_connection_rejects_in_flight_replies_and_frees_relay_po
     drop(control);
     let from = Address::new("1.2.3.4", 53);
     wait_for(|| std::net::UdpSocket::bind(relay).is_ok()).await;
-    let err = std::future::poll_fn(|cx| reply.poll_write_back(cx, b"late", &from))
+    let err = std::future::poll_fn(|cx| reply.poll_write_back(cx, None, b"late", &from))
         .await
         .expect_err("reply after control close must fail");
     assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
@@ -538,7 +540,7 @@ async fn reusing_client_udp_endpoint_in_new_association_gets_new_conn_and_user()
 
 #[tokio::test]
 async fn named_socks_listener_with_udp_disabled_rejects_udp_associate() {
-    let listeners = concord_inbound::Listeners::new();
+    let listeners = listeners();
     let fake = Fake::echo();
     let bind: SocketAddr = format!("127.0.0.1:{}", concord_test_support::port_to_bind_later())
         .parse()
@@ -550,6 +552,8 @@ async fn named_socks_listener_with_udp_disabled_rejects_udp_associate() {
         binds: vec![bind],
         routing_mark: 0,
         special: None,
+        shown: None,
+        settings: Default::default(),
         service: concord_inbound::Service::Socks {
             auth: concord_inbound::ProxyAuth::Open,
             udp: false,
@@ -697,7 +701,7 @@ async fn cross_family_loopback_zero_port_and_invalid_declarations() {
 #[tokio::test]
 async fn dynamic_lan_deny_drops_bound_datagrams_and_reload_preserves_unverified_skip_auth() {
     let fake = Fake::echo();
-    let listeners = concord_inbound::Listeners::new();
+    let listeners = listeners();
     let initial = ListenSpec {
         mixed_port: Some(0),
         authentication: vec![("alice".into(), "apw".into())],
@@ -762,7 +766,7 @@ async fn dynamic_lan_deny_drops_bound_datagrams_and_reload_preserves_unverified_
 #[tokio::test]
 async fn authenticated_handshake_allows_cross_ip_after_policy_reload() {
     let fake = Fake::echo();
-    let listeners = concord_inbound::Listeners::new();
+    let listeners = listeners();
     let initial = ListenSpec {
         mixed_port: Some(0),
         authentication: vec![("alice".into(), "apw".into())],

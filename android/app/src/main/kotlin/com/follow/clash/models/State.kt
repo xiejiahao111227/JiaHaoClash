@@ -1,6 +1,5 @@
 package com.follow.clash.models
 
-import com.follow.clash.service.models.VpnOptions
 import com.google.gson.JsonObject
 
 data class SharedState(
@@ -15,10 +14,15 @@ data class SharedState(
     val exitIp: String = "",
     val exitNodeName: String = "",
     val mitm: Boolean = false,
-    val vpnOptions: VpnOptions? = null,
-    /** Where the controller listens, empty when it is closed. */
-    val externalController: String = "",
-    val externalControllerCors: Boolean = false,
+    /** With `{network}` where its name goes. */
+    val pausedOn: String = "Paused on {network}",
+    val resumesOnLeave: String = "Runs again once you leave",
+    val keepRunning: String = "Keep running",
+    val suspended: String = "Paused",
+    val running: String = "Running",
+    val notRunning: String = "Not running",
+    val cellularNetwork: String = "Mobile network",
+    val wiredNetwork: String = "Wired network",
 )
 
 /**
@@ -26,5 +30,3 @@ data class SharedState(
  * before saved, which the Core runs only for a home where it has saved none.
  */
 data class StoredState(val shared: SharedState = SharedState(), val legacySetup: JsonObject? = null)
-
-data class RunObservation(val options: VpnOptions, val startedAt: Long)

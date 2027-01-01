@@ -1,5 +1,3 @@
-use std::collections::HashSet;
-
 use indexmap::IndexMap;
 use serde_json::Value;
 
@@ -11,7 +9,7 @@ use crate::lenient::scalar_text;
 use crate::report::{IGNORED, Kind, LoadReport, Notice};
 use crate::rule::RuleLines;
 use crate::shape::Shapes;
-use crate::yaml::{self, ParsedDocument, SourceLines};
+use crate::yaml::{self, ParsedDocument, SourceLines, Templates};
 
 #[derive(Clone, Debug)]
 pub struct RawConfig {
@@ -173,25 +171,30 @@ fn section_warnings(report: &mut LoadReport, top: &str, user: &Map) {
     }
 }
 
+/// The keys of `value` over the section's defaults.
+pub fn section_of(name: &str, value: Value) -> Result<Map> {
+    RawConfig::bare().section(name, value).map(std::mem::take)
+}
+
 /// Drops unknown keys whose value defined an anchor, once aliases have expanded.
-pub(crate) fn strip_anchored_templates(root: &mut Map, templates: &HashSet<Vec<String>>) {
-    fn walk(map: &mut Map, path: &mut Vec<String>, templates: &HashSet<Vec<String>>) {
+fn strip_anchored_templates(root: &mut Map, templates: &Templates) {
+    fn walk(map: &mut Map, path: &mut Vec<String>, templates: &Templates) {
         map.retain(|key, value| {
             let Some(known) = known_section_key(path, key) else {
                 return true;
             };
-            path.push(key.clone());
-            let keep = known || !templates.contains(path);
-            if keep && let Value::Object(child) = value {
-                walk(child, path, templates);
+            let Some(inside) = templates.get(key) else {
+                return true;
+            };
+            if known && let Value::Object(child) = value {
+                path.push(key.clone());
+                walk(child, path, inside);
+                path.pop();
             }
-            path.pop();
-            keep
+            known
         });
     }
-    if !templates.is_empty() {
-        walk(root, &mut Vec::with_capacity(3), templates);
-    }
+    walk(root, &mut Vec::with_capacity(3), templates);
 }
 
 fn section_user_keys(report: &mut LoadReport, name: &str, user: &Map, tiers: &Tiers) {
@@ -262,6 +265,11 @@ impl RawConfig {
         &self.dns
     }
 
+    pub(crate) fn dns_mut(&mut self) -> &mut Map {
+        self.shapes = None;
+        &mut self.dns
+    }
+
     pub fn tun(&self) -> &Map {
         &self.tun
     }
@@ -274,31 +282,6 @@ impl RawConfig {
         &self.ntp
     }
 
-    pub fn general_mut(&mut self) -> &mut Map {
-        self.shapes = None;
-        &mut self.general
-    }
-
-    pub fn dns_mut(&mut self) -> &mut Map {
-        self.shapes = None;
-        &mut self.dns
-    }
-
-    pub fn tun_mut(&mut self) -> &mut Map {
-        self.shapes = None;
-        &mut self.tun
-    }
-
-    pub fn sniffer_mut(&mut self) -> &mut Map {
-        self.shapes = None;
-        &mut self.sniffer
-    }
-
-    pub fn ntp_mut(&mut self) -> &mut Map {
-        self.shapes = None;
-        &mut self.ntp
-    }
-
     pub(crate) fn take_shapes(&mut self) -> Result<Shapes> {
         match self.shapes.take() {
             Some(shapes) => Ok(shapes),
@@ -307,6 +290,11 @@ impl RawConfig {
     }
 
     pub fn from_document(mut doc: ParsedDocument) -> Result<RawConfig> {
+        if doc.root.contains_key("compose") {
+            return Err(ConfigError::new(
+                "recipes (`compose`) are no longer supported; use an ordinary profile instead",
+            ));
+        }
         strip_anchored_templates(&mut doc.root, &doc.anchored);
         let mut raw = RawConfig::bare();
         let mut scalars = Map::new();
@@ -341,21 +329,13 @@ impl RawConfig {
                     }
                 }
                 "hosts" => raw.hosts = expect_map(value, "hosts")?,
-                name @ ("dns" | "tun" | "sniffer" | "ntp" | "geox-url" | "profile") => {
+                name @ ("dns" | "tun" | "sniffer" | "ntp" | "geox-url" | "profile"
+                | "experimental" | "tls" | "mitm") => {
                     raw.section(name, value)?;
                 }
                 "mesh" => {
                     raw.mesh = expect_map(value, "mesh")?;
                     section_warnings(&mut raw.report, "mesh", &raw.mesh);
-                }
-                name @ ("experimental" | "tls" | "mitm") => {
-                    let user = expect_map(value, name)?;
-                    let (slot, defaults) = match name {
-                        "experimental" => (&mut raw.experimental, keys::experimental_defaults()),
-                        "tls" => (&mut raw.tls, keys::tls_defaults()),
-                        _ => (&mut raw.mitm, keys::mitm_defaults()),
-                    };
-                    *slot = keys::overlay(&defaults, user);
                 }
                 other => match keys::TOP.of(other) {
                     Some(Tier::T0 | Tier::T1 | Tier::Inert) => {
@@ -379,7 +359,7 @@ impl RawConfig {
         Ok(raw)
     }
 
-    pub(crate) fn section(&mut self, name: &str, value: Value) -> Result<()> {
+    fn section(&mut self, name: &str, value: Value) -> Result<&mut Map> {
         let user = expect_map(value, name)?;
         let (slot, defaults) = match name {
             "dns" => (&mut self.dns, keys::dns_defaults()),
@@ -387,6 +367,9 @@ impl RawConfig {
             "sniffer" => (&mut self.sniffer, keys::sniffer_defaults()),
             "ntp" => (&mut self.ntp, keys::ntp_defaults()),
             "geox-url" => (&mut self.geox_url, keys::geox_defaults()),
+            "experimental" => (&mut self.experimental, keys::experimental_defaults()),
+            "tls" => (&mut self.tls, keys::tls_defaults()),
+            "mitm" => (&mut self.mitm, keys::mitm_defaults()),
             _ => (&mut self.profile, keys::profile_defaults()),
         };
         section_warnings(&mut self.report, name, &user);
@@ -394,7 +377,7 @@ impl RawConfig {
         if name == "sniffer" {
             stringify_sniff_ports(slot);
         }
-        Ok(())
+        Ok(slot)
     }
 
     fn sections(&self) -> [(&'static str, &Map); 9] {
@@ -427,7 +410,7 @@ impl RawConfig {
         })
     }
 
-    fn json_with(&self, heavy: bool) -> Value {
+    pub fn to_json(&self) -> Value {
         let mut out = self.general.clone();
         out.insert("proxy-providers".into(), named_json(&self.proxy_providers));
         out.insert("rule-providers".into(), named_json(&self.rule_providers));
@@ -435,35 +418,29 @@ impl RawConfig {
             "sub-rules".into(),
             self.sub_rules_json().unwrap_or(Value::Null),
         );
-        if heavy {
-            out.insert(
-                "proxies".into(),
-                Value::Array(self.proxies.iter().cloned().map(Value::Object).collect()),
-            );
-            out.insert(
-                "proxy-groups".into(),
-                Value::Array(
-                    self.proxy_groups
-                        .iter()
-                        .cloned()
-                        .map(Value::Object)
-                        .collect(),
-                ),
-            );
-            out.insert(
-                "rule".into(),
-                Value::Array(
-                    self.rules
-                        .iter()
-                        .map(|rule| Value::String(rule.to_string()))
-                        .collect(),
-                ),
-            );
-        } else {
-            for key in ["proxies", "proxy-groups", "rule", "sub-rules"] {
-                out.insert(key.into(), Value::Null);
-            }
-        }
+        out.insert(
+            "proxies".into(),
+            Value::Array(self.proxies.iter().cloned().map(Value::Object).collect()),
+        );
+        out.insert(
+            "proxy-groups".into(),
+            Value::Array(
+                self.proxy_groups
+                    .iter()
+                    .cloned()
+                    .map(Value::Object)
+                    .collect(),
+            ),
+        );
+        out.insert(
+            "rule".into(),
+            Value::Array(
+                self.rules
+                    .iter()
+                    .map(|rule| Value::String(rule.to_string()))
+                    .collect(),
+            ),
+        );
         out.insert("hosts".into(), Value::Object(self.hosts.clone()));
         for (name, section) in self.sections() {
             out.insert(name.into(), Value::Object(section.clone()));
@@ -475,14 +452,6 @@ impl RawConfig {
             out.insert(key.clone(), value.clone());
         }
         Value::Object(out)
-    }
-
-    pub fn to_json(&self) -> Value {
-        self.json_with(true)
-    }
-
-    pub fn to_json_light(&self) -> Value {
-        self.json_with(false)
     }
 }
 
@@ -496,44 +465,6 @@ fn named_json(items: &IndexMap<String, Map>) -> Value {
             .map(|(name, item)| (name.clone(), Value::Object(item.clone())))
             .collect(),
     )
-}
-
-pub fn raw_to_yaml(raw: &RawConfig) -> String {
-    let mut out = String::new();
-    for (key, value) in &raw.general {
-        if matches!(
-            key.as_str(),
-            "proxy-providers" | "rule-providers" | "sub-rules"
-        ) {
-            continue;
-        }
-        yaml::write_entry(&mut out, key, value);
-    }
-    for (key, items) in [
-        ("proxy-providers", &raw.proxy_providers),
-        ("rule-providers", &raw.rule_providers),
-    ] {
-        if !items.is_empty() {
-            yaml::write_entry(&mut out, key, &named_json(items));
-        }
-    }
-    if let Some(sub_rules) = raw.sub_rules_json() {
-        yaml::write_entry(&mut out, "sub-rules", &sub_rules);
-    }
-    yaml::write_entry(&mut out, "hosts", &Value::Object(raw.hosts.clone()));
-    for (name, section) in raw.sections() {
-        yaml::write_entry(&mut out, name, &Value::Object(section.clone()));
-    }
-    if !raw.mesh.is_empty() {
-        yaml::write_entry(&mut out, "mesh", &Value::Object(raw.mesh.clone()));
-    }
-    for (key, value) in &raw.extra {
-        yaml::write_entry(&mut out, key, value);
-    }
-    yaml::write_map_list(&mut out, "proxies", &raw.proxies);
-    yaml::write_map_list(&mut out, "proxy-groups", &raw.proxy_groups);
-    yaml::write_rules(&mut out, "rules", &raw.rules);
-    out
 }
 
 /// `RawSniffingConfig.Ports` is a string list, so a number in the file reads back as text.
@@ -557,23 +488,23 @@ pub fn parse_raw_str(text: &str) -> Result<RawConfig> {
     RawConfig::from_document(yaml::parse_document(text)?)
 }
 
-pub(crate) fn parse_encrypted_document(
-    bytes: &[u8],
-    age_secret_key: Option<&str>,
-) -> Result<ParsedDocument> {
-    let keys: Vec<&str> = age_secret_key.into_iter().collect();
-    let plain = crypt::decrypt_config(bytes, &keys)?;
+pub fn read_document(bytes: &[u8]) -> Result<ParsedDocument> {
+    let mut document = parse_plain_document(bytes)?;
+    strip_anchored_templates(&mut document.root, &document.anchored);
+    document.anchored = Templates::default();
+    Ok(document)
+}
+
+/// An encrypted document is refused.
+fn parse_plain_document(bytes: &[u8]) -> Result<ParsedDocument> {
+    let plain = crypt::decrypt_config(bytes, &[])?;
     let text = std::str::from_utf8(&plain)
         .map_err(|_| ConfigError::new("yaml: invalid leading UTF-8 octet"))?;
     yaml::parse_document(text.strip_prefix('\u{feff}').unwrap_or(text))
 }
 
-pub fn parse_raw_with_key(bytes: &[u8], age_secret_key: Option<&str>) -> Result<RawConfig> {
-    RawConfig::from_document(parse_encrypted_document(bytes, age_secret_key)?)
-}
-
 pub fn parse_raw(bytes: &[u8]) -> Result<RawConfig> {
-    parse_raw_with_key(bytes, None)
+    RawConfig::from_document(parse_plain_document(bytes)?)
 }
 
 #[cfg(test)]
@@ -740,12 +671,10 @@ mod tests {
 
     #[test]
     fn yaml_output_parses_back_to_the_same_config() {
-        let raw = parse_raw(
-            b"mixed-port: 7890\nproxies:\n  - {name: a, type: ss, server: x, port: 1, cipher: aes-128-gcm, password: '0123'}\nproxy-groups:\n  - {name: g, type: select, proxies: [a]}\nrules:\n  - DOMAIN,a.com,g\n  - MATCH,DIRECT\nfoo: [1, 2]\n",
-        )
-        .unwrap();
-        let again = parse_raw(raw_to_yaml(&raw).as_bytes()).unwrap();
-        assert_eq!(raw.to_json(), again.to_json());
+        let text = b"mixed-port: 7890\nproxies:\n  - {name: a, type: ss, server: x, port: 1, cipher: aes-128-gcm, password: '0123'}\nproxy-groups:\n  - {name: g, type: select, proxies: [a]}\nrules:\n  - DOMAIN,a.com,g\n  - MATCH,DIRECT\nfoo: [1, 2]\n";
+        let written = read_document(text).unwrap().to_text();
+        let again = parse_raw(written.as_bytes()).unwrap();
+        assert_eq!(parse_raw(text).unwrap().to_json(), again.to_json());
     }
 
     #[test]

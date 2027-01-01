@@ -1,12 +1,12 @@
 use std::sync::Arc;
 
 use concord_common::ConnRecord;
-use concord_engine::UsageMeasure;
+use concord_engine::{UsageMeasure, ops};
 use concord_proto::ApiError;
 use concord_proto::types::*;
 use futures_util::StreamExt;
 
-use super::{Control, core_error};
+use super::Control;
 use crate::convert;
 use crate::stream::Subscription;
 use crate::watch as streams;
@@ -71,6 +71,7 @@ impl Control {
             &self.engine,
             &self.bus,
             params.counters.unwrap_or(true),
+            params.limit,
         ))
     }
 
@@ -97,14 +98,27 @@ impl Control {
         &self,
         params: NetworkUpdateParams,
     ) -> Result<Empty, ApiError> {
+        let gateway = match params.gateway.as_deref() {
+            None => None,
+            Some("") => Some(None),
+            Some(gateway) => match gateway.parse() {
+                Ok(gateway) => Some(Some(gateway)),
+                Err(_) => return Err(ApiError::invalid_params("gateway is no IPv4 address")),
+            },
+        };
         if let Some(servers) = params.dns_servers {
             self.engine.update_system_dns(servers.join(","));
         }
-        if params.interface_changed {
-            self.engine.reset_network();
-        } else {
-            self.engine.network_changed();
+        if let Some(gateway) = gateway {
+            self.engine.set_gateway(gateway);
         }
+        self.engine
+            .network_updated(params.interface_changed, params.default_interface.is_some());
+        Ok(Empty {})
+    }
+
+    pub(super) async fn network_close_idle(&self, _params: Empty) -> Result<Empty, ApiError> {
+        self.engine.close_idle();
         Ok(Empty {})
     }
 
@@ -124,11 +138,17 @@ impl Control {
     ) -> Result<DnsQueryResult, ApiError> {
         self.require_configured()?;
         let qtype = params.qtype.unwrap_or_else(|| "A".to_string());
+        // The query encodes a label itself, but takes only an ASCII dot between two.
+        let name = match params.name {
+            name if name.is_ascii() => name,
+            name => ops::ascii_host(&name)
+                .ok_or_else(|| ApiError::invalid_field("name", "invalid name"))?,
+        };
         self.engine
-            .dns_query(&params.name, &qtype)
+            .dns_query(&name, &qtype)
             .await
             .map(convert::dns_query)
-            .map_err(core_error)
+            .map_err(convert::query_error)
     }
 
     pub(super) async fn dns_watch(

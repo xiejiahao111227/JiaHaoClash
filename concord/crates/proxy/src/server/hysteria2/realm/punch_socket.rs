@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::io::{self, IoSliceMut};
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -13,6 +13,7 @@ use tokio::sync::mpsc;
 
 use super::{EVENT_BUFFER, MAX_PUNCH_ATTEMPTS};
 use crate::hysteria2::realm::{punch, stun};
+use crate::server::quic::{retain_segments, send_direct};
 use crate::util::lock;
 
 type PunchAttempt = (punch::Metadata, mpsc::Sender<(SocketAddr, punch::Kind)>);
@@ -40,41 +41,8 @@ impl PunchShared {
         }
     }
 
-    fn map_dest(&self, to: SocketAddr) -> SocketAddr {
-        match (self.local_v6, to) {
-            (true, SocketAddr::V4(v4)) => {
-                SocketAddr::new(IpAddr::V6(v4.ip().to_ipv6_mapped()), v4.port())
-            }
-            _ => to,
-        }
-    }
-
     pub(super) async fn send_raw(&self, to: SocketAddr, contents: &[u8]) -> io::Result<()> {
-        let Some(raw) = self.raw.upgrade() else {
-            return Err(io::ErrorKind::BrokenPipe.into());
-        };
-        let destination = self.map_dest(to);
-        let transmit = Transmit {
-            destination,
-            ecn: None,
-            contents,
-            segment_size: None,
-            src_ip: None,
-        };
-        for _ in 0..4 {
-            match raw.try_send(&transmit) {
-                Ok(()) => return Ok(()),
-                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                    let mut poller = raw.clone().create_io_poller();
-                    std::future::poll_fn(|cx| poller.as_mut().poll_writable(cx)).await?;
-                }
-                Err(err) => return Err(err),
-            }
-        }
-        Err(io::Error::new(
-            io::ErrorKind::WouldBlock,
-            "UDP socket remained unwritable",
-        ))
+        send_direct(&self.raw, self.local_v6, to, None, contents).await
     }
 
     pub(super) fn add_attempt(
@@ -159,40 +127,13 @@ impl AsyncUdpSocket for PunchSocket {
     ) -> Poll<io::Result<usize>> {
         loop {
             let count = ready!(self.raw.poll_recv(cx, bufs, meta))?;
-            let mut keep = 0usize;
-            for idx in 0..count {
-                let Some(m) = meta.get(idx).copied() else {
-                    continue;
-                };
-                let intercepted = m.len <= m.stride
-                    && bufs
-                        .get(idx)
-                        .and_then(|slice| slice.get(..m.len))
-                        .is_some_and(|data| {
-                            let from = SocketAddr::new(m.addr.ip().to_canonical(), m.addr.port());
-                            self.shared.intercept(data, from)
-                        });
-                if intercepted {
-                    continue;
-                }
-                if keep != idx {
-                    let bytes = bufs
-                        .get(idx)
-                        .and_then(|s| s.get(..m.len))
-                        .map(<[u8]>::to_vec);
-                    if let (Some(bytes), Some(dst)) = (bytes, bufs.get_mut(keep))
-                        && let Some(out) = dst.get_mut(..bytes.len())
-                    {
-                        out.copy_from_slice(&bytes);
-                    }
-                    if let Some(dst_meta) = meta.get_mut(keep) {
-                        *dst_meta = m;
-                    }
-                }
-                keep += 1;
-            }
-            if keep > 0 {
-                return Poll::Ready(Ok(keep));
+            let received = meta.get_mut(..count).unwrap_or_default();
+            let kept = retain_segments(bufs, received, |meta, segment| {
+                let from = SocketAddr::new(meta.addr.ip().to_canonical(), meta.addr.port());
+                !self.shared.intercept(segment, from)
+            });
+            if kept > 0 {
+                return Poll::Ready(Ok(count));
             }
         }
     }

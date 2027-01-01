@@ -1,34 +1,35 @@
-#[cfg(test)]
-use std::path::Path;
 use std::sync::Arc;
 
 use bytes::Bytes;
 
-use concord_config::mitm::text::{decode_base64, quote};
+use concord_config::mitm::text::decode_base64;
 use concord_config::mitm::{
     BodyActionDef, BodyRewriteDef, HeaderEditDef, HeaderRewriteDef, LineError, MapLocalBody,
     MapLocalDef, UrlRewriteDef,
 };
 use http::StatusCode;
 use http::header::{CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
-#[cfg(test)]
-use sha2::{Digest, Sha256};
 
 use crate::heads::{HeadConditions, Heads};
 use crate::jq::{Jq, JqOutcome};
 use crate::pattern::Pattern;
+use crate::regexes::Regexes;
 use crate::script::{Script, ScriptKind};
+use crate::shortage::Shortage;
 use crate::view::{HeaderAction, LineView};
 
 pub(crate) use concord_config::mitm::UrlAction;
 
 mod index;
+mod literals;
 mod resource;
+#[cfg(test)]
+pub(crate) mod testkit;
 mod views;
 
 #[cfg(all(test, unix))]
 pub(crate) use resource::read_resource;
-pub(crate) use resource::{FileKind, FileRecord, FileRef, PreparedResources};
+pub(crate) use resource::{FileKind, FileRecord, FileRef, PreparedResources, UsedFiles};
 pub use resource::{LocalBody, PinKey, PinRead, Pins, ResourceDir};
 
 /// The piece a map-local file is answered in. A file no larger than one piece stays in memory:
@@ -39,7 +40,7 @@ const TINY_GIF_BASE64: &str = "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAA
 
 #[derive(Debug)]
 pub struct UrlRewrite {
-    pattern: Pattern,
+    pub(crate) pattern: Pattern,
     /// Quantumult X's `url-and-header`: matched against the request head once the URL matches.
     head: Option<Pattern>,
     pub replacement: String,
@@ -78,7 +79,8 @@ struct BodyReplacement {
 #[derive(Debug)]
 enum BodyAction {
     Replace(Vec<BodyReplacement>),
-    Jq(Jq),
+    /// The filter, and the file its line names when it is not in the line.
+    Jq(Arc<Jq>, Option<String>),
 }
 
 #[derive(Debug)]
@@ -130,32 +132,39 @@ pub fn tiny_gif() -> Vec<u8> {
     decode_base64(TINY_GIF_BASE64).unwrap_or_default()
 }
 
-pub(crate) fn compile_url_rewrite(def: &UrlRewriteDef) -> Result<UrlRewrite, LineError> {
+pub(crate) fn compile_url_rewrite(
+    def: &UrlRewriteDef,
+    regexes: &Arc<Regexes>,
+) -> Result<UrlRewrite, LineError> {
+    let head = def.head.as_deref();
     Ok(UrlRewrite {
-        pattern: Pattern::new(&def.pattern)?,
-        head: def.head.as_deref().map(Pattern::new).transpose()?,
+        pattern: Pattern::new(&def.pattern, regexes)?,
+        head: head.map(|p| Pattern::new(p, regexes)).transpose()?,
         replacement: def.replacement.clone(),
         action: def.action,
         module: None,
     })
 }
 
-pub(crate) fn compile_header_rewrite(def: &HeaderRewriteDef) -> Result<HeaderRewrite, LineError> {
+pub(crate) fn compile_header_rewrite(
+    def: &HeaderRewriteDef,
+    regexes: &Arc<Regexes>,
+) -> Result<HeaderRewrite, LineError> {
     let edit = match &def.edit {
         HeaderEditDef::Add(name, value) => HeaderEdit::Add(name.clone(), value.clone()),
         HeaderEditDef::Del(name) => HeaderEdit::Del(name.clone()),
         HeaderEditDef::Replace(name, value) => HeaderEdit::Replace(name.clone(), value.clone()),
         HeaderEditDef::ReplaceRegex(name, pattern, with) => {
-            HeaderEdit::ReplaceRegex(name.clone(), Pattern::new(pattern)?, with.clone())
+            HeaderEdit::ReplaceRegex(name.clone(), Pattern::new(pattern, regexes)?, with.clone())
         }
         HeaderEditDef::Text(pattern, with) => {
-            HeaderEdit::Text(Pattern::new(pattern)?, with.clone())
+            HeaderEdit::Text(Pattern::new(pattern, regexes)?, with.clone())
         }
     };
     Ok(HeaderRewrite {
         response: def.response,
-        pattern: Pattern::new(&def.pattern)?,
-        conditions: HeadConditions::compile(&def.conditions)?,
+        pattern: Pattern::new(&def.pattern, regexes)?,
+        conditions: HeadConditions::compile(&def.conditions, regexes)?,
         edit,
         module: None,
     })
@@ -234,7 +243,8 @@ impl HeaderRewrite {
 pub(crate) fn compile_body_rewrite(
     def: &BodyRewriteDef,
     prepared: &PreparedResources,
-    files: &mut Vec<FileRecord>,
+    files: &mut UsedFiles,
+    regexes: &Arc<Regexes>,
 ) -> Result<BodyRewrite, LineError> {
     let action = match &def.action {
         BodyActionDef::Replace(pairs) => BodyAction::Replace(
@@ -242,25 +252,21 @@ pub(crate) fn compile_body_rewrite(
                 .iter()
                 .map(|(pattern, with)| {
                     Ok(BodyReplacement {
-                        pattern: Pattern::multiline(pattern)?,
+                        pattern: Pattern::multiline(pattern, regexes)?,
                         with: with.clone(),
                     })
                 })
                 .collect::<Result<_, LineError>>()?,
         ),
-        BodyActionDef::Jq(expression) => BodyAction::Jq(Jq::compile(expression)?),
+        BodyActionDef::Jq(expression) => BodyAction::Jq(Arc::new(Jq::compile(expression)?), None),
         BodyActionDef::JqFile(name) => {
-            let (code, _) = prepared.consult_whole("jq file", name, files)?;
-            let code = std::str::from_utf8(&code).map_err(|_| {
-                LineError::resource(format!("jq file {} is not UTF-8", quote(name)))
-            })?;
-            BodyAction::Jq(Jq::compile(code)?)
+            BodyAction::Jq(files.filter(prepared, name)?, Some(name.clone()))
         }
     };
     Ok(BodyRewrite {
         response: def.response,
-        pattern: Pattern::new(&def.pattern)?,
-        conditions: HeadConditions::compile(&def.conditions)?,
+        pattern: Pattern::new(&def.pattern, regexes)?,
+        conditions: HeadConditions::compile(&def.conditions, regexes)?,
         action,
         module: None,
     })
@@ -270,12 +276,12 @@ pub(crate) fn compile_body_rewrite(
 pub(crate) enum RuleRewrite {
     Unchanged,
     Rewritten(String),
-    Overflow,
+    Overflow(Shortage),
 }
 
 impl BodyRewrite {
     pub(crate) fn uses_jq(&self) -> bool {
-        matches!(self.action, BodyAction::Jq(_))
+        matches!(self.action, BodyAction::Jq(..))
     }
 
     pub(crate) fn apply(
@@ -304,7 +310,9 @@ impl BodyRewrite {
                         }
                         crate::pattern::ReplaceOutcome::Unchanged
                         | crate::pattern::ReplaceOutcome::Failed => {}
-                        crate::pattern::ReplaceOutcome::Overflow => return RuleRewrite::Overflow,
+                        crate::pattern::ReplaceOutcome::Overflow(why) => {
+                            return RuleRewrite::Overflow(why);
+                        }
                     }
                 }
                 match current {
@@ -312,9 +320,9 @@ impl BodyRewrite {
                     None => RuleRewrite::Unchanged,
                 }
             }
-            BodyAction::Jq(jq) => match jq.run_bounded(body, max_bytes, charge) {
+            BodyAction::Jq(jq, _) => match jq.run_bounded(body, max_bytes, charge) {
                 JqOutcome::Rewritten(rewritten) => RuleRewrite::Rewritten(rewritten),
-                JqOutcome::Overflow => RuleRewrite::Overflow,
+                JqOutcome::Overflow(why) => RuleRewrite::Overflow(why),
                 JqOutcome::NotJson => {
                     tracing::debug!("[MITM] jq rewrite skipped: the body is not JSON");
                     RuleRewrite::Unchanged
@@ -334,7 +342,8 @@ impl BodyRewrite {
 pub(crate) fn compile_map_local(
     def: &MapLocalDef,
     prepared: &PreparedResources,
-    files: &mut Vec<FileRecord>,
+    files: &mut UsedFiles,
+    regexes: &Arc<Regexes>,
 ) -> Result<(MapLocal, LineView), LineError> {
     let body = match &def.body {
         MapLocalBody::Text => LocalBody::Bytes(Bytes::copy_from_slice(def.data.as_bytes())),
@@ -342,25 +351,17 @@ pub(crate) fn compile_map_local(
         MapLocalBody::Base64(bytes) => LocalBody::Bytes(bytes.clone().into()),
         MapLocalBody::File { base64: false } => {
             let file = FileRef::new("data", &def.data, FileKind::LocalRaw);
-            prepared.consult(file, files)?.0
+            prepared.consult(file, &mut files.records)?.0
         }
-        MapLocalBody::File { base64: true } => {
-            let (text, _) = prepared.consult_whole("data", &def.data, files)?;
-            let text = String::from_utf8_lossy(&text);
-            LocalBody::Bytes(
-                decode_base64(text.trim())
-                    .map_err(|err| err.within("data"))?
-                    .into(),
-            )
-        }
+        MapLocalBody::File { base64: true } => LocalBody::Bytes(files.base64(prepared, &def.data)?),
     };
     let mut header = def.header.clone();
     if !header.contains_key(CONTENT_TYPE) {
         header.insert(CONTENT_TYPE, HeaderValue::from_static(def.content_type));
     }
     let rule = MapLocal {
-        pattern: Pattern::new(&def.pattern)?,
-        conditions: HeadConditions::compile(&def.conditions)?,
+        pattern: Pattern::new(&def.pattern, regexes)?,
+        conditions: HeadConditions::compile(&def.conditions, regexes)?,
         status: def.status,
         header,
         body,
@@ -372,46 +373,6 @@ pub(crate) fn compile_map_local(
     };
     let view = views::map_local_view(&rule, def.body.data_type(), data, def.request, &def.header);
     Ok((rule, view))
-}
-
-#[cfg(test)]
-pub(crate) fn parse_url_rewrite(line: &str) -> Result<UrlRewrite, LineError> {
-    compile_url_rewrite(&concord_config::mitm::parse_url_rewrite(line)?)
-}
-
-#[cfg(test)]
-pub(crate) fn parse_header_rewrite(line: &str) -> Result<HeaderRewrite, LineError> {
-    compile_header_rewrite(&concord_config::mitm::parse_header_rewrite(line)?)
-}
-
-#[cfg(test)]
-pub(crate) fn parse_body_rewrite(line: &str) -> Result<BodyRewrite, LineError> {
-    let def = concord_config::mitm::parse_body_rewrite(line)?;
-    let prepared = match &def.action {
-        BodyActionDef::JqFile(name) => {
-            PreparedResources::read_whole(&ResourceDir::from_dir(""), "jq file", name)
-        }
-        _ => PreparedResources::default(),
-    };
-    compile_body_rewrite(&def, &prepared, &mut Vec::new())
-}
-
-#[cfg(test)]
-pub(crate) fn parse_map_local(
-    line: &str,
-    resources: &Path,
-    request: bool,
-) -> Result<(MapLocal, LineView), LineError> {
-    let def = concord_config::mitm::parse_map_local(line, request)?;
-    let dir = ResourceDir::from_dir(resources);
-    let prepared = match &def.body {
-        MapLocalBody::File { base64: false } => PreparedResources::read_local(&dir, &def.data),
-        MapLocalBody::File { base64: true } => {
-            PreparedResources::read_whole(&dir, "data", &def.data)
-        }
-        _ => PreparedResources::default(),
-    };
-    compile_map_local(&def, &prepared, &mut Vec::new())
 }
 
 fn first_local<'r>(
@@ -531,12 +492,14 @@ impl Rules {
     }
 
     pub(crate) fn response_plan_rewrites_body(&self, plan: &ResponsePlan) -> bool {
+        let scripts = plan.scripts.iter();
+        // Which of them runs is known only from the response's head, but none after one
+        // without conditions does.
         !plan.bodies.is_empty()
-            || plan.scripts.first().is_some_and(|&idx| {
-                self.scripts
-                    .get(idx as usize)
-                    .is_some_and(|script| script.requires_body)
-            })
+            || scripts
+                .filter_map(|&idx| self.scripts.get(idx as usize))
+                .find(|script| script.requires_body || script.conditions.is_empty())
+                .is_some_and(|script| script.requires_body)
     }
 
     pub(crate) fn response_rules_from(
@@ -568,85 +531,16 @@ impl Rules {
             .find(|script| heads.allow(&script.conditions));
         (headers, bodies, script)
     }
-
-    #[cfg(test)]
-    pub(crate) fn rewrite_url(
-        &self,
-        url: &str,
-        heads: &Heads<'_>,
-    ) -> Option<(&UrlRewrite, String)> {
-        let scan = self.scan_request(url);
-        self.rewrite_url_from(&scan, url, heads)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn map_local(&self, url: &str, heads: &Heads<'_>) -> Option<&MapLocal> {
-        let scan = self.scan_request(url);
-        self.map_local_from(&scan, url, heads)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn request_mock(&self, url: &str, heads: &Heads<'_>) -> Option<&MapLocal> {
-        let scan = self.scan_request(url);
-        self.request_mock_from(&scan, url, heads)
-    }
-
-    /// The header rewrites for an exchange, picked before any of them runs so that each
-    /// condition reads the head as the phase began.
-    #[cfg(test)]
-    pub(crate) fn header_rewrites_for(
-        &self,
-        url: &str,
-        response: bool,
-        heads: &Heads<'_>,
-    ) -> Vec<&HeaderRewrite> {
-        if response {
-            let plan = self.prepare_response(url);
-            self.response_rules_from(&plan, heads).0
-        } else {
-            let scan = self.scan_request(url);
-            self.request_header_rewrites_from(&scan, url, heads)
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn body_rewrites_for(
-        &self,
-        url: &str,
-        response: bool,
-        heads: &Heads<'_>,
-    ) -> Vec<Arc<BodyRewrite>> {
-        if response {
-            let plan = self.prepare_response(url);
-            self.response_rules_from(&plan, heads).1
-        } else {
-            let scan = self.scan_request(url);
-            self.request_body_rewrites_from(&scan, url, heads)
-        }
-    }
-
-    /// The first script whose URL and conditions match; one whose conditions do not
-    /// leaves the turn to the next.
-    #[cfg(test)]
-    pub(crate) fn script_for(
-        &self,
-        url: &str,
-        response: bool,
-        heads: &Heads<'_>,
-    ) -> Option<&std::sync::Arc<Script>> {
-        if response {
-            let plan = self.prepare_response(url);
-            self.response_rules_from(&plan, heads).2
-        } else {
-            let scan = self.scan_request(url);
-            self.request_script_from(&scan, url, heads)
-        }
-    }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
+    use sha2::{Digest, Sha256};
+
     use super::resource::{ResourceSeen, local_file, read_resource_seen};
+    use super::testkit::*;
     use super::*;
 
     fn rewrite(line: &str) -> (UrlAction, String) {
@@ -1180,6 +1074,48 @@ mod tests {
     }
 
     #[test]
+    fn lines_naming_one_file_share_what_it_gives_and_show_its_name() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join("f.jq"), ".a").unwrap();
+        std::fs::write(home.path().join("f.b64"), "aGVsbG8=").unwrap();
+        let dir = ResourceDir::from_dir(home.path());
+
+        let mut jq =
+            concord_config::mitm::parse_body_rewrite("http-response-jq ^https://a '.'").unwrap();
+        jq.action = BodyActionDef::JqFile("f.jq".into());
+        let prepared = PreparedResources::read_whole(&dir, "jq file", "f.jq");
+        let mut files = UsedFiles::default();
+        let [one, two] = [(); 2]
+            .map(|()| compile_body_rewrite(&jq, &prepared, &mut files, &Arc::default()).unwrap());
+        let (BodyAction::Jq(a, _), BodyAction::Jq(b, _)) = (&one.action, &two.action) else {
+            panic!("{one:?} {two:?}");
+        };
+        assert!(Arc::ptr_eq(a, b));
+        assert_eq!(one.note(), "jq f.jq");
+        let LineView::BodyRewrite(view) = one.view() else {
+            panic!("{:?}", one.view());
+        };
+        assert_eq!(view.jq.as_deref(), Some("f.jq"));
+
+        let line = r#"^https://a data-type=file data="f.b64""#;
+        let mut local = concord_config::mitm::parse_map_local(line, false).unwrap();
+        local.body = MapLocalBody::File { base64: true };
+        let prepared = PreparedResources::read_whole(&dir, "data", "f.b64");
+        let [one, two] = [(); 2].map(|()| {
+            match compile_map_local(&local, &prepared, &mut files, &Arc::default())
+                .unwrap()
+                .0
+                .body
+            {
+                LocalBody::Bytes(bytes) => bytes,
+                body => panic!("{body:?}"),
+            }
+        });
+        assert_eq!(one, "hello");
+        assert_eq!(one.as_ptr(), two.as_ptr());
+    }
+
+    #[test]
     fn header_replace_regex_keeps_values_on_zero_match_and_still_reports_presence() {
         let rule = parse_header_rewrite(
             r"http-response ^https://a\.test/ header-replace-regex X-Tag foo bar",
@@ -1242,7 +1178,15 @@ mod tests {
         )
         .unwrap();
         let prep_ok = PreparedResources::read_local(&res, &raw_ok.data);
-        assert!(compile_map_local(&raw_ok, &prep_ok, &mut Vec::new()).is_ok());
+        assert!(
+            compile_map_local(
+                &raw_ok,
+                &prep_ok,
+                &mut UsedFiles::default(),
+                &Arc::default()
+            )
+            .is_ok()
+        );
 
         let raw_hard = concord_config::mitm::parse_map_local(
             r#"^https://a\.test/x data-type=file data="hard.txt""#,
@@ -1251,7 +1195,13 @@ mod tests {
         .unwrap();
         let prep_hard = PreparedResources::read_local(&res, &raw_hard.data);
         assert!(
-            compile_map_local(&raw_hard, &prep_hard, &mut Vec::new()).is_err(),
+            compile_map_local(
+                &raw_hard,
+                &prep_hard,
+                &mut UsedFiles::default(),
+                &Arc::default()
+            )
+            .is_err(),
             "hard-linked map-local file must be rejected when elevated"
         );
 
@@ -1259,7 +1209,13 @@ mod tests {
         b64_hard.body = MapLocalBody::File { base64: true };
         let prep_b64 = PreparedResources::read_whole(&res, "data", &b64_hard.data);
         assert!(
-            compile_map_local(&b64_hard, &prep_b64, &mut Vec::new()).is_err(),
+            compile_map_local(
+                &b64_hard,
+                &prep_b64,
+                &mut UsedFiles::default(),
+                &Arc::default()
+            )
+            .is_err(),
             "hard-linked base64 map-local file must be rejected when elevated"
         );
 
@@ -1269,18 +1225,40 @@ mod tests {
         )
         .unwrap();
         let prep_link = PreparedResources::read_local(&res, &raw_link_parent.data);
-        assert!(compile_map_local(&raw_link_parent, &prep_link, &mut Vec::new()).is_err());
+        assert!(
+            compile_map_local(
+                &raw_link_parent,
+                &prep_link,
+                &mut UsedFiles::default(),
+                &Arc::default()
+            )
+            .is_err()
+        );
 
         let mut jq_def =
             concord_config::mitm::parse_body_rewrite(r"http-response-jq ^https://a\.test/ '.'")
                 .unwrap();
         jq_def.action = BodyActionDef::JqFile("ok.jq".into());
         let prep_jq_ok = PreparedResources::read_whole(&res, "jq file", "ok.jq");
-        assert!(compile_body_rewrite(&jq_def, &prep_jq_ok, &mut Vec::new()).is_ok());
+        assert!(
+            compile_body_rewrite(
+                &jq_def,
+                &prep_jq_ok,
+                &mut UsedFiles::default(),
+                &Arc::default()
+            )
+            .is_ok()
+        );
         jq_def.action = BodyActionDef::JqFile("hard.jq".into());
         let prep_jq_hard = PreparedResources::read_whole(&res, "jq file", "hard.jq");
         assert!(
-            compile_body_rewrite(&jq_def, &prep_jq_hard, &mut Vec::new()).is_err(),
+            compile_body_rewrite(
+                &jq_def,
+                &prep_jq_hard,
+                &mut UsedFiles::default(),
+                &Arc::default()
+            )
+            .is_err(),
             "hard-linked jq file must be rejected when elevated"
         );
 

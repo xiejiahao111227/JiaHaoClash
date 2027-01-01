@@ -1,4 +1,3 @@
-use std::future::poll_fn;
 use std::io;
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -10,6 +9,7 @@ use crate::addr::Address;
 use crate::meta::{FlowMeta, UdpFlow};
 use crate::packet::{SendFuture, UdpPayload};
 use crate::stream::BoxStream;
+use crate::waiters::{Ticket, send_future};
 
 pub trait FlowHandler: Send + Sync + 'static {
     fn handle_tcp(&self, meta: FlowMeta, stream: BoxStream);
@@ -22,13 +22,20 @@ pub trait FlowHandler: Send + Sync + 'static {
     }
 
     /// [`handle_tcp`](Self::handle_tcp) for a flow whose client waits to hear whether it
-    /// connects; the default only hands the flow to `handle_tcp`. `stream` answers success on
+    /// connects; the default only hands the flow on without it. `stream` answers success on
     /// its first read, write or flush, so a handler that dials first does none of these until
     /// the dial is done. For a stream it could not connect, it refuses `answer` with the dial's
     /// error and then shuts `stream` down, which sends the refusal while no reply has begun; a
-    /// stream dropped instead only closes.
-    fn handle_tcp_answering(&self, meta: FlowMeta, stream: BoxStream, _answer: Box<dyn Answer>) {
-        self.handle_tcp(meta, stream);
+    /// stream dropped instead only closes. `scope` ends it as in
+    /// [`handle_tcp_scoped`](Self::handle_tcp_scoped).
+    fn handle_tcp_answering(
+        &self,
+        meta: FlowMeta,
+        stream: BoxStream,
+        _answer: Box<dyn Answer>,
+        scope: CancellationToken,
+    ) {
+        self.handle_tcp_scoped(meta, stream, scope);
     }
 
     /// `reply` is borrowed: a handler clones it only when it keeps a different one.
@@ -41,10 +48,10 @@ pub trait FlowHandler: Send + Sync + 'static {
         false
     }
 
-    /// Runs `round`, whose `handle_udp` calls on this thread may hold datagrams back so they
-    /// leave together when it returns. Rounds do not nest.
-    fn udp_round(&self, round: &mut dyn FnMut()) {
-        round();
+    /// Reads `round` to its end. Its `handle_udp` calls on this thread may hold datagrams back so
+    /// they leave together each time [`UdpRound::read`] returns. Rounds do not nest.
+    fn udp_round(&self, round: &mut dyn UdpRound) {
+        while round.read() {}
     }
 
     /// Opens an explicit UDP association handle whose flows and sessions end on
@@ -66,15 +73,44 @@ pub trait FlowHandler: Send + Sync + 'static {
     }
 }
 
+/// One receive round of a reader that hands over many datagrams at once.
+pub trait UdpRound {
+    /// True when the round goes on: what was held back is sent before the next call, which
+    /// reads over [`buffer`](Self::buffer).
+    fn read(&mut self) -> bool;
+
+    /// What the ranges of [`RoundPayload::keep`](crate::packet::RoundPayload::keep) point into.
+    fn buffer(&self) -> &[u8];
+}
+
 /// Dedicated UDP association handle bound to one inbound association (such as SOCKS5 UDP
 /// ASSOCIATE). Every flow handed to it carries a `conn` that is this association's alone.
 ///
-/// Closing or dropping it refuses further packets and starts no further send or reply write. It
+/// Closing it refuses further packets and starts no further send or reply write. It
 /// waits for nothing, so it is safe from any callback; work another thread is already running
-/// may finish, and the sessions, their connection events included, end shortly after.
+/// may finish, and the sessions, their connection events included, end shortly after. When
+/// the handler tracks associations, dropping one unclosed ends it the same way, once the
+/// datagrams it was handed have been given to the outbound or have failed.
 pub trait UdpAssoc: Send + Sync + 'static {
     fn handle(&self, flow: UdpFlow<'_>, payload: UdpPayload<'_>, reply: &Arc<dyn UdpReply>);
     fn close(&self);
+}
+
+/// Stands in for the association of a handler that tracks none, so its `close` does nothing.
+struct Untracked(Arc<dyn FlowHandler>);
+
+impl UdpAssoc for Untracked {
+    fn handle(&self, flow: UdpFlow<'_>, payload: UdpPayload<'_>, reply: &Arc<dyn UdpReply>) {
+        self.0.handle_udp(flow, payload, reply);
+    }
+
+    fn close(&self) {}
+}
+
+pub fn open_udp_assoc(handler: Arc<dyn FlowHandler>) -> Arc<dyn UdpAssoc> {
+    handler
+        .open_udp_assoc()
+        .unwrap_or_else(|| Arc::new(Untracked(handler)))
 }
 
 /// Puts the echo reply for one request on the device.
@@ -84,19 +120,27 @@ pub type IcmpAnswer = Box<dyn FnOnce() + Send>;
 /// reply code (sing `protocol/socks/lazy.go`).
 pub trait Answer: Send + 'static {
     fn refuse(&self, err: &io::Error);
+
+    /// From here on the client is told of its connection only from within `gate`.
+    fn answer_through(&self, gate: AnswerGate);
 }
 
+/// Runs the write it is given while the client may be answered, and drops it otherwise.
+pub type AnswerGate = Box<dyn Fn(&mut dyn FnMut()) + Send + Sync>;
+
 pub trait UdpReply: Send + Sync + 'static {
-    /// `from` is the address the application sent to, restored from fake-ip.
+    /// `from` is the address the application sent to, restored from fake-ip. `ticket` is as in
+    /// [`PacketSession::poll_send_with`](crate::PacketSession::poll_send_with).
     fn poll_write_back(
         &self,
         cx: &mut Context<'_>,
+        ticket: Option<&mut Ticket>,
         payload: &[u8],
         from: &Address,
     ) -> Poll<io::Result<()>>;
 
     fn write_back<'a>(&'a self, payload: &'a [u8], from: &'a Address) -> SendFuture<'a> {
-        Box::pin(poll_fn(move |cx| self.poll_write_back(cx, payload, from)))
+        send_future(move |cx, ticket| self.poll_write_back(cx, ticket, payload, from))
     }
 
     /// The session behind this reply has ended, so what it holds for the client can go.
@@ -158,7 +202,8 @@ pub trait ReplyOut {
     /// How many datagrams it takes without asking their lengths.
     fn room(&mut self) -> usize;
 
-    /// Whether it holds room for one more datagram of `len` bytes.
+    /// Whether it takes one more datagram of `len` bytes now. False for every length ends the
+    /// source's turn.
     fn fits(&mut self, len: usize) -> bool;
 
     /// `from` is the address the application sent to. An error of kind `BrokenPipe` means

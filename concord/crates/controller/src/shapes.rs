@@ -11,8 +11,9 @@ use concord_proto::types::{
     ConnectionInfo, DelayRecord, DnsQueryResult, DnsRecord, GeneralState, GroupInfo, LogLevel,
     Network, NodeInfo, ProviderInfo, ProxyGroups, ProxyState,
 };
+use serde::de::value::StrDeserializer;
 use serde::ser::SerializeSeq;
-use serde::{Serialize, Serializer};
+use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Map, Value, json};
 use time::format_description::well_known::Rfc3339;
 use time::{OffsetDateTime, UtcOffset};
@@ -20,18 +21,11 @@ use time::{OffsetDateTime, UtcOffset};
 /// Go's zero `time.Time`, which mihomo writes for a provider never updated.
 const ZERO_TIME: &str = "0001-01-01T00:00:00Z";
 
-pub fn time(millis: i64) -> String {
-    OffsetDateTime::from_unix_timestamp_nanos(i128::from(millis) * 1_000_000)
-        .ok()
-        .and_then(|at| at.format(&Rfc3339).ok())
-        .unwrap_or_else(|| ZERO_TIME.to_string())
-}
-
 fn history(records: &[DelayRecord]) -> Value {
     Value::Array(
         records
             .iter()
-            .map(|record| json!({ "time": time(record.time), "delay": record.delay }))
+            .map(|record| json!({ "time": Rfc3339Time(record.time), "delay": record.delay }))
             .collect(),
     )
 }
@@ -41,6 +35,7 @@ fn base(
     name: &str,
     kind: &str,
     provider: Option<&str>,
+    dialer_proxy: Option<&str>,
     state: Option<&ProxyState>,
 ) -> Map<String, Value> {
     let mut map = Map::new();
@@ -55,7 +50,10 @@ fn base(
     map.insert("interface".into(), json!(""));
     map.insert("routing-mark".into(), json!(0));
     map.insert("provider-name".into(), json!(provider.unwrap_or_default()));
-    map.insert("dialer-proxy".into(), json!(""));
+    map.insert(
+        "dialer-proxy".into(),
+        json!(dialer_proxy.unwrap_or_default()),
+    );
     map.insert("alive".into(), json!(state.is_none_or(|state| state.alive)));
     map.insert(
         "history".into(),
@@ -81,15 +79,20 @@ fn base(
 
 /// `outbound/base.go:131` adds `id` for a node; groups write none.
 pub fn node(info: &NodeInfo, state: Option<&ProxyState>) -> Value {
-    let mut map = base(&info.name, &info.kind, info.provider.as_deref(), state);
+    let provider = info.provider.as_deref();
+    let dialer_proxy = info.dialer_proxy.as_deref();
+    let mut map = base(&info.name, &info.kind, provider, dialer_proxy, state);
     map.insert("id".into(), json!(""));
+    if let Some(reason) = &info.unavailable {
+        map.insert("unavailable".into(), json!(reason));
+    }
     Value::Object(map)
 }
 
 /// `selector.go` and `urltest.go` `MarshalJSON`: `fixed` and `expectedStatus`
 /// only on the kinds that have them.
 pub fn group(info: &GroupInfo, state: Option<&ProxyState>) -> Value {
-    let mut map = base(&info.name, &info.kind, None, state);
+    let mut map = base(&info.name, &info.kind, None, None, state);
     map.insert("now".into(), json!(info.now.as_deref().unwrap_or_default()));
     map.insert("all".into(), json!(info.all.as_deref().unwrap_or_default()));
     map.insert("testUrl".into(), json!(info.test_url));
@@ -120,10 +123,7 @@ pub fn proxy_provider(info: &ProviderInfo, members: &[(NodeInfo, ProxyState)]) -
         "expectedStatus".into(),
         json!(info.expected_status.clone().unwrap_or_default()),
     );
-    map.insert(
-        "updatedAt".into(),
-        json!(info.updated_at.map_or_else(|| ZERO_TIME.to_string(), time)),
-    );
+    map.insert("updatedAt".into(), updated_at(info.updated_at));
     if let Some(sub) = &info.subscription_info {
         map.insert(
             "subscriptionInfo".into(),
@@ -226,7 +226,7 @@ impl Catalog {
     }
 
     /// mihomo's reserved `default` provider: the profile's own proxies and groups
-    /// (`config/config.go:967-976`).
+    /// (`config/config.go:969-978`).
     pub fn default_provider(&self) -> Value {
         let members = self.default_members().map(|member| self.shape(member));
         Value::Object(Map::from_iter([
@@ -261,7 +261,7 @@ pub fn rule_provider(info: &ProviderInfo) -> Value {
         "ruleCount": info.count,
         "type": "Rule",
         "vehicleType": info.vehicle_type,
-        "updatedAt": info.updated_at.map_or_else(|| ZERO_TIME.to_string(), time),
+        "updatedAt": updated_at(info.updated_at),
     })
 }
 
@@ -331,31 +331,14 @@ fn rule_seq<S: Serializer>(rules: &[RuleView], serializer: S) -> Result<S::Ok, S
     }))
 }
 
-fn level(level: LogLevel) -> &'static str {
-    match level {
-        LogLevel::Debug => "debug",
-        LogLevel::Info => "info",
-        LogLevel::Warning => "warning",
-        LogLevel::Error => "error",
-        LogLevel::Silent => "silent",
-    }
-}
-
 pub fn parse_level(text: &str) -> Option<LogLevel> {
-    match text {
-        "debug" => Some(LogLevel::Debug),
-        "info" => Some(LogLevel::Info),
-        "warning" => Some(LogLevel::Warning),
-        "error" => Some(LogLevel::Error),
-        "silent" => Some(LogLevel::Silent),
-        _ => None,
-    }
+    LogLevel::deserialize(StrDeserializer::<serde::de::value::Error>::new(text)).ok()
 }
 
 /// The structured form's `time` is local, as `hub/route/server.go:549` writes it.
 pub fn log(entry_level: LogLevel, millis: i64, text: &str, structured: bool) -> Value {
     if !structured {
-        return json!({ "type": level(entry_level), "payload": text });
+        return json!({ "type": entry_level, "payload": text });
     }
     let at = OffsetDateTime::from_unix_timestamp_nanos(i128::from(millis) * 1_000_000)
         .unwrap_or(OffsetDateTime::UNIX_EPOCH);
@@ -363,8 +346,8 @@ pub fn log(entry_level: LogLevel, millis: i64, text: &str, structured: bool) -> 
         .unwrap_or(UtcOffset::UTC);
     let at = at.to_offset(offset);
     let name = match entry_level {
-        LogLevel::Warning => "warn",
-        other => level(other),
+        LogLevel::Warning => json!("warn"),
+        other => json!(other),
     };
     json!({
         "time": format!("{:02}:{:02}:{:02}", at.hour(), at.minute(), at.second()),
@@ -413,7 +396,7 @@ pub fn configs(state: &GeneralState) -> Value {
         "inbound-mptcp": false,
         "mode": state.mode,
         "unified-delay": state.unified_delay,
-        "log-level": level(state.log_level),
+        "log-level": state.log_level,
         "ipv6": state.ipv6,
         "interface-name": state.interface_name,
         "routing-mark": state.routing_mark,
@@ -446,6 +429,10 @@ impl Serialize for DecimalStr {
     }
 }
 
+fn updated_at(millis: Option<i64>) -> Value {
+    millis.map_or_else(|| json!(ZERO_TIME), |millis| json!(Rfc3339Time(millis)))
+}
+
 struct Rfc3339Time(i64);
 
 impl Serialize for Rfc3339Time {
@@ -465,7 +452,7 @@ impl Serialize for Rfc3339Time {
 }
 
 /// `C.Metadata` in mihomo's field order: ports are strings, as mihomo keeps
-/// them for old dashboards (`constant/metadata.go:199-202`).
+/// them for old dashboards (`constant/metadata.go:204-207`).
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ConnectionMetadata<'a> {
@@ -520,7 +507,7 @@ pub struct Connection<'a> {
     rule_payload: &'a str,
 }
 
-pub fn connection(info: &ConnectionInfo) -> Connection<'_> {
+pub fn connection(info: &ConnectionInfo, dscp: u8) -> Connection<'_> {
     Connection {
         id: DecimalStr(info.id),
         metadata: ConnectionMetadata {
@@ -547,7 +534,7 @@ pub fn connection(info: &ConnectionInfo) -> Connection<'_> {
             special_proxy: info.special_proxy.as_deref().unwrap_or_default(),
             special_rules: info.special_rules.as_deref().unwrap_or_default(),
             remote_destination: info.remote_destination.as_deref().unwrap_or_default(),
-            dscp: 0,
+            dscp,
             sniff_host: info.sniff_host.as_deref().unwrap_or_default(),
         },
         upload: info.upload,
@@ -576,7 +563,7 @@ fn connection_seq<S: Serializer>(
 ) -> Result<S::Ok, S::Error> {
     let mut entries = serializer.serialize_seq(Some(list.len()))?;
     for record in list {
-        entries.serialize_element(&connection(&connection_info(record)))?;
+        entries.serialize_element(&connection(&connection_info(record), record.meta.dscp))?;
     }
     entries.end()
 }
@@ -661,6 +648,7 @@ pub(crate) mod tests {
             rematch_name: String::new(),
             special_rules: String::new(),
             special_proxy: String::new(),
+            dscp: 0,
         };
         let mut record = ConnRecord::new(
             meta,
@@ -740,7 +728,7 @@ pub(crate) mod tests {
             },
             "upload": info.upload,
             "download": info.download,
-            "start": time(info.start),
+            "start": Rfc3339Time(info.start),
             "chains": info.chains,
             "providerChains": info.provider_chains,
             "rule": info.rule,
@@ -763,6 +751,13 @@ pub(crate) mod tests {
         })
     }
 
+    fn time(millis: i64) -> String {
+        OffsetDateTime::from_unix_timestamp_nanos(i128::from(millis) * 1_000_000)
+            .ok()
+            .and_then(|at| at.format(&Rfc3339).ok())
+            .unwrap_or_else(|| ZERO_TIME.to_string())
+    }
+
     #[test]
     fn rematch_name_reaches_clash_connection_metadata() {
         let mut info: ConnectionInfo = serde_json::from_value(json!({
@@ -772,10 +767,10 @@ pub(crate) mod tests {
             "rematchName": "Next"
         }))
         .unwrap();
-        let value = serde_json::to_value(connection(&info)).unwrap();
+        let value = serde_json::to_value(connection(&info, 0)).unwrap();
         assert_eq!(value["metadata"]["rematchName"], "Next");
         info.rematch_name = None;
-        let value = serde_json::to_value(connection(&info)).unwrap();
+        let value = serde_json::to_value(connection(&info, 0)).unwrap();
         assert_eq!(value["metadata"]["rematchName"], "");
     }
 
@@ -879,7 +874,7 @@ pub(crate) mod tests {
 
         let list = [tcp_minimal, udp_multihop_special, neg_time, boundary_time];
         for info in &list {
-            let new_bytes = serde_json::to_vec(&connection(info)).unwrap();
+            let new_bytes = serde_json::to_vec(&connection(info, 0)).unwrap();
             let old_bytes = serde_json::to_vec(&legacy_connection(info)).unwrap();
             assert_eq!(
                 std::str::from_utf8(&new_bytes).unwrap(),
@@ -988,6 +983,7 @@ pub(crate) mod tests {
             kind: "Selector".into(),
             now: Some("b".into()),
             all: Some(vec!["b".into(), "a".into()]),
+            more: None,
             test_url: String::new(),
             expected_status: None,
             fixed: None,
@@ -1038,6 +1034,8 @@ pub(crate) mod tests {
             expected_status: None,
             behavior: Some("ipcidr".into()),
             format: Some("mrs".into()),
+            load_error: None,
+            from_module: false,
         };
         let value = rule_provider(&info);
         assert_eq!(value["behavior"], "IPCIDR");

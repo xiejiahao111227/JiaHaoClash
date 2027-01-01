@@ -6,6 +6,7 @@ use std::io;
 use std::sync::{Arc, Mutex};
 
 use concord_common::BoxStream;
+use concord_common::plugin::ShadowTlsVersion;
 use concord_common::sync::lock;
 use concord_tls::{TlsConnector, TlsOptions, TrustStore};
 use concord_transport::{
@@ -70,7 +71,7 @@ impl Decoy {
     }
 }
 
-fn client_options(password: &str, version: u8, alpn: &[&str]) -> ShadowTlsOptions {
+fn client_options(password: &str, version: ShadowTlsVersion, alpn: &[&str]) -> ShadowTlsOptions {
     ShadowTlsOptions {
         password: password.into(),
         version,
@@ -180,6 +181,10 @@ struct WriteSums {
 async fn serve_v2(client: DuplexStream, decoy: &Decoy, password: &str) {
     let (mut cr, cw) = split(client);
     let hello = read_frame(&mut cr).await.unwrap();
+    assert!(
+        hello.windows(12).any(|w| w == b"\x02h2\x08http/1.1"),
+        "a client without an ALPN of its own offers the default one"
+    );
     let upstream = decoy.connect();
     let (mut ur, mut uw) = split(upstream);
     uw.write_all(&hello).await.unwrap();
@@ -369,7 +374,11 @@ fn stack(client: ShadowTlsClient) -> TransportStack {
 #[tokio::test]
 async fn v1_relays_a_tls12_handshake_then_goes_raw() {
     let decoy = Arc::new(decoy(false, &["h2", "http/1.1"]));
-    let client = ShadowTlsClient::new(client_options("pw", 1, &[]), decoy.trust.clone()).unwrap();
+    let client = ShadowTlsClient::new(
+        client_options("pw", ShadowTlsVersion::V1, &[]),
+        decoy.trust.clone(),
+    )
+    .unwrap();
     let (near, far) = duplex(1 << 20);
     let server = {
         let decoy = decoy.clone();
@@ -390,7 +399,11 @@ async fn v1_relays_a_tls12_handshake_then_goes_raw() {
 #[tokio::test]
 async fn v2_prefixes_the_first_write_and_frames_the_rest() {
     let decoy = Arc::new(decoy(true, &["h2", "http/1.1"]));
-    let client = ShadowTlsClient::new(client_options("pw", 2, &[]), decoy.trust.clone()).unwrap();
+    let client = ShadowTlsClient::new(
+        client_options("pw", ShadowTlsVersion::V2, &[]),
+        decoy.trust.clone(),
+    )
+    .unwrap();
     let (near, far) = duplex(1 << 20);
     let server = {
         let decoy = decoy.clone();
@@ -401,18 +414,13 @@ async fn v2_prefixes_the_first_write_and_frames_the_rest() {
 }
 
 #[tokio::test]
-async fn version_zero_means_version_two() {
-    let decoy = decoy(true, &[]);
-    let client = ShadowTlsClient::new(client_options("pw", 0, &[]), decoy.trust.clone()).unwrap();
-    assert_eq!(client.version(), 2);
-    assert!(ShadowTlsClient::new(client_options("pw", 4, &[]), decoy.trust.clone()).is_err());
-}
-
-#[tokio::test]
 async fn v3_signs_the_hello_and_authenticates_every_record() {
     let decoy = Arc::new(decoy(true, &["http/1.1"]));
-    let client =
-        ShadowTlsClient::new(client_options("secret", 3, &WS_ALPN), decoy.trust.clone()).unwrap();
+    let client = ShadowTlsClient::new(
+        client_options("secret", ShadowTlsVersion::V3, &WS_ALPN),
+        decoy.trust.clone(),
+    )
+    .unwrap();
     let (near, far) = duplex(1 << 20);
     let server = {
         let decoy = decoy.clone();
@@ -425,8 +433,11 @@ async fn v3_signs_the_hello_and_authenticates_every_record() {
 #[tokio::test]
 async fn v3_with_the_wrong_password_never_connects() {
     let decoy = Arc::new(decoy(true, &[]));
-    let client =
-        ShadowTlsClient::new(client_options("wrong", 3, &[]), decoy.trust.clone()).unwrap();
+    let client = ShadowTlsClient::new(
+        client_options("wrong", ShadowTlsVersion::V3, &[]),
+        decoy.trust.clone(),
+    )
+    .unwrap();
     let (near, far) = duplex(1 << 20);
     let server = {
         let decoy = decoy.clone();
@@ -464,8 +475,11 @@ async fn v3_rejects_a_decoy_that_is_not_tls13() {
         },
         trust: decoy.trust.clone(),
     };
-    let client =
-        ShadowTlsClient::new(client_options("secret", 3, &[]), decoy.trust.clone()).unwrap();
+    let client = ShadowTlsClient::new(
+        client_options("secret", ShadowTlsVersion::V3, &[]),
+        decoy.trust.clone(),
+    )
+    .unwrap();
     let (near, far) = duplex(1 << 20);
     let server = tokio::spawn(async move { serve_v3(far, &tls12_only, "secret").await });
     let result = stack(client)

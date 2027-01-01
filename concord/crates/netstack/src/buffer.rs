@@ -3,6 +3,7 @@ use std::io::{IoSlice, IoSliceMut};
 use std::sync::{Arc, Mutex, Weak};
 
 use concord_common::pressure::under_memory_pressure;
+use concord_common::stream_buffer::{ReadBufferOptions, StreamBuffer};
 use concord_common::sync::lock;
 
 use crate::seq::Seq;
@@ -67,7 +68,7 @@ impl ChunkPool {
             .unwrap_or_else(|| vec![0u8; CHUNK].into_boxed_slice())
     }
 
-    fn give(&self, chunk: Box<[u8]>) {
+    pub(crate) fn give(&self, chunk: Box<[u8]>) {
         if under_memory_pressure() {
             return;
         }
@@ -102,6 +103,8 @@ pub(crate) struct ByteQueue {
     chunks: VecDeque<Box<[u8]>>,
     head: usize,
     len: usize,
+    front: usize,
+    rear: usize,
 }
 
 impl ByteQueue {
@@ -113,14 +116,64 @@ impl ByteQueue {
         self.len == 0
     }
 
+    fn room(&self) -> usize {
+        CHUNK - self.front - self.rear
+    }
+
+    fn locate(&self, pos: usize) -> (usize, usize, usize) {
+        let room = self.room();
+        let within = pos % room;
+        (pos / room, self.front + within, room - within)
+    }
+
+    /// Whether a chunk with this room empties in writes that are all but full.
+    fn holds_whole_writes(options: ReadBufferOptions) -> bool {
+        let (front, rear) = options.margins();
+        let room = CHUNK.saturating_sub(front + rear);
+        let limit = options.limit().min(room);
+        limit > 0 && room.div_ceil(limit) * limit <= CHUNK
+    }
+
+    /// Positions are counted in whole chunks of one room, so the room changes only while none is held.
+    /// A writer that would end each chunk with a short write gets its headroom in the first one only.
+    pub fn leave_headroom(&mut self, options: ReadBufferOptions) {
+        let (front, rear) = options.margins();
+        if !self.chunks.is_empty() || front + rear >= CHUNK {
+            return;
+        }
+        (self.front, self.rear, self.head) = if Self::holds_whole_writes(options) {
+            (front, rear, 0)
+        } else {
+            (0, 0, front)
+        };
+    }
+
+    pub fn take_front(&mut self, options: ReadBufferOptions) -> Option<StreamBuffer> {
+        let (_, start, left) = self.locate(self.head);
+        let len = left.min(self.len);
+        if len < self.len && !Self::holds_whole_writes(options) {
+            return None;
+        }
+        match options.adopt(self.chunks.pop_front()?, start..start + len) {
+            Ok(buffer) => {
+                self.head = 0;
+                self.len -= len;
+                Some(buffer)
+            }
+            Err(chunk) => {
+                self.chunks.push_front(chunk);
+                None
+            }
+        }
+    }
+
     pub fn push(&mut self, pool: &ChunkPool, mut data: &[u8]) {
         while !data.is_empty() {
-            let tail = self.head + self.len;
-            let (index, within) = (tail / CHUNK, tail % CHUNK);
+            let (index, within, left) = self.locate(self.head + self.len);
             if index >= self.chunks.len() {
                 self.chunks.push_back(pool.take());
             }
-            let take = (CHUNK - within).min(data.len());
+            let take = left.min(data.len());
             let (now, rest) = data.split_at(take);
             let Some(dst) = self
                 .chunks
@@ -144,11 +197,11 @@ impl ByteQueue {
         let mut pos = self.head + offset;
         let mut written = 0;
         while written < out.len() {
-            let (index, within) = (pos / CHUNK, pos % CHUNK);
+            let (index, within, left) = self.locate(pos);
             let Some(chunk) = self.chunks.get(index) else {
                 return false;
             };
-            let take = (CHUNK - within).min(out.len() - written);
+            let take = left.min(out.len() - written);
             match (
                 out.get_mut(written..written + take),
                 chunk.get(within..within + take),
@@ -176,8 +229,8 @@ impl ByteQueue {
         let end = pos + len;
         let mut count = 0;
         while pos < end {
-            let (index, within) = (pos / CHUNK, pos % CHUNK);
-            let take = (CHUNK - within).min(end - pos);
+            let (index, within, left) = self.locate(pos);
+            let take = left.min(end - pos);
             let bytes = self.chunks.get(index)?.get(within..within + take)?;
             *out.get_mut(count)? = IoSlice::new(bytes);
             count += 1;
@@ -197,12 +250,13 @@ impl ByteQueue {
             }
             return;
         }
-        while self.head >= CHUNK {
+        let room = self.room();
+        while self.head >= room {
             let Some(chunk) = self.chunks.pop_front() else {
                 break;
             };
             pool.give(chunk);
-            self.head -= CHUNK;
+            self.head -= room;
         }
     }
 
@@ -211,8 +265,8 @@ impl ByteQueue {
         let mut pos = self.head;
         let mut count = 0;
         for slot in out.iter_mut() {
-            let (index, within) = (pos / CHUNK, pos % CHUNK);
-            let take = (CHUNK - within).min(end - pos);
+            let (index, within, left) = self.locate(pos);
+            let take = left.min(end - pos);
             let Some(bytes) = self
                 .chunks
                 .get(index)
@@ -237,20 +291,21 @@ impl ByteQueue {
         out: &mut [IoSliceMut<'a>],
     ) -> usize {
         let tail = self.head + self.len;
+        let (front, room) = (self.front, self.room());
         let mut end = tail;
         for _ in 0..out.len() {
-            end = ((end / CHUNK + 1) * CHUNK).min(tail + max);
+            end = ((end / room + 1) * room).min(tail + max);
         }
-        while self.chunks.len() < end.div_ceil(CHUNK) {
+        while self.chunks.len() < end.div_ceil(room) {
             self.chunks.push_back(pool.take());
         }
         let mut pos = tail;
         let mut count = 0;
-        for (slot, chunk) in out.iter_mut().zip(self.chunks.range_mut(tail / CHUNK..)) {
-            let within = pos % CHUNK;
-            let take = (CHUNK - within).min(end - pos);
+        for (slot, chunk) in out.iter_mut().zip(self.chunks.range_mut(tail / room..)) {
+            let within = pos % room;
+            let take = (room - within).min(end - pos);
             let Some(bytes) = chunk
-                .get_mut(within..within + take)
+                .get_mut(front + within..front + within + take)
                 .filter(|bytes| !bytes.is_empty())
             else {
                 break;
@@ -268,7 +323,7 @@ impl ByteQueue {
     }
 
     pub fn trim(&mut self, pool: &ChunkPool) {
-        while self.chunks.len() > (self.head + self.len).div_ceil(CHUNK) {
+        while self.chunks.len() > (self.head + self.len).div_ceil(self.room()) {
             let Some(chunk) = self.chunks.pop_back() else {
                 break;
             };
@@ -287,10 +342,51 @@ impl ByteQueue {
     }
 }
 
+/// One run of bytes received ahead of `rcv_nxt`. Every piece but the first holds at least
+/// [`CHUNK`] bytes, so extending a run at either end or joining two copies no more than that.
+struct Run {
+    start: Seq,
+    len: u32,
+    pieces: VecDeque<Vec<u8>>,
+}
+
+impl Run {
+    fn end(&self) -> Seq {
+        self.start + self.len
+    }
+
+    fn append(&mut self, data: &[u8]) {
+        self.len += data.len() as u32;
+        match self.pieces.back_mut() {
+            Some(last) => last.extend_from_slice(data),
+            None => self.pieces.push_back(data.to_vec()),
+        }
+    }
+
+    fn prepend(&mut self, data: &[u8]) {
+        self.start = self.start - data.len() as u32;
+        self.len += data.len() as u32;
+        match self.pieces.front_mut() {
+            Some(first) if first.len() < CHUNK => *first = [data, first.as_slice()].concat(),
+            _ => self.pieces.push_front(data.to_vec()),
+        }
+    }
+
+    /// Takes over `next`, which starts where this ends.
+    fn join(&mut self, mut next: Run) {
+        if let Some(first) = next.pieces.pop_front_if(|first| first.len() < CHUNK) {
+            next.len -= first.len() as u32;
+            self.append(&first);
+        }
+        self.len += next.len;
+        self.pieces.append(&mut next.pieces);
+    }
+}
+
 /// Segments received ahead of `rcv_nxt`, kept sorted and disjoint.
 #[derive(Default)]
 pub(crate) struct Reassembly {
-    ranges: Vec<(Seq, Vec<u8>)>,
+    ranges: Vec<Run>,
     /// Start of the range that took the latest segment, reported first in SACK.
     latest: Option<Seq>,
 }
@@ -302,15 +398,15 @@ impl Reassembly {
         self.ranges.is_empty()
     }
 
+    pub fn ranges(&self) -> usize {
+        self.ranges.len()
+    }
+
     /// How many ranges are held, their bytes, and where the last one ends.
     #[cfg(any(test, feature = "fuzzing"))]
     pub fn held(&self) -> (usize, usize, Option<Seq>) {
-        let bytes = self.ranges.iter().map(|(_, data)| data.len()).sum();
-        let end = self
-            .ranges
-            .last()
-            .map(|(start, data)| *start + data.len() as u32);
-        (self.ranges.len(), bytes, end)
+        let bytes = self.ranges.iter().map(|run| run.len as usize).sum();
+        (self.ranges.len(), bytes, self.ranges.last().map(Run::end))
     }
 
     /// Stores `data` at `seq`, which is after `rcv_nxt`. Bytes already held are dropped.
@@ -320,59 +416,52 @@ impl Reassembly {
             return false;
         }
         let end = seq + data.len() as u32;
-        let first = self
-            .ranges
-            .partition_point(|(s, d)| (*s + d.len() as u32).lt(seq));
+        let first = self.ranges.partition_point(|run| run.end().lt(seq));
         let mut last = first;
-        while let Some((s, _)) = self.ranges.get(last)
-            && s.le(end)
-        {
+        while self.ranges.get(last).is_some_and(|run| run.start.le(end)) {
             last += 1;
         }
         let overlapping = self.ranges.get(first..last).unwrap_or_default();
-        if let [(s, d)] = overlapping
-            && s.le(seq)
-            && end.le(*s + d.len() as u32)
+        if let [run] = overlapping
+            && run.start.le(seq)
+            && end.le(run.end())
         {
-            self.latest = Some(*s);
+            self.latest = Some(run.start);
             return false;
         }
         if overlapping.is_empty() && self.ranges.len() >= MAX_RANGES {
             return false;
         }
-        let mut absorbed = self.ranges.drain(first..last);
-        let (start, mut merged) = match absorbed.next() {
-            Some((s, d)) if s.le(seq) => (s, d),
-            Some((s, d)) => {
-                let mut prefix = Vec::with_capacity(d.len() + s.since(seq) as usize);
-                prefix.extend_from_slice(data.get(..s.since(seq) as usize).unwrap_or_default());
-                prefix.extend_from_slice(&d);
-                (seq, prefix)
-            }
-            None => (seq, Vec::new()),
+        let part = |from: Seq, to: Seq| {
+            data.get(from.since(seq) as usize..to.since(seq) as usize)
+                .unwrap_or_default()
         };
-        for (s, d) in absorbed {
-            let held = start + merged.len() as u32;
-            merged.extend_from_slice(
-                data.get(held.since(seq) as usize..s.since(seq) as usize)
-                    .unwrap_or_default(),
-            );
-            merged.extend_from_slice(&d);
+        let mut absorbed = self.ranges.drain(first..last);
+        let mut run = absorbed.next().unwrap_or_else(|| Run {
+            start: seq,
+            len: 0,
+            pieces: VecDeque::new(),
+        });
+        if seq.lt(run.start) {
+            run.prepend(part(seq, run.start));
         }
-        let held = start + merged.len() as u32;
-        if held.lt(end) {
-            merged.extend_from_slice(data.get(held.since(seq) as usize..).unwrap_or_default());
+        for next in absorbed {
+            run.append(part(run.end(), next.start));
+            run.join(next);
         }
-        self.ranges.insert(first, (start, merged));
-        self.latest = Some(start);
+        if run.end().lt(end) {
+            run.append(part(run.end(), end));
+        }
+        self.latest = Some(run.start);
+        self.ranges.insert(first, run);
         true
     }
 
     /// What the first stored range to overlap `[seq, end)` holds of it.
     pub fn overlap(&self, seq: Seq, end: Seq) -> Option<(Seq, Seq)> {
-        self.ranges.iter().find_map(|(s, d)| {
-            let held = *s + d.len() as u32;
-            (s.lt(end) && seq.lt(held)).then(|| (seq.max(*s), end.min(held)))
+        self.ranges.iter().find_map(|run| {
+            let held = run.end();
+            (run.start.lt(end) && seq.lt(held)).then(|| (seq.max(run.start), end.min(held)))
         })
     }
 
@@ -380,27 +469,35 @@ impl Reassembly {
     pub fn covers(&self, seq: Seq, end: Seq) -> bool {
         self.ranges
             .iter()
-            .any(|(s, d)| s.le(seq) && end.le(*s + d.len() as u32))
+            .any(|run| run.start.le(seq) && end.le(run.end()))
     }
 
-    /// Removes and returns the data that now continues from `rcv_nxt`, if any.
+    /// Removes and returns the next piece that continues from `rcv_nxt`, if any.
     pub fn take_ready(&mut self, rcv_nxt: Seq) -> Option<Vec<u8>> {
-        while let Some((start, len)) = self.ranges.first().map(|(s, d)| (*s, d.len())) {
-            if (start + len as u32).le(rcv_nxt) {
-                self.ranges.remove(0);
-                continue;
-            }
-            if start.gt(rcv_nxt) {
+        loop {
+            let run = self.ranges.first_mut()?;
+            if run.start.gt(rcv_nxt) {
                 return None;
             }
-            let (_, mut data) = self.ranges.remove(0);
+            let start = run.start;
+            let piece = run.pieces.pop_front();
+            let taken = piece.as_ref().map_or(run.len, |piece| piece.len() as u32);
+            run.start = start + taken;
+            run.len -= taken;
+            let left = (run.len > 0).then_some(run.start);
             if self.latest == Some(start) {
-                self.latest = None;
+                self.latest = left;
             }
-            data.drain(..rcv_nxt.since(start) as usize);
-            return Some(data);
+            if left.is_none() {
+                self.ranges.remove(0);
+            }
+            if let Some(mut piece) = piece
+                && rcv_nxt.lt(start + taken)
+            {
+                piece.drain(..rcv_nxt.since(start) as usize);
+                return Some(piece);
+            }
         }
-        None
     }
 
     /// SACK blocks, the most recently changed range first.
@@ -408,16 +505,16 @@ impl Reassembly {
         out.clear();
         let latest = self
             .latest
-            .and_then(|l| self.ranges.iter().find(|(s, _)| *s == l));
-        if let Some((s, d)) = latest {
-            out.push((*s, *s + d.len() as u32));
+            .and_then(|l| self.ranges.iter().find(|run| run.start == l));
+        if let Some(run) = latest {
+            out.push((run.start, run.end()));
         }
-        for (s, d) in self.ranges.iter().rev() {
+        for run in self.ranges.iter().rev() {
             if out.len() >= limit {
                 break;
             }
-            if Some(*s) != self.latest {
-                out.push((*s, *s + d.len() as u32));
+            if Some(run.start) != self.latest {
+                out.push((run.start, run.end()));
             }
         }
     }
@@ -428,7 +525,11 @@ mod tests {
     use super::*;
 
     fn reassembled_bytes(ooo: &Reassembly) -> usize {
-        ooo.ranges.iter().map(|(_, data)| data.len()).sum()
+        ooo.ranges
+            .iter()
+            .flat_map(|run| &run.pieces)
+            .map(Vec::len)
+            .sum()
     }
 
     #[test]
@@ -541,7 +642,7 @@ mod tests {
         let mut reallocations = 0;
         for index in 0..1000u32 {
             assert!(ooo.insert(Seq(1000 + index * 1460), &segment));
-            let held = ooo.ranges[0].1.capacity();
+            let held = ooo.ranges[0].pieces[0].capacity();
             if held != capacity {
                 capacity = held;
                 reallocations += 1;
@@ -594,7 +695,10 @@ mod tests {
                 .collect();
             assert_eq!(blocks, expected);
             for (start, stop) in runs {
-                let ready = ooo.take_ready(base + start).unwrap();
+                let mut ready = Vec::new();
+                while let Some(piece) = ooo.take_ready(base + start + ready.len() as u32) {
+                    ready.extend(piece);
+                }
                 assert_eq!(ready, (start..stop).map(byte).collect::<Vec<_>>());
             }
             assert!(ooo.is_empty());
@@ -648,5 +752,37 @@ mod tests {
             }
         }
         runs
+    }
+
+    #[test]
+    fn segments_arriving_last_first_are_put_together_in_bounded_pieces() {
+        const SEGMENT: usize = 1400;
+        let data: Vec<u8> = (0..201 * SEGMENT).map(|at| (at / 7) as u8).collect();
+        let base = Seq(u32::MAX - 5000);
+        let last_first: Vec<usize> = (0..201).rev().collect();
+        let mut neighbours_swapped = last_first.clone();
+        for pair in neighbours_swapped[1..].as_chunks_mut::<2>().0 {
+            pair.swap(0, 1);
+        }
+        for order in [last_first, neighbours_swapped] {
+            let mut ooo = Reassembly::default();
+            for index in order {
+                let at = index * SEGMENT;
+                assert!(ooo.insert(base + at as u32, &data[at..at + SEGMENT]));
+            }
+            // Bytes are copied only while their piece is short, so this bounds the copying.
+            let pieces = &ooo.ranges[0].pieces;
+            assert!(
+                pieces
+                    .iter()
+                    .all(|piece| piece.len() <= CHUNK + 2 * SEGMENT)
+            );
+            let mut ready = Vec::new();
+            while let Some(piece) = ooo.take_ready(base + ready.len() as u32) {
+                ready.extend(piece);
+            }
+            assert!(ready == data);
+            assert!(ooo.is_empty());
+        }
     }
 }

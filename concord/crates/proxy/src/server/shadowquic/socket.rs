@@ -3,9 +3,9 @@
 
 use std::fmt;
 use std::io::{self, IoSliceMut};
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
@@ -15,49 +15,12 @@ use tokio::time::Instant;
 
 use super::forwarder::JlsForwarder;
 use super::state::{FlowPath, IncomingAction};
+use crate::server::quic::retain_segments;
 
 /// `metacubex/jls-quic-go 732f2fc9a34d` `jls_forwarder.go:22` (`jlsRateLimitBurstPeriod`).
 const RATE_LIMIT_BURST_PERIOD: Duration = Duration::from_millis(10);
 /// `metacubex/jls-quic-go 732f2fc9a34d` `internal/protocol/protocol.go:111`.
 const MAX_PACKET_BUFFER_SIZE: f64 = 1452.0;
-
-pub(super) async fn send_raw(
-    raw: &Weak<dyn AsyncUdpSocket>,
-    local_v6: bool,
-    path: FlowPath,
-    contents: &[u8],
-) -> io::Result<()> {
-    let Some(raw) = raw.upgrade() else {
-        return Err(io::ErrorKind::BrokenPipe.into());
-    };
-    let destination = match (local_v6, path.peer) {
-        (true, SocketAddr::V4(v4)) => {
-            SocketAddr::new(IpAddr::V6(v4.ip().to_ipv6_mapped()), v4.port())
-        }
-        _ => path.peer,
-    };
-    let transmit = Transmit {
-        destination,
-        ecn: None,
-        contents,
-        segment_size: None,
-        src_ip: path.local,
-    };
-    for _ in 0..4 {
-        match raw.try_send(&transmit) {
-            Ok(()) => return Ok(()),
-            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                let mut poller = raw.clone().create_io_poller();
-                std::future::poll_fn(|cx| poller.as_mut().poll_writable(cx)).await?;
-            }
-            Err(err) => return Err(err),
-        }
-    }
-    Err(io::Error::new(
-        io::ErrorKind::WouldBlock,
-        "JLS UDP socket remained unwritable",
-    ))
-}
 
 /// Per-socket `AsyncUdpSocket` wrapper: hands quinn only what belongs to it, splitting Linux
 /// GRO batches without disabling GSO, and gates what quinn sends.
@@ -69,29 +32,6 @@ pub(super) struct JlsUdpSocket {
 impl JlsUdpSocket {
     pub(super) fn new(raw: Arc<dyn AsyncUdpSocket>, fwd: Arc<JlsForwarder>) -> Self {
         Self { raw, fwd }
-    }
-
-    /// Moves the segments of one GRO slot that are quinn's to its front and returns their
-    /// length. Only the last segment may be shorter than the stride, so the stride holds.
-    fn keep_direct(&self, buf: &mut [u8], meta: &RecvMeta) -> usize {
-        let len = meta.len.min(buf.len());
-        let stride = meta.stride.max(1);
-        let mut kept = 0;
-        for start in (0..len).step_by(stride) {
-            let end = len.min(start + stride);
-            let Some(segment) = buf.get(start..end) else {
-                break;
-            };
-            let from = FlowPath {
-                peer: meta.addr,
-                local: meta.dst_ip,
-            };
-            if self.fwd.receive(from, segment) == IncomingAction::Direct {
-                buf.copy_within(start..end, kept);
-                kept += end - start;
-            }
-        }
-        kept
     }
 }
 
@@ -122,12 +62,14 @@ impl AsyncUdpSocket for JlsUdpSocket {
     ) -> Poll<io::Result<usize>> {
         loop {
             let count = ready!(self.raw.poll_recv(cx, bufs, meta))?;
-            let mut kept = 0;
-            for (buf, meta) in bufs.iter_mut().zip(meta.iter_mut()).take(count) {
-                meta.len = self.keep_direct(buf, meta);
-                kept += meta.len;
-            }
-            // quinn skips an emptied slot (`quinn/src/endpoint.rs`, `poll_socket`).
+            let received = meta.get_mut(..count).unwrap_or_default();
+            let kept = retain_segments(bufs, received, |meta, segment| {
+                let from = FlowPath {
+                    peer: meta.addr,
+                    local: meta.dst_ip,
+                };
+                self.fwd.receive(from, segment) == IncomingAction::Direct
+            });
             if kept > 0 {
                 return Poll::Ready(Ok(count));
             }

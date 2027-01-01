@@ -63,8 +63,10 @@ const TIMEOUT: Duration = Duration::from_secs(5);
 #[derive(Default)]
 struct Answers {
     entries: Mutex<BTreeMap<String, (u16, Vec<u8>)>>,
+    etags: Mutex<BTreeMap<String, String>>,
     hang: AtomicBool,
     calls: AtomicUsize,
+    headers: Mutex<Vec<Vec<(String, String)>>>,
     gate: Mutex<
         std::collections::VecDeque<(
             tokio::sync::oneshot::Sender<()>,
@@ -76,6 +78,33 @@ struct Answers {
 impl Answers {
     fn set(&self, url: &str, status: u16, body: &[u8]) {
         lock(&self.entries).insert(url.to_string(), (status, body.to_vec()));
+    }
+
+    /// Answers 200 with `etag`, and 304 to a request that names it.
+    fn set_tagged(&self, url: &str, body: &[u8], etag: &str) {
+        self.set(url, 200, body);
+        lock(&self.etags).insert(url.to_string(), etag.to_string());
+    }
+
+    /// Holds the next request until the sender is used; the receiver tells it has arrived.
+    fn hold_next(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (entered, arrived) = tokio::sync::oneshot::channel();
+        let (release, released) = tokio::sync::oneshot::channel();
+        lock(&self.gate).push_back((entered, released));
+        (arrived, release)
+    }
+
+    /// The ETag the last request asked with.
+    fn asked_with(&self) -> Option<String> {
+        let headers = lock(&self.headers);
+        let mut last = headers.last().unwrap().iter();
+        last.find(|(name, _)| name == "If-None-Match")
+            .map(|(_, etag)| etag.clone())
     }
 }
 
@@ -89,6 +118,7 @@ impl Fetcher for Answers {
         use tokio::io::AsyncWriteExt as _;
 
         self.calls.fetch_add(1, Ordering::SeqCst);
+        lock(&self.headers).push(request.headers.clone());
         let gate = lock(&self.gate).pop_front();
         if let Some((entered, release)) = gate {
             let _ = entered.send(());
@@ -101,17 +131,33 @@ impl Fetcher for Answers {
             .get(&request.url)
             .cloned()
             .ok_or_else(|| FetchError::new(FetchErrorKind::Connection, "refused"))?;
+        let etag = lock(&self.etags).get(&request.url).cloned();
+        let etag = etag.filter(|_| status == 200);
+        let named = |etag: &String| {
+            let headers = &mut request.headers.iter();
+            headers.any(|(name, value)| name == "If-None-Match" && value == etag)
+        };
+        if etag.as_ref().is_some_and(named) {
+            return Ok(FetchHead {
+                status: 304,
+                headers: Vec::new(),
+            });
+        }
         sink.write_all(&body)
             .await
             .map_err(|err| FetchError::new(FetchErrorKind::Other, err.to_string()))?;
         Ok(FetchHead {
             status,
-            headers: Vec::new(),
+            headers: etag
+                .map(|etag| ("ETag".to_string(), etag))
+                .into_iter()
+                .collect(),
         })
     }
 }
 
 struct Rig {
+    etag_support: bool,
     dir: tempfile::TempDir,
     answers: Arc<Answers>,
     sink: Arc<RecordingSink>,
@@ -152,16 +198,17 @@ impl Rig {
         };
         let store = ResourceStore::open(handles);
         let env = MitmEnv {
+            ceilings: None,
+            memory: None,
             home,
-            trust: TrustStore::from_parts(Vec::new(), &[], Vec::new()),
             dialer: tunnel.upstream_dialer(),
             clock: Arc::new(DeviceClock),
-            runtime: None,
             events: events_sink,
             tasks: tasks.clone(),
         };
         let mitm = Arc::new(Mitm::new(env));
         Self {
+            etag_support: true,
             dir,
             answers,
             sink,
@@ -184,6 +231,7 @@ impl Rig {
             trust: TrustStore::from_parts(Vec::new(), &[], Vec::new()),
             pins: Default::default(),
             tasks: self.tasks.clone(),
+            etag_support: self.etag_support,
         });
         self.store.prepare_apply(self.mitm.clone(), applied).await
     }
@@ -196,6 +244,11 @@ impl Rig {
         let prepared = self.prepare(section, modules).await?;
         prepared.commit(None).finish().await;
         Ok(())
+    }
+
+    /// Reads the home as a first apply does, putting nothing in force.
+    async fn take_over(&self) {
+        drop(self.prepare(MitmDef::default(), Vec::new()).await.unwrap());
     }
 
     async fn apply_modules(&self, modules: Vec<AppliedModule>) {
@@ -251,6 +304,12 @@ impl Rig {
     }
 }
 
+impl ResourceStore {
+    pub(crate) fn stored(&self, url: &str) -> Option<String> {
+        stored_in(&self.index_to_read(), url)
+    }
+}
+
 fn listing_modules() -> MitmDef {
     MitmDef {
         enable: true,
@@ -302,15 +361,17 @@ fn module_of(text: String) -> AppliedModule {
     module.spec.enabled = true;
     module.text = text;
     let empty = BTreeMap::new();
-    let env = concord_config::mitm::module::Environment::current("en".into());
+    let env = concord_config::mitm::module::Environment::current("en".into(), String::new());
     module.def = concord_config::mitm::module::read_module(
         &module.text,
         &concord_config::mitm::module::ModuleInput {
             arguments: &empty,
             attachments: &empty,
             environment: &env,
+            limit: concord_config::mitm::module::ModuleLimit::default(),
         },
-    );
+    )
+    .unwrap();
     module
 }
 
@@ -328,6 +389,7 @@ async fn an_index_that_cannot_be_read_starts_empty_and_the_files_are_fetched_aga
             std::fs::write(&index, broken).unwrap();
         }
         let rig = Rig::at(dir);
+        rig.take_over().await;
         assert!(lock(&rig.store.state).index.urls.is_empty(), "{broken}");
         assert!(!rig.resource_exists(&managed_rel(&keep)), "{broken}");
         if broken == "a directory" {
@@ -351,6 +413,7 @@ async fn a_file_missing_or_of_another_length_is_fetched_again_and_a_damaged_one_
             None => std::fs::remove_file(&file).unwrap(),
         }
         let rig = Rig::at(dir);
+        rig.take_over().await;
         assert_eq!(rig.store.stored(URL), None, "{damaged:?}");
         assert!(!rig.resource_exists(&rel), "{damaged:?}");
         rig.fetched(URL, b"content").await;
@@ -411,7 +474,7 @@ async fn an_index_of_an_older_format_starts_empty_and_inline_stays_in_memory() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn a_replaced_file_stays_until_the_next_open_and_an_unwritten_index_installs_nothing() {
+async fn a_replaced_file_stays_until_the_next_run_and_an_unwritten_index_installs_nothing() {
     let rig = Rig::new();
     assert_eq!(
         rig.store.state_of_for_module("m", URL),
@@ -450,10 +513,37 @@ async fn a_replaced_file_stays_until_the_next_open_and_an_unwritten_index_instal
 
     let dir = rig.shutdown_into_dir().await;
     let reopened = Rig::at(dir);
+    reopened.take_over().await;
     assert!(!reopened.resource_exists(&first));
     assert!(!reopened.resource_exists(&managed_rel(&stored_name(URL, b"three"))));
     assert_eq!(reopened.store.stored(URL).as_deref(), Some(second.as_str()));
     drop(reopened.shutdown_into_dir().await);
+}
+
+#[tokio::test]
+async fn a_store_with_no_profile_reads_what_another_downloads_and_removes_nothing() {
+    let running = Rig::new();
+    let first = running.fetched(URL, b"one").await;
+    let store = &running.store;
+    let beside = ResourceStore::open(StoreHandles {
+        home: store.home.clone(),
+        fetcher: store.fetcher.clone(),
+        events: store.events.clone(),
+        table: store.table.clone(),
+        io_tasks: store.io_tasks.clone(),
+        gate: Arc::default(),
+    });
+    assert_eq!(beside.stored(URL), Some(first.clone()));
+
+    running.answers.set(URL, 200, b"two");
+    store.fill(running.mitm.clone(), Refetch::All).unwrap();
+    running.wait_idle().await;
+    assert_eq!(
+        beside.stored(URL),
+        Some(managed_rel(&stored_name(URL, b"two")))
+    );
+    assert!(running.resource_exists(&first));
+    drop(running.shutdown_into_dir().await);
 }
 
 #[tokio::test]
@@ -791,7 +881,7 @@ async fn a_broken_module_keeps_the_index_and_an_unwritten_index_only_warns() {
 }
 
 #[tokio::test]
-async fn an_open_keeps_a_file_the_index_names_in_another_case() {
+async fn the_first_apply_keeps_a_file_the_index_names_in_another_case() {
     let rig = Rig::new();
     let rel = rig.fetched(URL, b"content").await;
     let dir = rig.shutdown_into_dir().await;
@@ -799,6 +889,7 @@ async fn an_open_keeps_a_file_the_index_names_in_another_case() {
     std::fs::rename(&file, file.with_extension("JS")).unwrap();
     let volume_ignores_case = file.exists();
     let rig = Rig::at(dir);
+    rig.take_over().await;
     if volume_ignores_case {
         assert_eq!(rig.store.stored(URL), Some(rel.clone()));
         assert_eq!(rig.read_resource(&rel), b"content");
@@ -832,7 +923,7 @@ async fn the_index_is_its_owners_alone_when_created_and_when_replaced() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn an_open_removes_only_its_own_leftovers_and_follows_no_link() {
+async fn a_first_apply_removes_only_its_own_leftovers_and_follows_no_link() {
     use std::os::unix::fs::{PermissionsExt, symlink};
 
     use concord_config::mitm::modules::MITM_DIR;
@@ -880,6 +971,10 @@ async fn an_open_removes_only_its_own_leftovers_and_follows_no_link() {
 
     let rig = Rig::at(dir);
     for path in &removed {
+        assert!(path.exists(), "{}", path.display());
+    }
+    rig.take_over().await;
+    for path in &removed {
         assert!(!path.exists(), "{}", path.display());
     }
     for path in &left {
@@ -897,6 +992,7 @@ async fn an_open_removes_only_its_own_leftovers_and_follows_no_link() {
     symlink(&moved, &managed).unwrap();
     let stray = write(moved.join(&unreferenced));
     let rig = Rig::at(dir);
+    rig.take_over().await;
     assert!(stray.is_file());
     drop(rig.shutdown_into_dir().await);
 }
@@ -1093,6 +1189,40 @@ async fn an_update_that_does_not_compile_keeps_that_file_and_installs_the_others
 
 #[cfg(feature = "script")]
 #[tokio::test]
+async fn each_file_one_line_reads_is_told_one_error() {
+    let rig = Rig::new();
+    let urls: Vec<String> = (0..50)
+        .map(|at| format!("https://cdn.test/{at}.js"))
+        .collect();
+    let (mut items, mut providers) = (Vec::new(), String::new());
+    for (at, url) in urls.iter().enumerate() {
+        rig.answers
+            .set(url, 200, format!("function ( {at}").as_bytes());
+        items.push(format!("{{match: ^x{at}, name: s{at}, type: response}}"));
+        providers += &format!("  s{at}: {{url: \"{url}\"}}\n");
+    }
+    let items = items.join(", ");
+    let text = format!("http: {{script: [{items}]}}\nscript-providers:\n{providers}");
+    let module = module_of(text);
+    assert_eq!(module.def.resources.len(), urls.len());
+    rig.apply_modules(vec![module]).await;
+    rig.wait_idle().await;
+
+    let told: HashSet<String> = urls
+        .iter()
+        .map(|url| {
+            let (file, state, failure) = rig.store.state_of_for_module("m", url);
+            assert_eq!((file, state), (None, ResourceState::Failed));
+            failure.unwrap().detail
+        })
+        .collect();
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert_eq!(lock(&rig.store.state).index.urls.len(), urls.len());
+    drop(rig.shutdown_into_dir().await);
+}
+
+#[cfg(feature = "script")]
+#[tokio::test]
 async fn a_loon_module_runs_the_scripts_it_fetched_one_of_which_returns_from_its_top_level() {
     const PLAIN: &str = "https://cdn.test/plain.js";
     const EARLY: &str = "https://cdn.test/early.js";
@@ -1224,5 +1354,254 @@ async fn a_download_that_cannot_be_written_into_place_fails_the_refresh_and_keep
         std::fs::read(rig.dir.path().join(index_path())).unwrap(),
         index
     );
+    drop(rig.shutdown_into_dir().await);
+}
+
+#[tokio::test]
+async fn a_modules_files_are_fetched_as_the_user_agent_it_names() {
+    let rig = Rig::new();
+    rig.answers.set(URL, 200, b"v1");
+    let mut module = reading(&[URL], &[]);
+    module.spec.user_agent = Some("Mine/1".into());
+    rig.apply_modules(vec![module]).await;
+    rig.wait_idle().await;
+
+    let sent = ("User-Agent".to_owned(), "Mine/1".to_owned());
+    assert!(lock(&rig.answers.headers)[0].contains(&sent));
+    drop(rig.shutdown_into_dir().await);
+}
+
+async fn arrived(request: tokio::sync::oneshot::Receiver<()>) {
+    tokio::time::timeout(TIMEOUT, request)
+        .await
+        .expect("the request was sent")
+        .unwrap();
+}
+
+const OTHER: &str = "https://cdn.test/other.js";
+
+impl Rig {
+    /// The module `m` with a file at each of `urls`, none of which could be downloaded.
+    async fn failed(urls: &[&str]) -> Rig {
+        let rig = Rig::new();
+        rig.apply_modules(vec![reading(urls, &[])]).await;
+        rig.wait_idle().await;
+        for url in urls {
+            assert_eq!(rig.state(url), ResourceState::Failed);
+        }
+        rig
+    }
+
+    fn state(&self, url: &str) -> ResourceState {
+        self.store.state_of_for_module("m", url).1
+    }
+
+    fn calls(&self) -> usize {
+        self.answers.calls.load(Ordering::SeqCst)
+    }
+
+    fn retry(&self, url: &str) -> Result<(), Failure> {
+        let which = Refetch::File("m".into(), url.into());
+        self.store.fill(self.mitm.clone(), which)
+    }
+
+    async fn refresh(&self) -> ResourcePhase {
+        self.store.fill(self.mitm.clone(), Refetch::All).unwrap();
+        self.wait_idle().await;
+        self.sink.module_phases("m").pop().unwrap()
+    }
+}
+
+#[tokio::test]
+async fn two_files_of_a_module_retried_in_turn_both_land_and_neither_is_asked_for_twice() {
+    let rig = Rig::failed(&[URL, OTHER]).await;
+    rig.answers.set(URL, 200, b"one");
+    rig.answers.set(OTHER, 200, b"two");
+    let before = rig.calls();
+    let (first_in, first) = rig.answers.hold_next();
+    rig.retry(URL).unwrap();
+    arrived(first_in).await;
+    let (second_in, second) = rig.answers.hold_next();
+    rig.retry(OTHER).unwrap();
+    arrived(second_in).await;
+    rig.retry(URL).unwrap();
+    for url in [URL, OTHER] {
+        assert_eq!(rig.state(url), ResourceState::Fetching);
+    }
+
+    second.send(()).unwrap();
+    first.send(()).unwrap();
+    rig.wait_idle().await;
+    assert_eq!(rig.calls(), before + 2);
+    for (url, body) in [(URL, b"one"), (OTHER, b"two")] {
+        assert_eq!(rig.state(url), ResourceState::Ok);
+        let stored = managed_rel(&stored_name(url, body));
+        assert_eq!(rig.store.stored(url), Some(stored));
+    }
+    drop(rig.shutdown_into_dir().await);
+}
+
+#[tokio::test]
+async fn a_retry_leaves_a_url_to_the_whole_refresh_and_a_whole_refresh_replaces_a_retry() {
+    let rig = Rig::failed(&[URL, OTHER]).await;
+    rig.answers.set(URL, 200, b"one");
+    rig.answers.set(OTHER, 200, b"two");
+    let before = rig.calls();
+    let (whole_in, whole) = rig.answers.hold_next();
+    rig.store.fill(rig.mitm.clone(), Refetch::All).unwrap();
+    arrived(whole_in).await;
+    rig.retry(OTHER).unwrap();
+    whole.send(()).unwrap();
+    rig.wait_idle().await;
+    assert_eq!(rig.calls(), before + 2);
+    assert_eq!(rig.state(OTHER), ResourceState::Ok);
+
+    let ended = rig.sink.module_phases("m").len();
+    let (retry_in, never_sent) = rig.answers.hold_next();
+    rig.retry(URL).unwrap();
+    arrived(retry_in).await;
+    rig.store.fill(rig.mitm.clone(), Refetch::All).unwrap();
+    rig.wait_idle().await;
+    drop(never_sent);
+    assert_eq!(rig.state(URL), ResourceState::Ok);
+    let phases = rig.sink.module_phases("m").split_off(ended);
+    let updating = ResourcePhase::Updating;
+    assert_eq!(
+        phases,
+        [updating.clone(), updating, ResourcePhase::Unchanged]
+    );
+    drop(rig.shutdown_into_dir().await);
+}
+
+#[tokio::test]
+async fn a_retry_of_a_url_the_module_does_not_read_is_refused() {
+    let rig = Rig::failed(&[URL]).await;
+    let before = rig.calls();
+    let unknown = rig.retry(OTHER);
+    assert!(matches!(unknown, Err(Failure::InvalidArguments(_))));
+    rig.wait_idle().await;
+    assert_eq!(rig.calls(), before);
+    drop(rig.shutdown_into_dir().await);
+}
+
+#[tokio::test]
+async fn a_file_the_server_still_has_is_neither_written_nor_installed_again() {
+    let rig = Rig::new();
+    rig.answers.set_tagged(URL, b"v1", "\"1\"");
+    let rel = rig.fetched(URL, b"v1").await;
+
+    // Any write of the index would fail while it is blocked.
+    let index_file = rig.dir.path().join(index_path());
+    let index_aside = block_index(&index_file);
+    assert_eq!(rig.refresh().await, ResourcePhase::Unchanged);
+    assert_eq!(rig.answers.asked_with().as_deref(), Some("\"1\""));
+    unblock_index(&index_file, &index_aside);
+
+    rig.answers.set_tagged(URL, b"v2", "\"2\"");
+    assert_eq!(rig.refresh().await, ResourcePhase::Updated);
+    assert_ne!(rig.store.stored(URL), Some(rel));
+    assert_eq!(rig.refresh().await, ResourcePhase::Unchanged);
+    assert_eq!(rig.answers.asked_with().as_deref(), Some("\"2\""));
+    drop(rig.shutdown_into_dir().await);
+}
+
+#[tokio::test]
+async fn a_damaged_or_missing_file_is_asked_for_whole() {
+    let rig = Rig::new();
+    rig.answers.set_tagged(URL, b"content", "\"1\"");
+    let rel = rig.fetched(URL, b"content").await;
+    let file = rig.dir.path().join(RESOURCES_DIR).join(&rel);
+    for damaged in [Some(b"CONTENT"), None] {
+        match damaged {
+            Some(bytes) => std::fs::write(&file, bytes).unwrap(),
+            None => std::fs::remove_file(&file).unwrap(),
+        }
+        assert_eq!(rig.refresh().await, ResourcePhase::Updated, "{damaged:?}");
+        assert_eq!(rig.answers.asked_with(), None, "{damaged:?}");
+        assert_eq!(rig.read_resource(&rel), b"content");
+    }
+    drop(rig.shutdown_into_dir().await);
+}
+
+#[tokio::test]
+async fn a_file_that_came_without_an_etag_is_asked_for_whole() {
+    let rig = Rig::new();
+    rig.fetched(URL, b"v1").await;
+    assert_eq!(rig.refresh().await, ResourcePhase::Unchanged);
+    assert_eq!(rig.answers.asked_with(), None);
+    drop(rig.shutdown_into_dir().await);
+}
+
+#[tokio::test]
+async fn with_etag_support_off_no_etag_is_sent_or_kept() {
+    let mut rig = Rig::new();
+    rig.answers.set_tagged(URL, b"v1", "\"1\"");
+    rig.fetched(URL, b"v1").await;
+    for etag_support in [false, true] {
+        rig.etag_support = etag_support;
+        rig.apply_modules(vec![reading(&[URL], &[])]).await;
+        assert_eq!(rig.refresh().await, ResourcePhase::Unchanged);
+        assert_eq!(rig.answers.asked_with(), None);
+    }
+    drop(rig.shutdown_into_dir().await);
+}
+
+#[tokio::test]
+async fn an_index_from_before_etags_and_sizes_keeps_its_file_and_gains_both() {
+    let rig = Rig::new();
+    let rel = rig.fetched(URL, b"v1").await;
+    let dir = rig.shutdown_into_dir().await;
+    let index = dir.path().join(index_path());
+    let mut json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&index).unwrap()).unwrap();
+    let entry = json["urls"][URL].as_object_mut().unwrap();
+    entry.remove("etag");
+    entry.remove("size").unwrap();
+    std::fs::write(&index, serde_json::to_vec(&json).unwrap()).unwrap();
+
+    let rig = Rig::at(dir);
+    rig.apply_modules(vec![reading(&[URL], &[])]).await;
+    assert_eq!(rig.store.stored(URL), Some(rel));
+    rig.answers.set_tagged(URL, b"v1", "\"1\"");
+    assert_eq!(rig.refresh().await, ResourcePhase::Unchanged);
+    assert_eq!(rig.answers.asked_with(), None);
+    assert_eq!(rig.refresh().await, ResourcePhase::Unchanged);
+    assert_eq!(rig.answers.asked_with().as_deref(), Some("\"1\""));
+    drop(rig.shutdown_into_dir().await);
+}
+
+#[tokio::test]
+async fn a_file_found_unchanged_loses_the_error_of_an_earlier_download() {
+    let rig = Rig::new();
+    rig.answers.set_tagged(URL, b"v1", "\"1\"");
+    let rel = rig.fetched(URL, b"v1").await;
+    rig.answers.set(URL, 500, b"");
+    assert!(matches!(rig.refresh().await, ResourcePhase::Failed(_)));
+    assert_eq!(rig.state(URL), ResourceState::Failed);
+
+    rig.answers.set(URL, 200, b"v1");
+    rig.retry(URL).unwrap();
+    rig.wait_idle().await;
+    assert_eq!(rig.answers.asked_with().as_deref(), Some("\"1\""));
+    let found = rig.store.state_of_for_module("m", URL);
+    assert_eq!(found, (Some(rel), ResourceState::Ok, None));
+    drop(rig.shutdown_into_dir().await);
+}
+
+#[cfg(feature = "script")]
+#[tokio::test]
+async fn content_that_was_refused_does_not_leave_its_etag() {
+    let rig = Rig::new();
+    rig.answers.set_tagged(URL, b"$done({ v: 1 });", "\"1\"");
+    rig.apply_modules(vec![scripting(&[URL])]).await;
+    rig.wait_idle().await;
+
+    rig.answers.set_tagged(URL, b"function (", "\"2\"");
+    for _ in 0..2 {
+        assert!(matches!(rig.refresh().await, ResourcePhase::Failed(_)));
+        assert_eq!(rig.answers.asked_with().as_deref(), Some("\"1\""));
+        assert_eq!(rig.state(URL), ResourceState::Failed);
+        assert_eq!(rig.run("S0").await, r#"{"v":1}"#);
+    }
     drop(rig.shutdown_into_dir().await);
 }

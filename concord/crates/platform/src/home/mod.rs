@@ -11,6 +11,8 @@ mod plain;
 mod reclaim;
 #[cfg(unix)]
 mod secure;
+#[cfg(all(windows, feature = "testing"))]
+mod testing;
 #[cfg(any(windows, test))]
 mod win_policy;
 #[cfg(windows)]
@@ -178,6 +180,24 @@ pub enum ReplaceError {
     Unsynced(#[source] io::Error),
 }
 
+impl ReplaceError {
+    /// Takes a write that put the new file in place as done, telling `warn` when a power loss may
+    /// undo it.
+    pub fn settled(
+        written: Result<(), ReplaceError>,
+        warn: impl FnOnce(io::Error),
+    ) -> io::Result<()> {
+        match written {
+            Ok(()) => Ok(()),
+            Err(ReplaceError::Unsynced(err)) => {
+                warn(err);
+                Ok(())
+            }
+            Err(ReplaceError::Kept(err)) => Err(err),
+        }
+    }
+}
+
 impl From<ReplaceError> for io::Error {
     fn from(failed: ReplaceError) -> io::Error {
         match failed {
@@ -220,8 +240,16 @@ fn normalize(path: &Path) -> Option<PathBuf> {
     Some(out)
 }
 
-pub fn is_setuid_elevated_for(euid: u32, uid: u32) -> bool {
-    euid == 0 && uid != 0
+pub fn is_privileged() -> bool {
+    #[cfg(unix)]
+    {
+        // SAFETY: geteuid takes no arguments and cannot fail.
+        unsafe { libc::geteuid() == 0 }
+    }
+    #[cfg(windows)]
+    {
+        HomeDir::process_is_elevated()
+    }
 }
 
 pub fn is_setuid_elevated() -> bool {
@@ -305,22 +333,8 @@ impl HomeDir {
     }
 
     #[cfg(windows)]
-    pub fn with_windows_guard(
-        root: impl Into<PathBuf>,
-        owner_sid: Option<&str>,
-    ) -> io::Result<Self> {
-        let guard = win_secure::Guard::for_testing(owner_sid)?;
-        Ok(Self::from_backend(root, |_| Backend::Windows(guard)))
-    }
-
-    #[cfg(windows)]
     pub fn unprivileged(root: impl Into<PathBuf>) -> Self {
         Self::from_backend(root, |_| Backend::Plain)
-    }
-
-    #[cfg(windows)]
-    pub fn current_windows_sid() -> io::Result<String> {
-        win_secure::Guard::current_process_sid()
     }
 
     pub fn root(&self) -> &Path {
@@ -384,11 +398,16 @@ impl HomeDir {
         };
 
         let mut walked = self.root.clone();
-        for component in relative.components() {
+        let mut components = relative.components().peekable();
+        while let Some(component) = components.next() {
             walked.push(component);
             match std::fs::symlink_metadata(&walked) {
                 Ok(meta) if meta.file_type().is_symlink() => {
                     return Err(invalid("path crosses a symlink"));
+                }
+                // Windows reports a path below a file as missing.
+                Ok(meta) if !meta.is_dir() && components.peek().is_some() => {
+                    return Err(io::ErrorKind::NotADirectory.into());
                 }
                 Ok(_) => {}
                 Err(err) if err.kind() == io::ErrorKind::NotFound => break,
@@ -416,18 +435,6 @@ impl HomeDir {
             #[cfg(windows)]
             Resolved::Windows { base, names, guard } => {
                 win_secure::remove_dir_all(&base, &names, guard)
-            }
-        }
-    }
-
-    pub fn remove_dir(&self, path: impl AsRef<Path>) -> io::Result<()> {
-        match self.resolve(path)? {
-            Resolved::Plain(confined) => std::fs::remove_dir(confined),
-            #[cfg(unix)]
-            Resolved::Unix { base, names, .. } => secure::remove_dir(base, &names),
-            #[cfg(windows)]
-            Resolved::Windows { base, names, guard } => {
-                win_secure::remove_dir(&base, &names, guard)
             }
         }
     }
@@ -679,6 +686,18 @@ impl HomeDir {
         }
     }
 
+    /// The file an unfinished atomic write named `temp` was going to be.
+    pub fn staged_for(temp: &str) -> Option<&str> {
+        let (rest, unique) = temp
+            .strip_prefix('.')?
+            .strip_suffix(".tmp")?
+            .rsplit_once('.')?;
+        let (file, pid) = rest.rsplit_once('.')?;
+        let digits =
+            |text: &str, radix: u32| !text.is_empty() && text.chars().all(|c| c.is_digit(radix));
+        (digits(pid, 10) && digits(unique, 16)).then_some(file)
+    }
+
     fn temp_name(&self, name: &str) -> OsString {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -857,18 +876,12 @@ mod tests {
     }
 
     #[test]
-    fn elevation_only_applies_to_root_acting_for_another_user() {
-        for (euid, uid, expected) in [
-            (0, 501, true),
-            (0, 0, false),
-            (502, 501, false),
-            (501, 501, false),
-        ] {
-            assert_eq!(
-                is_setuid_elevated_for(euid, uid),
-                expected,
-                "euid={euid}, uid={uid}",
-            );
+    fn a_path_below_a_file_is_refused() {
+        let (dir, home) = home();
+        std::fs::write(dir.path().join("file"), "x").unwrap();
+        for below in ["file/dist", "file/dist/assets"] {
+            let err = home.confine(below).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::NotADirectory, "{below}");
         }
     }
 

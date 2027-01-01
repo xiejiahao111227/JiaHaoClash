@@ -9,19 +9,19 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use crate::http1::invalid;
 use crate::outgoing::Outgoing;
+use crate::read_byte::{poll_fill, poll_within};
 
 const FIRST_PADDINGS: usize = 16;
 const MAX_FRAME: usize = 65535;
 
-pub(super) fn encode_request(version: u8, protocol: u8, padding: bool) -> Vec<u8> {
+pub(super) fn encode_request(protocol: u8, padding: bool) -> Vec<u8> {
+    let version = u8::from(padding);
     let mut out = vec![version, protocol];
-    if version == 1 {
-        out.push(u8::from(padding));
-        if padding {
-            let len = 256 + rand::rng().random_range(0..512usize);
-            out.extend_from_slice(&u16::try_from(len).unwrap_or(256).to_be_bytes());
-            out.resize(out.len() + len, 0);
-        }
+    if padding {
+        out.push(1);
+        let len = 256 + rand::rng().random_range(0..512usize);
+        out.extend_from_slice(&u16::try_from(len).unwrap_or(256).to_be_bytes());
+        out.resize(out.len() + len, 0);
     }
     out
 }
@@ -50,6 +50,10 @@ impl ReadLayer for Passthrough {
     ) -> Poll<io::Result<()>> {
         Pin::new(io).poll_read(cx, buf)
     }
+
+    fn finished(&self) -> bool {
+        true
+    }
 }
 
 struct RequestFirst {
@@ -73,8 +77,7 @@ impl WriteLayer for RequestFirst {
         io: &mut W,
         cx: &mut Context<'_>,
     ) -> Poll<io::Result<()>> {
-        ready!(self.out.poll_drain(io, cx))?;
-        Pin::new(io).poll_flush(cx)
+        self.out.poll_flush(io, cx)
     }
 
     fn poll_shutdown<W: AsyncWrite + Unpin + ?Sized>(
@@ -144,48 +147,22 @@ impl ReadLayer for PaddedRead {
             }
             match &mut this.read {
                 Read::Header { buf: head, have } => {
-                    let Some(window) = head.get_mut(*have..) else {
-                        return Poll::Ready(Err(invalid("padding header window")));
+                    if !ready!(poll_fill(io, cx, head, have))? {
+                        return Poll::Ready(Ok(()));
+                    }
+                    let [d0, d1, p0, p1] = *head;
+                    this.read = Read::Data {
+                        left: usize::from(u16::from_be_bytes([d0, d1])),
+                        padding: usize::from(u16::from_be_bytes([p0, p1])),
                     };
-                    let mut window = ReadBuf::new(window);
-                    ready!(Pin::new(&mut *io).poll_read(cx, &mut window))?;
-                    let got = window.filled().len();
-                    if got == 0 {
-                        return Poll::Ready(if *have == 0 {
-                            Ok(())
-                        } else {
-                            Err(io::ErrorKind::UnexpectedEof.into())
-                        });
-                    }
-                    *have += got;
-                    if *have == head.len() {
-                        let [d0, d1, p0, p1] = *head;
-                        this.read = Read::Data {
-                            left: usize::from(u16::from_be_bytes([d0, d1])),
-                            padding: usize::from(u16::from_be_bytes([p0, p1])),
-                        };
-                        this.frames += 1;
-                    }
+                    this.frames += 1;
                 }
                 Read::Data { left, padding } => {
                     if *left == 0 {
                         this.read = Read::Skip { left: *padding };
                         continue;
                     }
-                    let take = (*left).min(buf.remaining());
-                    if take == 0 {
-                        return Poll::Ready(Ok(()));
-                    }
-                    let target = buf.initialize_unfilled_to(take);
-                    let mut window = ReadBuf::new(target);
-                    ready!(Pin::new(&mut *io).poll_read(cx, &mut window))?;
-                    let got = window.filled().len();
-                    if got == 0 {
-                        return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
-                    }
-                    buf.advance(got);
-                    *left -= got;
-                    return Poll::Ready(Ok(()));
+                    return poll_within(io, cx, buf, left);
                 }
                 Read::Skip { left } => {
                     if *left == 0 {
@@ -245,9 +222,7 @@ impl WriteLayer for PaddedWrite {
         io: &mut W,
         cx: &mut Context<'_>,
     ) -> Poll<io::Result<()>> {
-        let this = self;
-        ready!(this.out.poll_drain(io, cx))?;
-        Pin::new(io).poll_flush(cx)
+        self.out.poll_flush(io, cx)
     }
 
     fn poll_shutdown<W: AsyncWrite + Unpin + ?Sized>(
@@ -287,6 +262,7 @@ mod tests {
             write.poll_flush(&mut io, &mut cx),
             Poll::Ready(Ok(()))
         ));
+        assert_eq!(write.out.capacity(), 0);
         assert_eq!(io.written, b"REQ:FIRST-LONGHI");
     }
 
@@ -312,6 +288,7 @@ mod tests {
             write.poll_flush(&mut io, &mut cx),
             Poll::Ready(Ok(()))
         ));
+        assert_eq!(write.out.capacity(), 0);
 
         let raw = &io.written;
         let d1 = usize::from(u16::from_be_bytes([raw[0], raw[1]]));

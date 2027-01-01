@@ -1,6 +1,5 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
-mod accept;
 mod bind;
 mod ctx;
 #[cfg(any(test, feature = "fuzzing"))]
@@ -21,13 +20,11 @@ mod udp;
 
 use std::io;
 
-pub use accept::{accept_loop, accept_loop_with};
-pub use bind::LISTEN_BACKLOG;
 pub use concord_common::serve::Protocol;
 pub use ctx::{TlsDialer, TlsFuture};
-pub use listener::{HeldPort, ListenerId, NamedListener, ProxyAuth, Service, held_ports};
-pub use listeners::{Bound, Listeners};
-pub use spec::{ListenSpec, parse_credential};
+pub use listener::{HeldPort, ListenerId, NamedListener, ProxyAuth, Service, Settings, held_ports};
+pub use listeners::Listeners;
+pub use spec::ListenSpec;
 pub use transparent::{PlatformTransparent, TproxyDatagram, Transparent};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

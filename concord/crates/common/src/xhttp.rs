@@ -1,6 +1,8 @@
 //! The values of `xhttp-config` and `xhttp-opts` that `concord-config` and `concord-transport`
 //! both read (mihomo `transport/xhttp/config.go`).
 
+use std::time::Duration;
+
 /// A range that is neither `n` nor `min-max` with `min` at most `max`, as written, or one
 /// that must reach above zero and does not.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -135,8 +137,117 @@ impl XhttpMode {
     }
 }
 
-/// One xhttp server listener (`listener/inbound/vless.go` `XHTTPConfig`). Empty placements
-/// and keys take their defaults when the server is built.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum IdPlacement {
+    #[default]
+    Path,
+    Query,
+    Header,
+    Cookie,
+}
+
+impl IdPlacement {
+    pub fn parse(text: &str) -> Option<Self> {
+        Some(match text {
+            "" | "path" => Self::Path,
+            "query" => Self::Query,
+            "header" => Self::Header,
+            "cookie" => Self::Cookie,
+            _ => return None,
+        })
+    }
+}
+
+/// A client reads `Auto` as `Body`, a listener as every place.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DataPlacement {
+    #[default]
+    Body,
+    Auto,
+    Header,
+    Cookie,
+}
+
+impl DataPlacement {
+    pub fn parse(text: &str) -> Option<Self> {
+        Some(match text {
+            "" | "body" => Self::Body,
+            "auto" => Self::Auto,
+            "header" => Self::Header,
+            "cookie" => Self::Cookie,
+            _ => return None,
+        })
+    }
+}
+
+/// Left unset, mihomo sends no padding and its own servers refuse the request; Xray puts it in the
+/// query of a header.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PaddingPlacement {
+    #[default]
+    QueryInHeader,
+    Header,
+    Cookie,
+    Query,
+}
+
+impl PaddingPlacement {
+    pub fn parse(text: &str) -> Option<Self> {
+        Some(match text {
+            "" | "queryInHeader" => Self::QueryInHeader,
+            "header" => Self::Header,
+            "cookie" => Self::Cookie,
+            "query" => Self::Query,
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct XhttpClientOptions {
+    pub mode: String,
+    pub no_grpc_header: bool,
+    pub x_padding_bytes: String,
+    pub x_padding_obfs_mode: bool,
+    pub x_padding_key: String,
+    pub x_padding_header: String,
+    pub x_padding_placement: PaddingPlacement,
+    pub x_padding_method: String,
+    pub uplink_http_method: String,
+    pub session_placement: IdPlacement,
+    pub session_key: String,
+    pub session_table: String,
+    pub session_length: String,
+    pub seq_placement: IdPlacement,
+    pub seq_key: String,
+    pub uplink_data_placement: DataPlacement,
+    pub uplink_data_key: String,
+    pub uplink_chunk_size: String,
+    pub sc_max_each_post_bytes: String,
+    pub sc_min_posts_interval_ms: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct XhttpReuse {
+    pub max_concurrency: String,
+    pub max_connections: String,
+    pub c_max_reuse_times: String,
+    pub h_max_request_times: String,
+    pub h_max_reusable_secs: String,
+    /// In seconds, 0 for the default and negative for none.
+    pub h_keep_alive_period: i64,
+}
+
+impl XhttpReuse {
+    /// How often a connection sends a keep-alive, which is every `default` where the period is not set.
+    pub fn keep_alive(reuse: Option<&Self>, default: Duration) -> Option<Duration> {
+        match reuse.map_or(0, |reuse| reuse.h_keep_alive_period) {
+            0 => Some(default),
+            period => u64::try_from(period).ok().map(Duration::from_secs),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct XhttpServerOptions {
     pub path: String,
@@ -146,13 +257,13 @@ pub struct XhttpServerOptions {
     pub x_padding_obfs_mode: bool,
     pub x_padding_key: String,
     pub x_padding_header: String,
-    pub x_padding_placement: String,
+    pub x_padding_placement: PaddingPlacement,
     pub x_padding_method: String,
-    pub session_placement: String,
+    pub session_placement: IdPlacement,
     pub session_key: String,
-    pub seq_placement: String,
+    pub seq_placement: IdPlacement,
     pub seq_key: String,
-    pub uplink_data_placement: String,
+    pub uplink_data_placement: DataPlacement,
     pub uplink_data_key: String,
     pub no_sse_header: bool,
     pub sc_stream_up_server_secs: Range,
@@ -170,13 +281,13 @@ impl Default for XhttpServerOptions {
             x_padding_obfs_mode: false,
             x_padding_key: String::new(),
             x_padding_header: String::new(),
-            x_padding_placement: String::new(),
+            x_padding_placement: PaddingPlacement::default(),
             x_padding_method: String::new(),
-            session_placement: String::new(),
+            session_placement: IdPlacement::default(),
             session_key: String::new(),
-            seq_placement: String::new(),
+            seq_placement: IdPlacement::default(),
             seq_key: String::new(),
-            uplink_data_placement: String::new(),
+            uplink_data_placement: DataPlacement::default(),
             uplink_data_key: String::new(),
             no_sse_header: false,
             sc_stream_up_server_secs: Range::new(20, 80),

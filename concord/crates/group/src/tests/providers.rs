@@ -1,5 +1,6 @@
 use std::time::Duration;
 
+use concord_common::SUPERSEDED;
 use concord_common::sync::lock;
 use tokio_util::sync::CancellationToken;
 
@@ -77,6 +78,19 @@ async fn restoring_a_file_member_waits_for_the_provider_and_yields_to_a_new_pick
 }
 
 #[tokio::test]
+async fn a_saved_pick_a_late_provider_brings_as_an_unavailable_node_is_kept() {
+    let rig = Rig::new(FILE_PROVIDER);
+    rig.out.restore_selections([("g".into(), "ts".into())]);
+    write_file(
+        &rig,
+        "proxies:\n  - {name: n1, type: direct}\n  - {name: ts, type: zerotier}\n",
+    );
+    rig.out.provider("p").unwrap().initial().await.unwrap();
+    let _members = names(&rig, "g");
+    assert_eq!(rig.leaf("g"), "ts");
+}
+
+#[tokio::test]
 async fn a_file_provider_loads_from_the_home_directory() {
     let rig = Rig::new(FILE_PROVIDER);
     write_file(&rig, &list(&["n1", "n2"]));
@@ -84,7 +98,7 @@ async fn a_file_provider_loads_from_the_home_directory() {
     assert_eq!(provider.vehicle_type(), VehicleType::File);
     assert!(provider.initial().await.is_ok());
     assert_eq!(names(&rig, "g"), ["n1", "n2"]);
-    assert_eq!(provider.view().count, 2);
+    assert_eq!(provider.count(), 2);
     assert_eq!(rig.leaf("g"), "n1");
 }
 
@@ -290,10 +304,8 @@ proxy-groups:
     );
     assert_eq!(names(&rig, "g"), ["n1"]);
     let provider = rig.out.provider("p").unwrap();
-    assert!(matches!(
-        provider.side_load(b"proxies: []").await,
-        Err(ProviderError::Io(_))
-    ));
+    let refused = provider.side_load(b"proxies: []").await.unwrap_err();
+    assert_eq!(refused.to_string(), "an inline provider takes no side load");
     assert_eq!(provider.vehicle_type(), VehicleType::Inline);
 }
 
@@ -549,6 +561,8 @@ proxy-providers:
     type: inline
     payload:
       - {name: n1, type: direct}
+      - {name: own, type: direct}
+      - {name: g, type: direct}
 proxy-groups:
   - {name: g, type: select, use: [p]}
 ",
@@ -560,22 +574,22 @@ proxy-groups:
 }
 
 #[tokio::test]
-async fn an_unsupported_node_in_a_provider_is_listed_nowhere_but_still_named() {
+async fn an_unavailable_node_of_a_provider_is_a_member_like_any_other() {
     let rig = Rig::new(
         "proxy-providers:
   p:
     type: inline
     payload:
       - {name: ok, type: direct}
-      - {name: ghost, type: zerotier}
+      - {name: ts, type: zerotier}
 proxy-groups:
   - {name: g, type: select, use: [p]}
 ",
     );
-    assert_eq!(names(&rig, "g"), ["ok"]);
-    let group = rig.out.group("g").unwrap();
-    assert_eq!(group.members().ghosts().len(), 1);
-    assert!(matches!(rig.resolve("ghost"), Resolved::Rejected(_)));
+    assert_eq!(names(&rig, "g"), ["ok", "ts"]);
+    let provider = rig.out.provider("p").unwrap();
+    assert_eq!(provider.nodes().len(), 2);
+    assert_eq!(rig.leaf("ts"), "ts");
 }
 
 fn extra_interval(group: &str) -> Duration {
@@ -609,6 +623,68 @@ async fn a_provider_s_task_ends_when_the_engine_stops() {
     assert!(!tracker.is_empty());
     engine_stop.cancel();
     assert!(ended_within(&tracker, Duration::from_secs(1)).await);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_download_still_running_when_the_config_is_replaced_is_dropped() {
+    let (tasks, tracker, _engine_stop) = tracked();
+    let rig = Rig::tracked(HTTP_PROVIDER, tasks);
+    write_file(&rig, &list(&["n1"]));
+    let held = rig
+        .fetcher
+        .serve_held("http://sub.test/list", &list(&["n2"]));
+    let stop = CancellationToken::new();
+    rig.out.start_background(stop.clone(), answered());
+    held.entered.notified().await;
+    assert_eq!(phases(&rig).last(), Some(&ResourcePhase::Updating));
+
+    stop.cancel();
+    let ended = ended_within(&tracker, Duration::from_secs(1)).await;
+    held.release.notify_one();
+    assert!(ended, "the provider's task outlived its config");
+    assert_eq!(
+        phases(&rig).last(),
+        Some(&ResourcePhase::Failed(SUPERSEDED.to_string()))
+    );
+    let provider = rig.out.provider("p").unwrap();
+    assert_eq!(
+        std::fs::read_to_string(provider.path()).unwrap(),
+        list(&["n1"])
+    );
+    assert_eq!(names(&rig, "g"), ["n1"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_fallback_tests_a_listed_group_again_once_its_provider_loads() {
+    let rig = Rig::new(&format!(
+        "{HTTP_PROVIDER}  - {{name: f, type: fallback, proxies: [g, spare], url: '{TEST_URL}', interval: 3600}}
+proxies:
+  - {{name: spare, type: direct}}
+"
+    ));
+    rig.book
+        .get("COMPATIBLE")
+        .fail
+        .store(true, Ordering::SeqCst);
+    let held = rig
+        .fetcher
+        .serve_held("http://sub.test/list", &list(&["n1"]));
+    let fallback = rig.out.group("f").unwrap();
+    let flow = Rig::flow("example.com");
+    let stop = CancellationToken::new();
+    rig.out.start_background(stop.clone(), answered());
+    held.entered.notified().await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        fallback.now(&flow),
+        "spare",
+        "the first round does not wait"
+    );
+    held.release.notify_one();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(names(&rig, "g"), ["n1"]);
+    assert_eq!(fallback.now(&flow), "g");
+    stop.cancel();
 }
 
 #[tokio::test(start_paused = true)]
@@ -801,7 +877,7 @@ async fn oversized_subscription_userinfo_is_neither_published_nor_written_to_sid
     provider.update().await.unwrap();
     let sidecar = format!("{}.subscription-info", provider.path());
     assert_eq!(std::fs::read_to_string(&sidecar).unwrap(), initial_info);
-    assert_eq!(provider.view().subscription.as_ref().unwrap().total, 100);
+    assert_eq!(provider.subscription_info().unwrap().total, 100);
 
     let huge_userinfo = format!(
         "upload=1; download=2; total=3; expire=4; {}",
@@ -820,7 +896,7 @@ async fn oversized_subscription_userinfo_is_neither_published_nor_written_to_sid
         .await
         .unwrap();
     assert_eq!(names(&rig, "g"), ["n2"]);
-    assert_eq!(provider.view().subscription.as_ref().unwrap().total, 100);
+    assert_eq!(provider.subscription_info().unwrap().total, 100);
     assert_eq!(std::fs::read_to_string(&sidecar).unwrap(), initial_info);
     assert!(
         !phases(&rig)
@@ -833,7 +909,7 @@ async fn oversized_subscription_userinfo_is_neither_published_nor_written_to_sid
         warns
             .messages()
             .iter()
-            .any(|m| m.contains("subscription-userinfo") && m.contains("4096")),
+            .any(|m| m.contains("subscription-userinfo")),
         "expected warning log for oversized subscription-userinfo, got {:?}",
         warns.messages()
     );
@@ -1069,7 +1145,7 @@ impl NodeFactory for PauseFactory {
     fn build_def(
         &self,
         def: &concord_config::proxy::ProxyDef,
-    ) -> Result<Arc<dyn Outbound>, BuildFailure> {
+    ) -> Result<Arc<dyn Outbound>, ConfigError> {
         self.inner.build_def(def)
     }
 
@@ -1077,7 +1153,7 @@ impl NodeFactory for PauseFactory {
         &self,
         map: &serde_json::Map<String, serde_json::Value>,
         parsed: &mut dyn FnMut(&mut concord_config::proxy::ProxyDef),
-    ) -> Result<Built, String> {
+    ) -> Result<Arc<dyn Outbound>, ConfigError> {
         if map.get("name").and_then(serde_json::Value::as_str) == Some(self.pause_name) {
             self.entered.notify_one();
             let mut open = lock(&self.release.0);

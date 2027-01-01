@@ -3,28 +3,25 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use arc_swap::ArcSwap;
+use concord_common::DialEnv;
 use concord_common::mesh::{MeshLogin, MeshState, NameClaim};
-use concord_common::{DialEnv, SockOpts};
-use concord_proxy::stack::Retired;
+use concord_proxy::stack::{Retired, TcpBufferCeilings};
+use concord_tailscale::Digest;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use crate::claims::{Claims, under_any};
-use crate::launch::{Attempt, Launch};
-#[cfg(any(test, feature = "test-support"))]
-pub use crate::receipts::WaitDrainingHook;
-#[cfg(test)]
-pub(crate) use crate::receipts::wait_stopped;
+use crate::launch::Attempt;
 pub(crate) use crate::receipts::{
     AdmitResult, DirReceipts, LifecycleReceipt, NodeIdentity, canonical_dir_key,
 };
 use crate::remembered::SuffixWrite;
 use crate::slot::TailnetSlot;
 use crate::tailnet::Snapshot;
-use crate::tunnel::Tunnel;
+use crate::tunnel::{Bridge, Tunnel};
 
 /// Immutable set of prior-generation snapshots and remembered suffixes held across handover,
-/// restart, sealing, or retirement (`§13.7 ① / ③.2`). Never touches disk.
+/// restart, sealing, or retirement. Never touches disk.
 #[derive(Debug, Default)]
 pub(crate) struct FrozenClaims {
     pub(crate) layers: Vec<Arc<Snapshot>>,
@@ -36,7 +33,7 @@ impl FrozenClaims {
         self.layers.iter().any(|snap| snap.claims.name(host)) || under_any(host, &self.names)
     }
 
-    fn holds_by(&self, ip: IpAddr, held: Held) -> Option<Arc<str>> {
+    fn holds_by(&self, ip: IpAddr, held: Held) -> Option<&Arc<str>> {
         self.layers.iter().find_map(|snap| held(&snap.claims, ip))
     }
 
@@ -51,7 +48,6 @@ pub(crate) enum GuardOrigin {
     Restart,
 }
 
-/// Sole claim authority of a slot (`§13.7 ③.2`).
 /// The published authority for a sealed or retired slot is frozen.
 #[derive(Clone, Debug)]
 pub(crate) enum Authority {
@@ -78,30 +74,27 @@ pub(crate) enum SlotPhase {
     },
     Stopped {
         authority: Authority,
-        claims: LiveClaims,
     },
     Active {
         authority: Authority,
         attempt: Attempt,
         /// `None` while the node is still starting.
-        launch: Option<Arc<Launch>>,
+        launch: Option<Arc<Bridge>>,
         gen_env: GenerationEnv,
         tunnel_ver: u64,
         tunnel: TunnelState,
-        claims: LiveClaims,
     },
-    Closing {
+    /// The node ended by itself and its attempt is still to be closed. The view of the running
+    /// node stays published, so its addresses are refused and not left to the rules.
+    Ended {
         authority: Authority,
         attempt: Attempt,
-        launch: Option<Arc<Launch>>,
-        plan: ClosePlan,
-        reason: Option<ExitReason>,
-        claims: LiveClaims,
+        launch: Option<Arc<Bridge>>,
+        reason: String,
     },
     Failed {
         authority: Authority,
         reason: String,
-        claims: FailedClaims,
     },
     Sealed {
         frozen: Arc<FrozenClaims>,
@@ -116,9 +109,9 @@ impl SlotPhase {
     pub(crate) fn authority(&self) -> Authority {
         match self {
             Self::Staged { authority }
-            | Self::Stopped { authority, .. }
+            | Self::Stopped { authority }
             | Self::Active { authority, .. }
-            | Self::Closing { authority, .. }
+            | Self::Ended { authority, .. }
             | Self::Failed { authority, .. } => authority.clone(),
             Self::Sealed { frozen, .. } | Self::Retired { frozen, .. } => {
                 Authority::Frozen(frozen.clone())
@@ -128,19 +121,9 @@ impl SlotPhase {
 
     pub(crate) fn view_status(&self) -> ViewStatus {
         match self {
-            Self::Failed { reason, .. } | Self::Sealed { reason, .. } => {
-                ViewStatus::Simple(MeshState::Failed, reason.clone())
-            }
-            Self::Closing {
-                plan: ClosePlan::Failed(_) | ClosePlan::Sealed(_),
-                reason,
-                ..
-            } => ViewStatus::Simple(
-                MeshState::Failed,
-                reason
-                    .as_ref()
-                    .map_or_else(String::new, |r| r.as_str().into()),
-            ),
+            Self::Ended { reason, .. }
+            | Self::Failed { reason, .. }
+            | Self::Sealed { reason, .. } => ViewStatus::Simple(MeshState::Failed, reason.clone()),
             Self::Active { launch: None, .. } => {
                 ViewStatus::Simple(MeshState::Starting, String::new())
             }
@@ -161,27 +144,10 @@ impl SlotPhase {
         }
     }
 
-    pub(crate) fn claims_state(&self) -> ClaimsState {
-        match self {
-            Self::Staged { .. } => ClaimsState::Unsettled,
-            Self::Stopped { claims, .. }
-            | Self::Active { claims, .. }
-            | Self::Closing { claims, .. } => match claims {
-                LiveClaims::Unsettled => ClaimsState::Unsettled,
-                LiveClaims::Settled => ClaimsState::Settled,
-            },
-            Self::Failed { claims, .. } => match claims {
-                FailedClaims::PendingRestart => ClaimsState::PendingRestart,
-                FailedClaims::Settled => ClaimsState::Settled,
-            },
-            Self::Sealed { .. } | Self::Retired { .. } => ClaimsState::Frozen,
-        }
-    }
-
     pub(crate) fn is_unhealthy(&self) -> bool {
         matches!(
             self,
-            Self::Failed { .. } | Self::Sealed { .. } | Self::Retired { .. } | Self::Closing { .. }
+            Self::Failed { .. } | Self::Sealed { .. } | Self::Retired { .. } | Self::Ended { .. }
         )
     }
 
@@ -197,14 +163,9 @@ impl SlotPhase {
         matches!(self, Self::Active { .. })
     }
 
-    #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn is_closing(&self) -> bool {
-        matches!(self, Self::Closing { .. })
-    }
-
-    pub(crate) fn claims_mut(&mut self) -> Option<&mut LiveClaims> {
+    pub(crate) fn attempt(&self) -> Option<&Attempt> {
         match self {
-            Self::Active { claims, .. } => Some(claims),
+            Self::Active { attempt, .. } | Self::Ended { attempt, .. } => Some(attempt),
             _ => None,
         }
     }
@@ -226,30 +187,10 @@ impl SlotPhase {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum LiveClaims {
-    Unsettled,
-    Settled,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum FailedClaims {
-    PendingRestart,
-    Settled,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ClosingTarget {
+pub(crate) enum Close {
     Stopped,
-    Failed,
+    Failed(ExitReason),
     Retired,
-}
-
-pub(crate) enum ClosePlan {
-    Stopped(Authority),
-    Failed(Authority),
-    Sealed(Arc<FrozenClaims>),
-    Retired(Arc<FrozenClaims>),
 }
 
 pub(crate) enum TunnelState {
@@ -280,7 +221,7 @@ pub(crate) struct StepOutcome {
     pub(crate) result: ApplyResult,
     pub(crate) effect: SlotEffect,
     pub(crate) stop_launch: Option<CancellationToken>,
-    pub(crate) dropped_launch: Option<Arc<Launch>>,
+    pub(crate) dropped_launch: Option<Arc<Bridge>>,
     pub(crate) persist: Option<SuffixWrite>,
     /// Ends what it admitted when dropped, so it leaves the state lock first.
     pub(crate) revoked: Retired,
@@ -305,7 +246,7 @@ impl StepOutcome {
     pub(crate) fn with_teardown(
         mut self,
         stop_launch: Option<CancellationToken>,
-        dropped_launch: Option<Arc<Launch>>,
+        dropped_launch: Option<Arc<Bridge>>,
     ) -> Self {
         self.stop_launch = stop_launch;
         self.dropped_launch = dropped_launch;
@@ -335,25 +276,32 @@ pub(crate) fn bump_watch(events: &watch::Sender<u64>) {
     events.send_modify(|version| *version = version.wrapping_add(1));
 }
 
-/// Shared runtime dial environment and socket options for one node generation, updated in place
-/// by `prepare_start_current` / `prepare_same_slot_commit` across `Active` sub-phases.
+/// Shared runtime dial environment for one node generation, updated in place by `keep_running` and
+/// `swap_env` while the slot is `Active`.
 #[derive(Clone)]
 pub(crate) struct GenerationEnv {
     pub(crate) env: Arc<ArcSwap<DialEnv>>,
-    pub(crate) opts: Arc<ArcSwap<SockOpts>>,
+    /// What the host lets one TCP connection through the node buffer.
+    pub(crate) tcp_buffers: Option<TcpBufferCeilings>,
 }
 
 impl GenerationEnv {
-    pub(crate) fn new(env: DialEnv, opts: SockOpts) -> Self {
+    pub(crate) fn new(env: DialEnv) -> Self {
         Self {
             env: Arc::new(ArcSwap::from_pointee(env)),
-            opts: Arc::new(ArcSwap::from_pointee(opts)),
+            tcp_buffers: None,
         }
     }
 
-    pub(crate) fn swap(&self, env: &DialEnv, opts: &SockOpts) {
+    pub(crate) fn within(self, tcp_buffers: Option<TcpBufferCeilings>) -> Self {
+        Self {
+            tcp_buffers,
+            ..self
+        }
+    }
+
+    pub(crate) fn swap(&self, env: &DialEnv) {
         self.env.store(Arc::new(env.clone()));
-        self.opts.store(Arc::new(opts.clone()));
     }
 }
 
@@ -371,36 +319,29 @@ pub(crate) enum TunnelUpdate {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ExitReason {
-    StartFailed(String),
     StartCancelled,
     StopTimedOut,
-    Halted,
-    GoFailed(String),
+    NodeFailed(String),
     StackDriverEnded,
-    SendLoopFailed(String),
     HandoverLost(&'static str),
-    Refused(&'static str),
-    RxRingUnavailable,
     SupervisorDropped,
 }
 
 impl ExitReason {
     pub(crate) fn as_str(&self) -> &str {
         match self {
-            Self::StartFailed(why) | Self::GoFailed(why) | Self::SendLoopFailed(why) => why,
+            Self::NodeFailed(why) => why,
             Self::StartCancelled => "tailscale start cancelled",
             Self::StopTimedOut => "tailscale previous node stop timed out",
-            Self::Halted => "tailscale mesh halted",
             Self::StackDriverEnded => "tailscale stack driver exited unexpectedly",
-            Self::HandoverLost(why) | Self::Refused(why) => why,
-            Self::RxRingUnavailable => "RX ring unavailable",
+            Self::HandoverLost(why) => why,
             Self::SupervisorDropped => "tailscale supervisor stopped",
         }
     }
 
     pub(crate) fn into_message(self) -> String {
         match self {
-            Self::StartFailed(why) | Self::GoFailed(why) | Self::SendLoopFailed(why) => why,
+            Self::NodeFailed(why) => why,
             other => other.as_str().into(),
         }
     }
@@ -424,18 +365,17 @@ pub(crate) enum SlotEvent<'a> {
     },
     Start(StartRequest<'a>),
     RegisterLaunch {
-        id: u64,
         generation: u64,
-        launch: Arc<Launch>,
+        launch: Arc<Bridge>,
     },
     Tunnel {
         generation: u64,
         target_ver: u64,
         update: TunnelUpdate,
     },
-    Netmap {
+    Digest {
         generation: u64,
-        json: &'a str,
+        digest: Arc<Digest>,
         links: &'a [(IpAddr, u8)],
     },
     RefreshLinks {
@@ -445,7 +385,6 @@ pub(crate) enum SlotEvent<'a> {
         lease: &'a AtomicBool,
     },
     Fail {
-        attempt_id: u64,
         generation: u64,
         reason: ExitReason,
     },
@@ -461,16 +400,6 @@ pub(crate) enum ApplyResult {
     LeaseAcquired,
     Started { generation: u64 },
     Rejected,
-    BadDigest(serde_json::Error),
-}
-
-/// Projected DNS ownership state derived purely from `SlotPhase` for lock-free reads.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ClaimsState {
-    Unsettled,
-    Settled,
-    PendingRestart,
-    Frozen,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -511,12 +440,11 @@ pub(crate) enum ViewStatus {
     Login(MeshLogin),
 }
 
-/// Lock-free atomic snapshot read by `ScopedClaims`, `TailscaleOutbound`, and `Mesh::status`.
+/// Lock-free atomic snapshot read by `MeshClaims`, `TailscaleOutbound`, and `Mesh::status`.
 pub(crate) struct PublishedView {
     pub(crate) generation: u64,
     pub(crate) rev: u64,
     pub(crate) ready_stack_id: Option<u64>,
-    pub(crate) claims: ClaimsState,
     pub(crate) authority: Authority,
     pub(crate) waiting_guarded: bool,
     pub(crate) needs_login: bool,
@@ -576,7 +504,7 @@ impl PublishedView {
                 }
             }
             Authority::Own => {
-                if direct && self.claims != ClaimsState::PendingRestart {
+                if direct {
                     NameVerdict::Answer
                 } else if remembered && self.awaits_netmap() {
                     NameVerdict::Wait {
@@ -591,10 +519,7 @@ impl PublishedView {
     }
 
     fn awaits_netmap(&self) -> bool {
-        let unsaid = matches!(
-            self.claims,
-            ClaimsState::Unsettled | ClaimsState::PendingRestart
-        );
+        let unsaid = self.snapshot.is_unsettled();
         match self.authority {
             Authority::Own => unsaid,
             Authority::Guarded { .. } => unsaid && !self.needs_login,
@@ -602,9 +527,10 @@ impl PublishedView {
         }
     }
 
-    fn addr_owner(&self, ip: IpAddr, held: Held) -> Option<(AddrOwner, Arc<str>)> {
+    fn addr_owner<'a>(&'a self, ip: IpAddr, held: Held) -> Option<(AddrOwner, &'a Arc<str>)> {
         let live = || Some((AddrOwner::Live, held(&self.snapshot.claims, ip)?));
-        let frozen = |claims: &FrozenClaims| Some((AddrOwner::Frozen, claims.holds_by(ip, held)?));
+        let frozen =
+            |claims: &'a FrozenClaims| Some((AddrOwner::Frozen, claims.holds_by(ip, held)?));
         match &self.authority {
             Authority::Frozen(claims) => frozen(claims),
             Authority::Guarded { frozen: claims, .. } => live().or_else(|| frozen(claims)),
@@ -631,11 +557,13 @@ impl PublishedView {
     }
 
     pub(crate) fn addr(&self, ip: IpAddr) -> Option<Arc<str>> {
-        self.addr_owner(ip, Claims::addr).map(|(_, name)| name)
+        self.addr_owner(ip, Claims::addr)
+            .map(|(_, name)| name.clone())
     }
 
     pub(crate) fn subnet(&self, ip: IpAddr) -> Option<Arc<str>> {
-        self.addr_owner(ip, Claims::subnet).map(|(_, name)| name)
+        self.addr_owner(ip, Claims::subnet)
+            .map(|(_, name)| name.clone())
     }
 
     pub(crate) fn has_subnets(&self) -> bool {
@@ -654,50 +582,24 @@ impl PublishedView {
     }
 }
 
-/// Typed teardown trigger replacing dual-`Option` arguments (`§13.7 ③.3`).
-pub(crate) enum TeardownEvent {
-    /// Administrative teardown (`Halt`, `Clear`, `Retire`, `ConfigureStopped`).
-    Admin {
-        target: ClosingTarget,
-        reason: Option<ExitReason>,
-    },
-    /// Attempt-scoped failure (`Bridge` Go Failed, `supervise` RX/stack exit, `AttemptExit`).
-    AttemptFail {
-        attempt_id: u64,
-        generation: u64,
-        reason: ExitReason,
-    },
-}
-
 enum AddrOwner {
     Live,
     Frozen,
 }
 
-type Held = fn(&Claims, IpAddr) -> Option<Arc<str>>;
+type Held = fn(&Claims, IpAddr) -> Option<&Arc<str>>;
 
-/// Desired target phase for a candidate commit (`ConfigureStopped` vs `EnsureRunning`).
+/// What a committed candidate's node is left doing.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum CommitTarget {
+pub enum CommitTarget {
+    /// A running node is stopped.
     Stopped,
+    /// A node that already runs the same configuration is kept.
     Running,
 }
 
-/// Atomic single-slot-lock decision for `StartCurrent` and same-slot candidate commits.
-pub(crate) enum SameSlotDecision {
-    /// Slot was kept alive (or already quiescently stopped for `ConfigureStopped`).
-    Kept,
-    /// Slot is `Retired` (or `Sealed` for `StartCurrent`) and cannot proceed.
-    Terminal,
-    /// Slot has an active (just declared `Closing`) or already-`Closing` attempt whose teardown
-    /// must finish via Step 2 (`revoke`) + Step 3 (`finish_close`) before any new start/reopen.
-    AssistTeardown(Attempt),
-    /// Slot is quiescent (`Staged`/`Stopped`/`Failed`, or `Sealed` for candidate `reopen`).
-    Ready,
-}
-
-/// RAII lease held from `Mesh::stage` until `Mesh::reconcile` completes (or the staged build
-/// drops on error), keeping failures in `PendingRestart` (`Unsettled`) during handoff.
+/// RAII lease held from `Mesh::stage` until its commit completes (or the staged build
+/// drops on error): until then a slot whose node failed waits for the restart.
 pub struct StagedGuard {
     slot: TailnetSlot,
     active: AtomicBool,
@@ -748,15 +650,12 @@ mod tests {
             },
             Authority::Frozen(frozen),
         ];
-        let claims = [
-            ClaimsState::Unsettled,
-            ClaimsState::Settled,
-            ClaimsState::PendingRestart,
-            ClaimsState::Frozen,
-        ];
+        let mut settled = crate::tailnet::Tailnet::ephemeral();
+        settled.settle();
+        let snapshots = [Arc::default(), settled.snapshot()];
         let mut waited = 0;
         for authority in &authorities {
-            for claims in claims {
+            for snapshot in &snapshots {
                 for (active, needs_login) in
                     [(false, false), (false, true), (true, false), (true, true)]
                 {
@@ -765,12 +664,11 @@ mod tests {
                         generation: 1,
                         rev: 1,
                         ready_stack_id: None,
-                        claims,
                         authority: authority.clone(),
                         waiting_guarded: active && guarded && !needs_login,
                         needs_login,
                         status: ViewStatus::Digest,
-                        snapshot: Arc::default(),
+                        snapshot: snapshot.clone(),
                         remembered_suffixes: Arc::new(vec!["remembered.test".into()]),
                     };
                     let told = ["a.remembered.test", "before.test", "other.test"]
@@ -779,7 +677,8 @@ mod tests {
                     assert_eq!(
                         view.is_waiting(),
                         told,
-                        "{authority:?} {claims:?} active={active} needs_login={needs_login}"
+                        "{authority:?} unsettled={} active={active} needs_login={needs_login}",
+                        snapshot.is_unsettled(),
                     );
                     waited += usize::from(told);
                 }

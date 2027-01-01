@@ -2,16 +2,16 @@ use std::io;
 use std::sync::Arc;
 
 use concord_common::Address;
-use concord_common::dial::POOL_DIALS;
+use concord_common::dial::{POOL_DIALS, enter_dial};
 use concord_config::proxy::{
-    GrpcOpts, H2Opts, HttpOpts, ProxyDef, ShadowTlsLayer, ShadowTlsOpts, TlsOpts, Transport,
-    WsOpts, XhttpDownload as XhttpDownloadOpts, XhttpOpts, XhttpReuse,
+    DEFAULT_ALPN, GrpcOpts, H2Opts, HttpOpts, ProxyDef, ShadowTlsLayer, ShadowTlsOpts, TlsOpts,
+    Transport, WsOpts, XhttpDownload as XhttpDownloadOpts, XhttpOpts,
 };
 use concord_tls::TlsConnector;
 use concord_transport::{
     DialFn, GrpcOptions, GunClient, H2Options, HttpOptions, Layer, ShadowTlsClient,
     ShadowTlsOptions, TransportStack, WS_ALPN, WsOptions, XhttpClient, XhttpDial, XhttpDownload,
-    XhttpOptions, current_dial_scope, shadow_tls_dial, tls_dial,
+    XhttpOptions, XhttpReuse, XhttpSide, current_dial_scope, shadow_tls_dial, tls_dial,
 };
 
 mod xhttp_quic;
@@ -34,14 +34,6 @@ pub(crate) struct LinkSpec<'a> {
     pub(crate) tls: &'a TlsOpts,
     pub(crate) transport: &'a Transport,
     pub(crate) flavor: Flavor,
-}
-
-/// Whether this task is inside a pool dial for `node`: a pool that holds a lock across
-/// its dial is entered again only by a loop.
-pub(crate) fn pool_dialing(node: &Arc<str>) -> bool {
-    POOL_DIALS
-        .try_with(|dialing| dialing.iter().any(|seen| Arc::ptr_eq(seen, node)))
-        .unwrap_or(false)
 }
 
 fn http_obfs_options(opts: &HttpOpts) -> HttpOptions {
@@ -160,7 +152,7 @@ fn shadow_tls_client(
         },
         ctx.trust.clone(),
     )
-    .map_err(|err| BuildError::invalid(err.to_string()))?;
+    .map_err(|err| BuildError::unavailable(err.to_string()))?;
     Ok(Arc::new(client))
 }
 
@@ -198,7 +190,7 @@ impl Secure {
     }
 }
 
-/// mihomo checks a node's security modes when it builds the node (`adapter/outbound/vless.go:536-555`,
+/// mihomo checks a node's security modes when it builds the node (`adapter/outbound/vless.go:538-557`,
 /// `:770-788` for xhttp's download side).
 fn check_security(tls: &TlsOpts, tls_on: bool, download: bool) -> Result<(), BuildError> {
     let mut modes = Vec::new();
@@ -208,11 +200,7 @@ fn check_security(tls: &TlsOpts, tls_on: bool, download: bool) -> Result<(), Bui
     if tls.jls.is_some() {
         modes.push("JLS");
     }
-    if tls
-        .reality
-        .as_ref()
-        .is_some_and(|r| !r.public_key.is_empty())
-    {
+    if tls.is_reality() {
         modes.push("REALITY");
     }
     let side = if download {
@@ -296,7 +284,7 @@ fn transport_names(
         ),
         _ => {
             let alpn = if (trojan || tls.jls.is_some()) && !alpn_given {
-                vec!["h2".to_string(), "http/1.1".to_string()]
+                Vec::from(DEFAULT_ALPN.map(str::to_owned))
             } else {
                 tls.alpn.clone()
             };
@@ -320,12 +308,8 @@ pub(crate) fn build_link(spec: LinkSpec<'_>, ctx: &BuildCtx) -> Result<Link, Bui
     let server_addr = Address::new(server, port);
     check_security(tls, tls_on, false)?;
 
-    let reality = tls
-        .reality
-        .as_ref()
-        .is_some_and(|r| !r.public_key.is_empty());
     let mut node_tls;
-    let tls = if reality && matches!(transport, Transport::Ws(_)) {
+    let tls = if tls.is_reality() && matches!(transport, Transport::Ws(_)) {
         node_tls = tls.clone();
         node_tls.reality = None;
         &node_tls
@@ -333,11 +317,7 @@ pub(crate) fn build_link(spec: LinkSpec<'_>, ctx: &BuildCtx) -> Result<Link, Bui
         tls
     };
 
-    let plain_sni = if tls.server_name.is_empty() {
-        server.to_string()
-    } else {
-        tls.server_name.clone()
-    };
+    let plain_sni = tls.server_name_or(server).to_string();
     let (sni, alpn, transport_host) = transport_names(transport, tls, server, &plain_sni, trojan);
 
     let secure_for = |alpn: Vec<String>, sni: &str| -> Result<Option<Secure>, BuildError> {
@@ -369,7 +349,7 @@ pub(crate) fn build_link(spec: LinkSpec<'_>, ctx: &BuildCtx) -> Result<Link, Bui
             } else {
                 plain_sni.clone()
             };
-            let alpn_req = (!reality).then_some("h2");
+            let alpn_req = (!tls.is_reality()).then_some("h2");
             let layer = grpc_layer(grpc, authority, secure, &sni, alpn_req, target);
             Some(layer)
         }
@@ -380,7 +360,7 @@ pub(crate) fn build_link(spec: LinkSpec<'_>, ctx: &BuildCtx) -> Result<Link, Bui
     };
     let stack = TransportStack::new(layer.into_iter().collect(), ctx.tasks.clone());
 
-    let secure = if matches!(transport, Transport::Grpc(_) | Transport::Xhttp(_)) {
+    let secure = if stack.owns_dial() {
         None
     } else {
         secure_for(alpn, &sni)?
@@ -404,17 +384,13 @@ pub(crate) fn simple_link(
     tls: &TlsOpts,
     ctx: &BuildCtx,
 ) -> Result<Link, BuildError> {
-    let sni = if tls.server_name.is_empty() {
-        server.to_string()
-    } else {
-        tls.server_name.clone()
-    };
+    let sni = tls.server_name_or(server).to_string();
     check_security(tls, tls.enabled, false)?;
     let secured = if tls.enabled {
         let spec = TlsSpec {
             sni: sni.clone(),
             alpn: if tls.jls.is_some() && !tls.alpn_set {
-                vec!["h2".into(), "http/1.1".into()]
+                Vec::from(DEFAULT_ALPN.map(str::to_owned))
             } else {
                 tls.alpn.clone()
             },
@@ -459,21 +435,12 @@ fn dial_server(egress: Egress, server: Address) -> DialFn {
     Arc::new(move || {
         let (egress, server) = (egress.clone(), server.clone());
         Box::pin(async move {
-            let dialing = pool_chain(egress.name())?;
+            let dialing = enter_dial(&POOL_DIALS, egress.name())?;
             let scope = current_dial_scope().unwrap_or_default();
             let cx = scope.cx()?;
             POOL_DIALS.scope(dialing, egress.dial(&cx, &server)).await
         })
     })
-}
-
-fn pool_chain(node: &Arc<str>) -> io::Result<Vec<Arc<str>>> {
-    if pool_dialing(node) {
-        return Err(concord_common::CoreError::DialerLoop(node.to_string()).into());
-    }
-    let mut chain = POOL_DIALS.try_with(Clone::clone).unwrap_or_default();
-    chain.push(node.clone());
-    Ok(chain)
 }
 
 fn request_host(explicit: &str, server_name: &str, server: &str) -> String {
@@ -492,16 +459,6 @@ fn request_host(explicit: &str, server_name: &str, server: &str) -> String {
     }
 }
 
-fn xhttp_reuse(reuse: &XhttpReuse) -> concord_transport::XhttpReuse {
-    concord_transport::XhttpReuse {
-        max_concurrency: reuse.max_concurrency.clone(),
-        max_connections: reuse.max_connections.clone(),
-        c_max_reuse_times: reuse.c_max_reuse_times.clone(),
-        h_max_request_times: reuse.h_max_request_times.clone(),
-        h_max_reusable_secs: reuse.h_max_reusable_secs.clone(),
-    }
-}
-
 fn headers(map: &indexmap::IndexMap<String, String>) -> Vec<(String, String)> {
     map.iter()
         .map(|(key, value)| (key.clone(), value.clone()))
@@ -514,11 +471,11 @@ fn xhttp_dial(
     tls: &TlsOpts,
     (server, port): (&str, u16),
     ctx: &BuildCtx,
-    period: i64,
+    reuse: Option<&XhttpReuse>,
 ) -> Result<(XhttpDial, bool), BuildError> {
     if tls.alpn.len() == 1 && tls.alpn.first().is_some_and(|alpn| alpn == "h3") {
         return Ok((
-            XhttpDial::Quic(xhttp_quic::dial(egress, tls, (server, port), ctx, period)?),
+            XhttpDial::Quic(xhttp_quic::dial(egress, tls, (server, port), ctx, reuse)?),
             false,
         ));
     }
@@ -527,40 +484,15 @@ fn xhttp_dial(
     if !tls.enabled {
         return Ok((XhttpDial::Tcp(raw), http1));
     }
-    let sni = if tls.server_name.is_empty() {
-        server.to_string()
-    } else {
-        tls.server_name.clone()
-    };
+    let sni = tls.server_name_or(server).to_string();
     let wire = if http1 { "http/1.1" } else { "h2" };
     let spec = TlsSpec {
         sni: sni.clone(),
         alpn: vec![wire.to_string()],
     };
-    if let Some(layer) = &tls.shadow_tls {
-        let client = shadow_tls_client(layer, tls, spec, ctx)?;
-        return Ok((XhttpDial::Tcp(shadow_tls_dial(raw, client, sni)), http1));
-    }
-    let connector = Arc::new(connector(tls, spec, ctx, true)?);
-    let reality = tls
-        .reality
-        .as_ref()
-        .is_some_and(|r| !r.public_key.is_empty());
-    Ok((
-        XhttpDial::Tcp(tls_dial(
-            raw,
-            connector,
-            sni,
-            (!http1 && !reality).then_some("h2"),
-        )),
-        http1,
-    ))
-}
-
-fn reuse_keep_alive(reuse: &Option<XhttpReuse>) -> i64 {
-    reuse
-        .as_ref()
-        .map_or(0, |reuse| i64::from(reuse.h_keep_alive_period))
+    let required_alpn = (!http1 && !tls.is_reality()).then_some("h2");
+    let dial = Secure::new(tls, spec, ctx)?.wrap(raw, sni, required_alpn);
+    Ok((XhttpDial::Tcp(dial), http1))
 }
 
 fn xhttp_download_tls(tls: &TlsOpts, ds: &XhttpDownloadOpts) -> TlsOpts {
@@ -614,17 +546,8 @@ fn xhttp_layer(
     (server, port): (&str, u16),
     ctx: &BuildCtx,
 ) -> Result<Layer, BuildError> {
-    let (dial, http1) = xhttp_dial(
-        egress,
-        tls,
-        (server, port),
-        ctx,
-        reuse_keep_alive(&opts.reuse),
-    )?;
-    let has_reality = tls
-        .reality
-        .as_ref()
-        .is_some_and(|reality| !reality.public_key.is_empty());
+    let (dial, http1) = xhttp_dial(egress, tls, (server, port), ctx, opts.reuse.as_ref())?;
+    let has_reality = tls.is_reality();
     let download = opts
         .download
         .as_deref()
@@ -638,52 +561,40 @@ fn xhttp_layer(
                 &side,
                 (host, ds.port.unwrap_or(port)),
                 ctx,
-                reuse_keep_alive(&reuse),
+                reuse.as_ref(),
             )?;
             let explicit = ds.host.as_deref().unwrap_or(&opts.host);
-            Ok::<_, BuildError>(XhttpDownload {
+            let side = XhttpSide {
                 host: request_host(explicit, &side.server_name, host),
                 path: ds.path.clone().unwrap_or_else(|| opts.path.clone()),
                 headers: headers(ds.headers.as_ref().unwrap_or(&opts.headers)),
-                keep_alive_period: reuse_keep_alive(&reuse),
-                reuse: reuse.as_ref().map(xhttp_reuse),
+                stream_window: ds
+                    .max_receive_buffer_per_stream
+                    .unwrap_or(opts.max_receive_buffer_per_stream),
+                reuse,
                 http1,
-                dial,
-            })
+            };
+            Ok::<_, BuildError>(XhttpDownload { side, dial })
         })
         .transpose()?;
     let options = XhttpOptions {
-        host: request_host(&opts.host, &tls.server_name, server),
-        path: opts.path.clone(),
-        mode: opts.mode.clone(),
-        headers: headers(&opts.headers),
-        no_grpc_header: opts.no_grpc_header,
-        x_padding_bytes: opts.x_padding_bytes.clone(),
-        x_padding_obfs_mode: opts.x_padding_obfs_mode,
-        x_padding_key: opts.x_padding_key.clone(),
-        x_padding_header: opts.x_padding_header.clone(),
-        x_padding_placement: opts.x_padding_placement.clone(),
-        x_padding_method: opts.x_padding_method.clone(),
-        uplink_http_method: opts.uplink_http_method.clone(),
-        session_placement: opts.session_placement.clone(),
-        session_key: opts.session_key.clone(),
-        session_table: opts.session_table.clone(),
-        session_length: opts.session_length.clone(),
-        seq_placement: opts.seq_placement.clone(),
-        seq_key: opts.seq_key.clone(),
-        uplink_data_placement: opts.uplink_data_placement.clone(),
-        uplink_data_key: opts.uplink_data_key.clone(),
-        uplink_chunk_size: opts.uplink_chunk_size.clone(),
-        sc_max_each_post_bytes: opts.sc_max_each_post_bytes.clone(),
-        sc_min_posts_interval_ms: opts.sc_min_posts_interval_ms.clone(),
-        reuse: opts.reuse.as_ref().map(xhttp_reuse),
-        keep_alive_period: reuse_keep_alive(&opts.reuse),
-        http1,
+        side: XhttpSide {
+            host: request_host(&opts.host, &tls.server_name, server),
+            path: opts.path.clone(),
+            headers: headers(&opts.headers),
+            reuse: opts.reuse.clone(),
+            stream_window: opts.max_receive_buffer_per_stream,
+            http1,
+        },
+        request: opts.request.clone(),
         has_reality,
     };
     let client =
         XhttpClient::with_windows(options, dial, download, ctx.tasks.clone(), ctx.h2_windows)
-            .map_err(|err| BuildError::invalid(err.to_string()))?;
+            .map_err(|err| match err.kind() {
+                io::ErrorKind::Unsupported => BuildError::unavailable(err.to_string()),
+                _ => BuildError::invalid(err.to_string()),
+            })?;
     Ok(Layer::Xhttp(client))
 }
 
@@ -701,13 +612,14 @@ mod tests {
         Address, BoxStream, CoreError, DialCx, Initiator, NodeDialer, Outbound, PacketSession,
     };
     use concord_config::proxy::{ProxyDef, ProxyKind};
-    use concord_config::{Capabilities, ProxyParse, parse_proxy};
+    use concord_config::{Capabilities, parse_proxy};
     use concord_tls::TrustStore;
     use concord_transport::Layer;
     use serde_json::{Value, json};
     use tokio::sync::Barrier;
 
     use super::{Flavor, LinkSpec, build_link};
+    use crate::build::build_usable;
     use crate::node::Link;
     use crate::testing::test_env_with;
     use crate::{BuildCtx, build_outbound};
@@ -728,10 +640,10 @@ mod tests {
         let Some(map) = node.as_object() else {
             return Err("not an object".into());
         };
-        let Ok(ProxyParse::Ok(def)) = parse_proxy(map, &Capabilities::full()) else {
+        let Ok(def) = parse_proxy(map, &Capabilities::full()) else {
             return Err("does not parse".into());
         };
-        Ok(*def)
+        Ok(def)
     }
 
     fn build_node(node: Value, extra: Value) -> Result<(), String> {
@@ -740,7 +652,7 @@ mod tests {
             TrustStore::new(b"", Vec::new()),
             crate::testing::test_tasks(),
         );
-        build_outbound(&def, &ctx)
+        build_usable(&def, &ctx)
             .map(drop)
             .map_err(|err| err.to_string())
     }
@@ -810,6 +722,63 @@ mod tests {
         assert_eq!(uri.authority().map(|a| a.as_str()), Some("h.test"));
         assert_eq!(uri.path(), "/p");
         assert!(!data.is_empty());
+    }
+
+    /// The stream window the next HTTP/2 client advertises.
+    async fn stream_window(listener: &tokio::net::TcpListener) -> u32 {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (mut io, _) = listener.accept().await.unwrap();
+        io.write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0]).await.unwrap();
+        let mut head = [0; 24 + 9];
+        io.read_exact(&mut head).await.unwrap();
+        assert_eq!((&head[..3], head[27]), (b"PRI".as_slice(), 4));
+        let mut settings = vec![0; usize::from(head[26])];
+        io.read_exact(&mut settings).await.unwrap();
+        let window = settings.chunks(6).find(|entry| entry[..2] == [0, 4]);
+        u32::from_be_bytes(window.unwrap()[2..].try_into().unwrap())
+    }
+
+    #[tokio::test]
+    #[allow(clippy::disallowed_methods, reason = "loopback h2c servers")]
+    async fn an_xhttp_receive_buffer_is_the_window_of_each_side() {
+        let key = "max-receive-buffer-per-stream";
+        for (main, download, want) in [
+            (None, None, (4 << 20, 4 << 20)),
+            (Some(8 << 20), None, (8 << 20, 8 << 20)),
+            (Some(8 << 20), Some(0), (8 << 20, 4 << 20)),
+            (None, Some(1 << 20), (4 << 20, 1 << 20)),
+        ] {
+            let up = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let down = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut side =
+                json!({"server": "127.0.0.1", "port": down.local_addr().unwrap().port()});
+            if let Some(bytes) = download {
+                side[key] = json!(bytes);
+            }
+            let mut opts = json!({"path": "/x", "mode": "stream-up", "download-settings": side});
+            if let Some(bytes) = main {
+                opts[key] = json!(bytes);
+            }
+            let outbound = crate::testing::outbound(&json!({"name": "n", "type": "vless",
+                "server": "127.0.0.1", "port": up.local_addr().unwrap().port(),
+                "uuid": "b831381d-6324-4d53-ad4f-8cda48b30811", "network": "xhttp",
+                "xhttp-opts": opts}));
+            let dial = tokio::spawn(async move {
+                let env = crate::testing::test_env();
+                let cx = DialCx::new(&env, Initiator::Direct, None);
+                let _stream = outbound.connect(&cx, &Address::new("10.0.0.1", 80)).await;
+                std::future::pending::<()>().await;
+            });
+            let both = async { tokio::join!(stream_window(&up), stream_window(&down)) };
+            let got = tokio::time::timeout(Duration::from_secs(5), both).await;
+            assert_eq!(
+                got.expect("both sides connect"),
+                want,
+                "{main:?} {download:?}"
+            );
+            dial.abort();
+        }
     }
 
     #[test]
@@ -947,7 +916,7 @@ mod tests {
             node.extend(network.clone());
         }
         let map = node.as_object().unwrap();
-        let Ok(ProxyParse::Ok(def)) = parse_proxy(map, &Capabilities::full()) else {
+        let Ok(def) = parse_proxy(map, &Capabilities::full()) else {
             panic!("does not parse");
         };
         build_outbound(
@@ -1253,8 +1222,7 @@ mod tests {
         if http1 {
             node["alpn"] = json!(["http/1.1"]);
         }
-        let Ok(ProxyParse::Ok(def)) = parse_proxy(node.as_object().unwrap(), &Capabilities::full())
-        else {
+        let Ok(def) = parse_proxy(node.as_object().unwrap(), &Capabilities::full()) else {
             panic!("xhttp packet-up node did not parse");
         };
         build_outbound(
@@ -1475,9 +1443,7 @@ mod tests {
             if http1 {
                 node["alpn"] = json!(["http/1.1"]);
             }
-            let Ok(ProxyParse::Ok(def)) =
-                parse_proxy(node.as_object().unwrap(), &Capabilities::full())
-            else {
+            let Ok(def) = parse_proxy(node.as_object().unwrap(), &Capabilities::full()) else {
                 panic!("smux xhttp packet-up node did not parse");
             };
             let outbound = build_outbound(
@@ -1576,12 +1542,13 @@ mod tests {
 #[cfg(test)]
 mod jls_tests {
     use crate::{BuildCtx, build_outbound};
-    use concord_config::{Capabilities, ProxyParse, parse_proxy};
+    use concord_config::{Capabilities, parse_proxy};
     use concord_tls::TrustStore;
     use serde_json::json;
 
     #[test]
     fn jls_security_modes_use_the_shared_validation_for_both_sides() {
+        use concord_common::plugin::ShadowTlsVersion;
         use concord_config::proxy::{JlsOpts, RealityOpts, ShadowTlsLayer, TlsOpts};
         let auth = JlsOpts {
             username: "name".into(),
@@ -1599,7 +1566,7 @@ mod jls_tests {
             assert!(err.ends_with("JLS requires TLS"), "{err}");
             tls.shadow_tls = Some(ShadowTlsLayer {
                 password: "pw".into(),
-                version: 3,
+                version: ShadowTlsVersion::V3,
             });
             let err = super::check_security(&tls, true, download)
                 .err()
@@ -1643,11 +1610,7 @@ mod jls_tests {
                 "snell" => value["obfs-opts"] = auth,
                 _ => value["jls-opts"] = auth,
             }
-            let ProxyParse::Ok(def) =
-                parse_proxy(value.as_object().unwrap(), &Capabilities::full()).unwrap()
-            else {
-                panic!("quarantined {kind}");
-            };
+            let def = parse_proxy(value.as_object().unwrap(), &Capabilities::full()).unwrap();
             assert!(
                 build_outbound(
                     &def,
@@ -1666,23 +1629,19 @@ mod ws_reality_tests {
     use std::time::Duration;
 
     use concord_common::{Address, DialCx, Initiator};
-    use concord_config::{Capabilities, ProxyParse, parse_proxy};
+    use concord_config::{Capabilities, parse_proxy};
     use concord_tls::TrustStore;
     use serde_json::json;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    use crate::build::build_usable;
     use crate::{BuildCtx, build_outbound};
 
     const KEY: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
     const UUID: &str = "b831381d-6324-4d53-ad4f-8cda48b30811";
 
-    fn parse(value: serde_json::Value) -> Box<concord_config::proxy::ProxyDef> {
-        let ProxyParse::Ok(def) =
-            parse_proxy(value.as_object().unwrap(), &Capabilities::full()).unwrap()
-        else {
-            panic!("quarantined: {value}");
-        };
-        def
+    fn parse(value: serde_json::Value) -> concord_config::proxy::ProxyDef {
+        parse_proxy(value.as_object().unwrap(), &Capabilities::full()).unwrap()
     }
 
     #[allow(clippy::disallowed_methods, reason = "loopback test server")]
@@ -1805,7 +1764,7 @@ mod ws_reality_tests {
                 "tls": false, "network": "ws",
                 "reality-opts": {"public-key": KEY},
             }));
-            let err = build_outbound(
+            let err = build_usable(
                 &def,
                 &BuildCtx::new(
                     TrustStore::new(b"", Vec::new()),
@@ -1823,7 +1782,7 @@ mod ws_reality_tests {
             "reality-opts": {"public-key": KEY},
             "shadow-tls-opts": {"password": "pw", "version": 3},
         }));
-        let err = build_outbound(
+        let err = build_usable(
             &conflict,
             &BuildCtx::new(
                 TrustStore::new(b"", Vec::new()),

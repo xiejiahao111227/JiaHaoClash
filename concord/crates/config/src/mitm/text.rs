@@ -1,7 +1,20 @@
+use std::borrow::Cow;
+
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
 
 use super::issue::LineError;
+
+/// The characters of a line, a module's name or an error that is repeated with others.
+const SHOWN_START: usize = 200;
+
+/// `text`, or its start with `…` after it when it is longer than a message shows.
+pub fn shown_start(text: &str) -> Cow<'_, str> {
+    match text.char_indices().nth(SHOWN_START) {
+        Some((end, _)) => Cow::Owned(format!("{}…", text.get(..end).unwrap_or_default())),
+        None => Cow::Borrowed(text),
+    }
+}
 
 /// Go's `%q` for a string.
 pub fn quote(text: &str) -> String {
@@ -24,7 +37,7 @@ pub fn quote(text: &str) -> String {
 
 /// Go's `%q` for a rune, except that whitespace, which shows as nothing between quotes, is
 /// named by its code point.
-pub fn quote_char(c: char) -> String {
+pub(crate) fn quote_char(c: char) -> String {
     match c {
         '\'' => "'\\''".to_string(),
         '\\' => "'\\\\'".to_string(),
@@ -34,18 +47,24 @@ pub fn quote_char(c: char) -> String {
     }
 }
 
-pub fn canonical_header(name: &str) -> String {
-    let mut out = String::with_capacity(name.len());
-    let mut upper = true;
-    for c in name.chars() {
-        if upper {
-            out.push(c.to_ascii_uppercase());
-        } else {
-            out.push(c.to_ascii_lowercase());
+/// Without one pair of surrounding double or single quotes.
+pub(crate) fn unquote(text: &str) -> &str {
+    for mark in ['"', '\''] {
+        if text.len() >= 2
+            && let Some(inner) = text.strip_prefix(mark).and_then(|t| t.strip_suffix(mark))
+        {
+            return inner;
         }
-        upper = c == '-';
     }
-    out
+    text
+}
+
+/// A `key=value` parameter, its key in lower case.
+pub(crate) fn key_value(text: &str) -> Result<(String, &str), LineError> {
+    let (key, value) = text
+        .split_once('=')
+        .ok_or_else(|| LineError::syntax(format!("expected key=value, got {}", quote(text))))?;
+    Ok((key.to_ascii_lowercase(), value))
 }
 
 pub fn decode_base64(text: &str) -> Result<Vec<u8>, LineError> {
@@ -58,7 +77,7 @@ pub fn decode_base64(text: &str) -> Result<Vec<u8>, LineError> {
 }
 
 #[derive(Clone, Debug)]
-pub struct Field {
+pub(crate) struct Field {
     pub text: String,
     pub to: usize,
 }
@@ -69,7 +88,7 @@ pub struct Field {
 /// after `=` runs to the quote before a space or the line's end, keeping the quotes of the
 /// JSON inside it (`data="{"k":1}"`), and a field that starts with a quote not closed before
 /// a space or the line's end is taken as written (`"k":\{.+\}`, a body regex over a JSON key).
-pub fn split_fields(line: &str) -> Result<Vec<Field>, LineError> {
+pub(crate) fn split_fields(line: &str) -> Result<Vec<Field>, LineError> {
     let bytes = line.as_bytes();
     let mut fields = Vec::new();
     let mut i = 0;
@@ -126,12 +145,12 @@ fn closes_before_space(bytes: &[u8], mut from: usize) -> bool {
     true
 }
 
-pub fn texts(fields: &[Field]) -> Vec<&str> {
+pub(crate) fn texts(fields: &[Field]) -> Vec<&str> {
     fields.iter().map(|field| field.text.as_str()).collect()
 }
 
 /// What follows `after` on the line, unquoted when it is one quoted run.
-pub fn remainder(line: &str, after: &Field) -> String {
+pub(crate) fn remainder(line: &str, after: &Field) -> String {
     let rest = line.get(after.to..).unwrap_or_default().trim();
     if rest.len() >= 2 && rest.starts_with('"') && rest.ends_with('"') {
         return rest
@@ -195,12 +214,6 @@ mod tests {
         assert_eq!(quote_char(' '), "U+0020");
         assert_eq!(quote_char('\u{a0}'), "U+00A0");
         assert_eq!(quote_char('\u{3000}'), "U+3000");
-    }
-
-    #[test]
-    fn canonical_header_names() {
-        assert_eq!(canonical_header("content-type"), "Content-Type");
-        assert_eq!(canonical_header("x-mitm"), "X-Mitm");
     }
 
     #[test]

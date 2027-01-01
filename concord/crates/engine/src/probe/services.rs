@@ -11,7 +11,7 @@ use futures_util::future::{BoxFuture, join_all};
 use super::ctx::{Ctx, ProbeError};
 use super::fetch::{ProbeRequest, ProbeResult, Until, acquire};
 use super::rules::{self, Patterns};
-use super::{BROWSER_USER_AGENT, DEFAULT_PROBE_TIMEOUT, Prober, timeout_from_millis};
+use super::{BROWSER_USER_AGENT, Prober, timeout_or_default};
 
 /// A sweep runs a few checks at a time so it cannot take every probe slot. It
 /// therefore runs in waves, and a rule like Disney+ spends several requests in
@@ -39,7 +39,6 @@ pub const COMING_SOON: &str = "coming-soon";
 pub const TIMEOUT: &str = "timeout";
 pub const FAILED: &str = "failed";
 
-/// A blank status means a rule has yet to judge the answer.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ServiceItem {
     pub name: String,
@@ -64,12 +63,12 @@ impl ServiceItem {
 
 #[async_trait]
 pub trait Requester: Send + Sync {
-    async fn request(&self, ctx: &Ctx, request: ProbeRequest) -> Option<ProbeResult>;
+    async fn request(&self, ctx: &Ctx, request: ProbeRequest) -> ProbeResult;
 }
 
 #[async_trait]
 impl Requester for Prober {
-    async fn request(&self, ctx: &Ctx, request: ProbeRequest) -> Option<ProbeResult> {
+    async fn request(&self, ctx: &Ctx, request: ProbeRequest) -> ProbeResult {
         self.run_probe(ctx, request).await
     }
 }
@@ -83,20 +82,20 @@ pub struct ServiceEnv<'a> {
 }
 
 impl ServiceEnv<'_> {
-    pub async fn get(&self, url: &str, max_body: usize) -> Option<ProbeResult> {
+    pub async fn get(&self, url: &str, max_body: usize) -> ProbeResult {
         let mut request = ProbeRequest::get(url);
         request.max_body = max_body;
         self.send(request).await
     }
 
-    pub async fn scan(&self, url: &str, until: Until) -> Option<ProbeResult> {
+    pub async fn scan(&self, url: &str, until: Until) -> ProbeResult {
         let mut request = ProbeRequest::get(url);
         request.max_body = SCAN_MAX_BODY;
         request.until = Some(until);
         self.send(request).await
     }
 
-    pub async fn send(&self, mut request: ProbeRequest) -> Option<ProbeResult> {
+    pub async fn send(&self, mut request: ProbeRequest) -> ProbeResult {
         request.proxy = self.proxy.to_string();
         request.timeout = self.timeout;
         let mut headers = vec![("User-Agent".to_string(), BROWSER_USER_AGENT.to_string())];
@@ -200,13 +199,13 @@ impl Prober {
         &self,
         proxy: &str,
         names: &[String],
-        timeout_ms: i64,
+        timeout: Option<Duration>,
     ) -> Vec<ServiceItem> {
         let wanted = self.services.selected(names);
         if wanted.is_empty() {
             return Vec::new();
         }
-        let timeout = timeout_from_millis(timeout_ms, DEFAULT_PROBE_TIMEOUT);
+        let timeout = timeout_or_default(timeout);
         let sweep = Ctx::new(timeout.checked_mul(SWEEP_BUDGET_FACTOR).unwrap_or(timeout));
 
         let (contexts, _claimed) = self.claim_services(&sweep, &wanted);
@@ -214,7 +213,6 @@ impl Prober {
             .iter()
             .zip(&contexts)
             .map(|(checker, ctx)| async move {
-                let _slot = acquire(&self.services.slots, ctx).await;
                 self.run_service_check(ctx, checker, proxy, timeout).await
             });
         join_all(checks).await
@@ -259,18 +257,19 @@ impl Prober {
         proxy: &str,
         timeout: Duration,
     ) -> ServiceItem {
+        let slot = acquire(&self.services.slots, ctx).await;
         let stamp = self.env.stamp();
-        let mut item = ServiceItem::with_status(FAILED);
-        if ctx.err().is_none() {
-            let env = ServiceEnv {
-                requester: self,
-                ctx,
-                proxy,
-                timeout,
-                patterns: &self.services.patterns,
-            };
-            item = run_with_retry(&env, checker, timeout).await;
-        }
+        let env = ServiceEnv {
+            requester: self,
+            ctx,
+            proxy,
+            timeout,
+            patterns: &self.services.patterns,
+        };
+        let mut item = match slot {
+            Ok(_slot) => run_with_retry(&env, checker, timeout).await,
+            Err(stop) => ServiceItem::with_status(status_of(stop.kind())),
+        };
         item.name = checker.name.clone();
         item.checked_at = now_millis();
         item.core_epoch = stamp.epoch;
@@ -302,27 +301,21 @@ fn now_millis() -> i64 {
         })
 }
 
-pub fn item_from(result: Option<&ProbeResult>) -> ServiceItem {
-    let Some(result) = result else {
-        return ServiceItem::with_status(FAILED);
-    };
-    let mut item = ServiceItem {
+fn status_of(error: ProbeError) -> &'static str {
+    match error {
+        ProbeError::Timeout => TIMEOUT,
+        ProbeError::Failed => FAILED,
+    }
+}
+
+/// What the request itself shows: `failed` for an answer until a rule reads more in it.
+pub fn item_from(result: &ProbeResult) -> ServiceItem {
+    ServiceItem {
+        status: result.error.map_or(FAILED, status_of),
         delay: result.delay,
         chains: result.chains.clone(),
         ..ServiceItem::default()
-    };
-    match result.error {
-        None => {}
-        Some(ProbeError::Timeout) => {
-            item.status = TIMEOUT;
-            item.delay = 0;
-        }
-        Some(ProbeError::Failed) => {
-            item.status = FAILED;
-            item.delay = 0;
-        }
     }
-    item
 }
 
 pub fn status_from_code(code: u16) -> &'static str {
@@ -334,11 +327,8 @@ pub fn status_from_code(code: u16) -> &'static str {
 }
 
 /// The result a rule goes on to judge, when the request got an answer.
-pub fn answered<'r>(
-    item: &ServiceItem,
-    result: &'r Option<ProbeResult>,
-) -> Option<&'r ProbeResult> {
-    result.as_ref().filter(|_| item.status.is_empty())
+pub fn answered(result: &ProbeResult) -> Option<&ProbeResult> {
+    result.error.is_none().then_some(result)
 }
 
 pub fn trace_value(body: &str, key: &str) -> String {

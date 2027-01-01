@@ -1,5 +1,6 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
+pub mod connect;
 mod ended;
 mod gost_plugin;
 mod gun;
@@ -8,15 +9,19 @@ pub mod h2io;
 pub mod h3io;
 mod http1;
 mod http_obfs;
+pub mod mux_cool;
 mod outgoing;
 mod read_byte;
 mod request_target;
 pub mod server;
+pub mod session_pool;
 mod shadowtls;
 mod simple_obfs;
 mod simple_obfs_server;
 mod singmux;
 mod v2ray_plugin;
+#[cfg(test)]
+mod wire_gate;
 pub mod ws;
 mod xhttp;
 
@@ -24,30 +29,31 @@ use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 
-use concord_common::{BoxStream, DialCx, DialEnv, Initiator, Tasks};
+use concord_common::{BoxStream, DialCx, DialEnv, IdleConnections, Initiator, Tasks};
 use concord_tls::TlsConnector;
 use futures_util::future::BoxFuture;
 
 pub use gun::{GrpcOptions, GunClient};
 pub use h2_transport::H2Options;
 pub use http_obfs::HttpOptions;
+pub use http1::HeadReader;
 pub use outgoing::Outgoing;
 pub use shadowtls::{
-    Accepted as ShadowTlsAccepted, DEFAULT_ALPN, Dial as ShadowTlsDial, HandshakeTarget,
-    ShadowTlsClient, ShadowTlsOptions, ShadowTlsServer, ShadowTlsServerOptions, ShadowTlsUser,
-    ShadowTlsVersion, WS_ALPN, WildcardSni,
+    Accepted as ShadowTlsAccepted, Dial as ShadowTlsDial, HandshakeTarget, ShadowTlsClient,
+    ShadowTlsOptions, ShadowTlsServer, ShadowTlsServerOptions, ShadowTlsUser, WS_ALPN, WildcardSni,
 };
-pub use simple_obfs::{ObfsMode, ObfsOptions};
+pub use simple_obfs::ObfsOptions;
 pub use simple_obfs_server::wrap_simple_obfs_server;
 pub use singmux::{
-    BRUTAL_EXCHANGE_DOMAIN, Brutal, MAX_INCOMING_STREAMS, MuxDialFn, MuxProtocol, MuxStreamKind,
+    BRUTAL_EXCHANGE_DOMAIN, MAX_INCOMING_STREAMS, MuxDialFn, MuxProtocol, MuxStreamKind,
     MuxStreamRequest, OnMuxStream, SING_MUX_HOST, SING_MUX_PORT, SingMuxClient, SingMuxOptions,
-    serve_session as serve_mux_session,
+    brutal_response, serve_session as serve_mux_session,
 };
 pub use v2ray_plugin::V2rayPluginOptions;
 pub use ws::WsOptions;
 pub use xhttp::{
-    QuicDialFn, XhttpClient, XhttpDial, XhttpDownload, XhttpOptions, XhttpReuse, XhttpServer,
+    QuicDialFn, XhttpClient, XhttpClientOptions, XhttpDial, XhttpDownload, XhttpOptions,
+    XhttpReuse, XhttpServer, XhttpSide,
 };
 
 #[cfg(feature = "fuzzing")]
@@ -168,10 +174,29 @@ pub enum Layer {
     SimpleObfs(ObfsOptions),
     V2rayPlugin(V2rayPluginOptions),
     GostPlugin(V2rayPluginOptions),
-    /// One smux v1 stream with its own session.
+    /// One smux v1 stream with its own session, kept alive.
     Smux,
     Tls(Arc<TlsConnector>),
     ShadowTls(Arc<ShadowTlsClient>),
+}
+
+impl Layer {
+    /// The connections of a layer that dials for itself.
+    fn pool(&self) -> Option<&dyn IdleConnections> {
+        match self {
+            Layer::Grpc(client) => Some(client.idle()),
+            Layer::Xhttp(client) => Some(&**client),
+            Layer::Ws(_)
+            | Layer::H2(_)
+            | Layer::Http(_)
+            | Layer::SimpleObfs(_)
+            | Layer::V2rayPlugin(_)
+            | Layer::GostPlugin(_)
+            | Layer::Smux
+            | Layer::Tls(_)
+            | Layer::ShadowTls(_) => None,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -226,8 +251,12 @@ impl TransportStack {
         }
     }
 
+    pub fn idle(&self) -> Option<&dyn IdleConnections> {
+        self.layers.iter().find_map(Layer::pool)
+    }
+
     pub fn owns_dial(&self) -> bool {
-        matches!(self.layers.first(), Some(Layer::Grpc(_) | Layer::Xhttp(_)))
+        self.layers.first().and_then(Layer::pool).is_some()
     }
 
     pub async fn apply(
@@ -273,7 +302,9 @@ impl TransportStack {
                 (Layer::GostPlugin(opts), Some(stream)) => {
                     gost_plugin::apply(stream, opts, &self.tasks).await?
                 }
-                (Layer::Smux, Some(stream)) => singmux::smux_stream(stream, &self.tasks).await?,
+                (Layer::Smux, Some(stream)) => {
+                    singmux::smux_stream(stream, true, &self.tasks).await?
+                }
                 (Layer::Tls(connector), Some(stream)) => {
                     Box::new(connector.connect_unaligned(stream, target_host).await?)
                 }

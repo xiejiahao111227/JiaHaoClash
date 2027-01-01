@@ -1,3 +1,4 @@
+use std::convert::Infallible;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::{Arc, Weak};
@@ -5,16 +6,15 @@ use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use concord_common::Tasks;
-use concord_common::addr::unmap_socket;
-use concord_common::packet::SendFuture;
+use concord_common::addr::{destination_for, unmap_socket};
 use concord_common::serve::{DatagramSeal, DatagramService, HeldUdp};
-use concord_common::waiters::{Ticket, Waiters, send_future};
+use concord_common::waiters::{Ticket, Waiters};
 use concord_common::{Address, InboundInfo, InboundKind, PacketBuf, UdpFlow, UdpPayload, UdpReply};
+use concord_platform::{is_lost_datagram, next_backoff};
+use tokio::net::UdpSocket;
 use tokio::task::coop::consume_budget;
-use tokio_util::sync::CancellationToken;
 
-use crate::accept::next_backoff;
-use crate::ctx::{ListenCtx, Slot};
+use crate::ctx::{ListenCtx, Live, Slot};
 use crate::listener::Service;
 
 pub(crate) const DRAIN_BATCH: usize = 64;
@@ -37,14 +37,14 @@ pub(crate) fn poll_try_send(
 /// tokio socket keeps only the latest waker per direction, so a send that would
 /// block parks its waker here and a single task wakes them all.
 pub(crate) struct UdpOut {
-    socket: HeldUdp,
+    socket: Arc<HeldUdp>,
     v6: bool,
     waiters: Waiters,
     tasks: Tasks,
 }
 
 impl UdpOut {
-    pub(crate) fn new(socket: HeldUdp, tasks: Tasks) -> Arc<Self> {
+    pub(crate) fn new(socket: Arc<HeldUdp>, tasks: Tasks) -> Arc<Self> {
         let v6 = socket
             .socket()
             .local_addr()
@@ -64,12 +64,7 @@ impl UdpOut {
         data: &[u8],
         target: SocketAddr,
     ) -> Poll<io::Result<()>> {
-        let target = match (self.v6, target) {
-            (true, SocketAddr::V4(v4)) => {
-                SocketAddr::new(v4.ip().to_ipv6_mapped().into(), v4.port())
-            }
-            (_, target) => target,
-        };
+        let target = destination_for(self.v6, target);
         poll_try_send(self.socket.socket().try_send_to(data, target), || {
             self.park(ticket, cx.waker());
         })
@@ -98,32 +93,18 @@ struct RawReply {
     client: SocketAddr,
 }
 
-impl RawReply {
-    fn poll_with(
+impl UdpReply for RawReply {
+    fn poll_write_back(
         &self,
         cx: &mut Context<'_>,
         ticket: Option<&mut Ticket>,
         payload: &[u8],
+        _from: &Address,
     ) -> Poll<io::Result<()>> {
         let Some(out) = self.out.upgrade() else {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         };
         out.poll_send(cx, ticket, payload, self.client)
-    }
-}
-
-impl UdpReply for RawReply {
-    fn poll_write_back(
-        &self,
-        cx: &mut Context<'_>,
-        payload: &[u8],
-        _from: &Address,
-    ) -> Poll<io::Result<()>> {
-        self.poll_with(cx, None, payload)
-    }
-
-    fn write_back<'a>(&'a self, payload: &'a [u8], _from: &'a Address) -> SendFuture<'a> {
-        send_future(move |cx, ticket| self.poll_with(cx, ticket, payload))
     }
 }
 
@@ -133,8 +114,8 @@ struct SealedReply {
     seal: Arc<dyn DatagramSeal>,
 }
 
-impl SealedReply {
-    fn poll_with(
+impl UdpReply for SealedReply {
+    fn poll_write_back(
         &self,
         cx: &mut Context<'_>,
         ticket: Option<&mut Ticket>,
@@ -151,66 +132,83 @@ impl SealedReply {
     }
 }
 
-impl UdpReply for SealedReply {
-    fn poll_write_back(
-        &self,
-        cx: &mut Context<'_>,
-        payload: &[u8],
-        from: &Address,
-    ) -> Poll<io::Result<()>> {
-        self.poll_with(cx, None, payload, from)
-    }
-
-    fn write_back<'a>(&'a self, payload: &'a [u8], from: &'a Address) -> SendFuture<'a> {
-        send_future(move |cx, ticket| self.poll_with(cx, ticket, payload, from))
+pub(crate) async fn receive<T>(
+    socket: &UdpSocket,
+    mut recv: impl FnMut(&mut PacketBuf) -> io::Result<T>,
+    mut take: impl FnMut(PacketBuf, T),
+) -> Infallible {
+    let mut delay = Duration::ZERO;
+    loop {
+        let drained: io::Result<()> = async {
+            socket.readable().await?;
+            for _ in 0..DRAIN_BATCH {
+                // Readiness and a `try_` receive take none of tokio's budget, so a socket that
+                // keeps reporting ready would hold the worker and any task woken into its slot.
+                consume_budget().await;
+                let mut packet = PacketBuf::take();
+                match recv(&mut packet) {
+                    Ok(received) => {
+                        delay = Duration::ZERO;
+                        take(packet, received);
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(err) if is_lost_datagram(&err) => {}
+                    Err(err) => return Err(err),
+                }
+            }
+            Ok(())
+        }
+        .await;
+        if drained.is_err() {
+            delay = next_backoff(delay);
+            tokio::time::sleep(delay).await;
+        }
     }
 }
 
-pub(crate) async fn run(slot: Arc<Slot>, out: Arc<UdpOut>, cancel: CancellationToken) {
-    let socket = out.socket.socket();
+pub(crate) fn recv_from(socket: &UdpSocket, packet: &mut PacketBuf) -> io::Result<SocketAddr> {
+    let (len, from) = socket.try_recv_from(packet.spare_mut())?;
+    packet.advance(len);
+    Ok(from)
+}
+
+/// Replies hold their admission's `UdpOut` weakly, so they end with it while the socket stays.
+pub(crate) async fn run(slot: Arc<Slot>, held: Arc<HeldUdp>, port: Tasks) {
+    let socket = held.socket();
     let local = socket.local_addr().ok();
-    let mut delay = Duration::ZERO;
     loop {
-        tokio::select! {
-            () = cancel.cancelled() => return,
-            ready = socket.readable() => {
-                if ready.is_err() {
-                    delay = next_backoff(delay);
-                    tokio::time::sleep(delay).await;
-                    continue;
-                }
-            }
+        let admission = slot.load().udp.admission.clone();
+        let until = &admission.until;
+        let ended = port.child_token();
+        if until.is_cancelled() || ended.is_cancelled() {
+            return;
         }
-        for _ in 0..DRAIN_BATCH {
-            // Readiness and a `try_` receive take none of tokio's budget, so a socket that
-            // keeps reporting ready would hold the worker and any task woken into its slot.
-            consume_budget().await;
-            let mut packet = PacketBuf::take();
-            match socket.try_recv_from(packet.spare_mut()) {
-                Ok((len, from)) => {
-                    packet.advance(len);
-                    dispatch(&slot, &out, local, packet, from);
-                    delay = Duration::ZERO;
+        let _ended = ended.clone().drop_guard();
+        let out = UdpOut::new(held.clone(), port.with_stop(ended.clone()));
+        let receiving = receive(
+            socket,
+            |packet| recv_from(socket, packet),
+            |packet, from| {
+                let live = slot.load();
+                // One let in anew while this batch drains would answer through the old `out`.
+                if Arc::ptr_eq(&live.udp.admission, &admission) {
+                    dispatch(&live, &out, local, packet, from);
                 }
-                Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
-                Err(_) => {
-                    delay = next_backoff(delay);
-                    tokio::time::sleep(delay).await;
-                    break;
-                }
-            }
-        }
+            },
+        );
+        until
+            .run_until_cancelled(ended.run_until_cancelled(receiving))
+            .await;
     }
 }
 
 fn dispatch(
-    slot: &Slot,
+    live: &Live,
     out: &Arc<UdpOut>,
     local: Option<SocketAddr>,
     packet: PacketBuf,
     from: SocketAddr,
 ) {
-    let live = slot.load();
     let ctx = &live.udp;
     match &*live.service {
         Service::Tunnel { target, .. } => {
@@ -292,7 +290,8 @@ mod tests {
     use std::task::Wake;
 
     use concord_common::sync::lock;
-    use tokio::net::UdpSocket;
+    use concord_platform::accept_loop;
+    use tokio_util::sync::CancellationToken;
 
     use super::*;
 
@@ -308,7 +307,7 @@ mod tests {
     async fn out() -> Arc<UdpOut> {
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         UdpOut::new(
-            HeldUdp::new(socket).0,
+            Arc::new(HeldUdp::new(socket).0),
             Tasks::current(Default::default(), Default::default()),
         )
     }
@@ -319,7 +318,10 @@ mod tests {
         let addr = socket.local_addr().unwrap();
         let (socket, mut released) = HeldUdp::new(socket);
         let stop = CancellationToken::new();
-        let out = UdpOut::new(socket, Tasks::current(Default::default(), stop.clone()));
+        let out = UdpOut::new(
+            Arc::new(socket),
+            Tasks::current(Default::default(), stop.clone()),
+        );
         let woken = Arc::new(Counter::default());
         out.park(None, &Waker::from(woken.clone()));
         drop(out);
@@ -371,10 +373,13 @@ mod tests {
             policy: policy.clone(),
             tls: None,
         });
+        let cancel = CancellationToken::new();
         let ctx = Arc::new(ListenCtx {
             snapshot: snapshot.clone(),
+            admission: crate::ctx::Admission::new(&Default::default(), cancel.child_token()),
             name: Arc::from("test"),
             special: None,
+            shown: None,
         });
         let slot = Arc::new(Slot::new(
             Arc::new(crate::ctx::Live {
@@ -397,14 +402,10 @@ mod tests {
             }),
             tokio_util::sync::CancellationToken::new(),
         ));
-        let cancel = CancellationToken::new();
         let task = tokio::spawn(run(
             slot,
-            UdpOut::new(
-                HeldUdp::new(socket).0,
-                Tasks::current(Default::default(), Default::default()),
-            ),
-            cancel.clone(),
+            Arc::new(HeldUdp::new(socket).0),
+            Tasks::current(Default::default(), Default::default()),
         ));
 
         let mut seen = 0;
@@ -422,6 +423,35 @@ mod tests {
             seen < QUEUED / 2,
             "the listener took {seen} of {QUEUED} queued datagrams in one poll"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_error_of_one_datagram_does_not_delay_the_next() {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        for datagram in [b"lost", b"kept"] {
+            client
+                .send_to(datagram, socket.local_addr().unwrap())
+                .unwrap();
+        }
+        let start = tokio::time::Instant::now();
+        let taken = CancellationToken::new();
+        let receiving = receive(
+            &socket,
+            |packet| {
+                recv_from(&socket, packet)?;
+                match packet.as_slice() {
+                    b"lost" => Err(io::ErrorKind::ConnectionReset.into()),
+                    _ => Ok(()),
+                }
+            },
+            |packet, ()| {
+                assert_eq!(packet.as_slice(), b"kept");
+                taken.cancel();
+            },
+        );
+        taken.run_until_cancelled(receiving).await;
+        assert_eq!(start.elapsed(), Duration::ZERO);
     }
 
     struct Plain;
@@ -534,10 +564,13 @@ mod tests {
             policy: policy.clone(),
             tls: None,
         });
+        let cancel = CancellationToken::new();
         let ctx = Arc::new(ListenCtx {
             snapshot: snapshot.clone(),
+            admission: crate::ctx::Admission::new(&Default::default(), cancel.child_token()),
             name: Arc::from("test"),
             special: None,
+            shown: None,
         });
         let slot = Arc::new(Slot::new(
             Arc::new(crate::ctx::Live {
@@ -561,24 +594,27 @@ mod tests {
             tokio_util::sync::CancellationToken::new(),
         ));
 
-        let cancel = CancellationToken::new();
         let (accepted_tx, accepted_rx) = tokio::sync::oneshot::channel();
         let accepted_tx = Arc::new(Mutex::new(Some(accepted_tx)));
-        let tcp_task = tokio::spawn(crate::accept::accept_loop(tcp, cancel.clone(), {
-            let accepted_tx = accepted_tx.clone();
-            move |_stream, _peer| {
-                if let Some(tx) = lock(&accepted_tx).take() {
-                    let _ = tx.send(());
-                }
+        let tcp_task = tokio::spawn({
+            let (accepted_tx, cancel) = (accepted_tx.clone(), cancel.clone());
+            async move {
+                let accept = accept_loop(
+                    "test",
+                    || tcp.accept(),
+                    |_| {
+                        if let Some(tx) = lock(&accepted_tx).take() {
+                            let _ = tx.send(());
+                        }
+                    },
+                );
+                cancel.run_until_cancelled(accept).await;
             }
-        }));
+        });
         let udp_task = tokio::spawn(run(
             slot,
-            UdpOut::new(
-                HeldUdp::new(udp).0,
-                Tasks::current(Default::default(), Default::default()),
-            ),
-            cancel.clone(),
+            Arc::new(HeldUdp::new(udp).0),
+            Tasks::current(Default::default(), Default::default()),
         ));
 
         // Prove udp::run is actively running via an actual handle_udp callback before aborting it.

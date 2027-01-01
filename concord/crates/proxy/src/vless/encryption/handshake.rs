@@ -8,7 +8,7 @@ use rand::RngExt;
 use tokio::io::AsyncReadExt;
 
 use super::crypto::{Aead, Ctr};
-use super::record::Session;
+use super::record::{Receive, Session};
 use super::wire::{
     GapFlush, HASH32_LEN, IV_LEN, MAX_NONCE, MIN_PFS_LEN, PFS_EXCHANGE_LEN, PfsOffer, PfsReply,
     SEALED_LEN_SIZE, SEALED_TICKET_SIZE, TICKET_LEN, TicketWire, X25519_KEY_LEN, append_sealed,
@@ -82,7 +82,7 @@ impl Client {
             return Ok(Encrypted::new(io, session));
         }
         let nfs_aead = Aead::new(&iv, &nfs, aes)?;
-        self.full_handshake(&mut io, hello, nfs_aead, nfs, iv, aes)
+        self.full_handshake(&mut io, hello, nfs_aead, nfs, iv)
             .await
             .map(|session| Encrypted::new(io, session))
     }
@@ -104,13 +104,11 @@ impl Client {
         Ok(Session {
             united,
             send,
-            recv: None,
-            aes,
+            receive: Receive::AfterRandom {
+                resume: (self.clone(), ticket.pfs),
+            },
             iv,
-            recv_iv: None,
-            padding: None,
             prewrite: hello,
-            resume: Some((self.clone(), ticket.pfs)),
             random: self.mode == Mode::Random,
         })
     }
@@ -122,7 +120,6 @@ impl Client {
         mut nfs_aead: Aead,
         nfs: Vec<u8>,
         iv: [u8; IV_LEN],
-        aes: bool,
     ) -> io::Result<Session> {
         let mlkem = DecapsulationKey::generate(&ML_KEM_768).map_err(invalid)?;
         let xsecret = x25519_from_raw(&rand::rng().random::<[u8; X25519_KEY_LEN]>())?;
@@ -144,8 +141,8 @@ impl Client {
         let xshared = x25519_agree(&xsecret, &xpublic, "invalid server X25519 key")?;
         let pfs = make_pfs_secret(shared.as_ref(), &xshared)?;
         let united = unite_secrets(&pfs, &nfs);
-        let send = Aead::new(&public, &united, aes)?;
-        let mut recv = Aead::new(&reply, &united, aes)?;
+        let send = Aead::new(&public, &united, nfs_aead.uses_aes())?;
+        let mut recv = Aead::new(&reply, &united, nfs_aead.uses_aes())?;
         let mut ticket = vec![0; SEALED_TICKET_SIZE];
         io.read_exact(&mut ticket).await?;
         recv.open(&mut ticket, &[])?;
@@ -166,13 +163,13 @@ impl Client {
         Ok(Session {
             united,
             send,
-            recv: Some(recv),
-            aes,
+            receive: Receive::Keyed {
+                aead: recv,
+                iv: bytes,
+                padding: Some(padding),
+            },
             iv,
-            recv_iv: Some(bytes),
-            padding: Some(padding),
             prewrite: Vec::new(),
-            resume: None,
             random: self.mode == Mode::Random,
         })
     }

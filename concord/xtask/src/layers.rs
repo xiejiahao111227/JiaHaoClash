@@ -3,6 +3,7 @@ use std::path::Path;
 use std::process::Command;
 
 use serde_json::Value;
+use toml_edit::DocumentMut;
 
 /// The release `opt-level` a crate is built with. `Speed` is what the data path
 /// needs: a crate that falls back to the workspace's `z` runs slower without any
@@ -29,24 +30,26 @@ impl Opt {
 /// depends on directly.
 const LAYERS: &[(&str, Opt, &[&str])] = &[
     ("concord-common", Opt::Speed, &[]),
-    ("concord-config", Opt::Size, &["concord-common"]),
+    (
+        "concord-config",
+        Opt::Size,
+        &["concord-common", "concord-proto"],
+    ),
+    (
+        "concord-compose",
+        Opt::Inherit,
+        &["concord-common", "concord-config"],
+    ),
     (
         "concord-rules",
         Opt::Size,
         &["concord-common", "concord-config"],
     ),
     ("concord-platform", Opt::Inherit, &["concord-common"]),
-    ("concord-dylib", Opt::Inherit, &["concord-platform"]),
-    ("concord-easytier-abi", Opt::Inherit, &[]),
     (
-        "concord-easytier-host",
-        Opt::Inherit,
-        &["concord-dylib", "concord-easytier-abi", "concord-platform"],
-    ),
-    (
-        "concord-tsnet",
-        Opt::Inherit,
-        &["concord-common", "concord-dylib", "concord-platform"],
+        "concord-tailscale",
+        Opt::Speed,
+        &["concord-common", "concord-platform", "concord-tls"],
     ),
     (
         "concord-net",
@@ -73,7 +76,8 @@ const LAYERS: &[(&str, Opt, &[&str])] = &[
             "concord-net",
             "concord-platform",
             "concord-proxy",
-            "concord-tsnet",
+            "concord-tailscale",
+            "concord-tls",
         ],
     ),
     (
@@ -82,7 +86,6 @@ const LAYERS: &[(&str, Opt, &[&str])] = &[
         &[
             "concord-common",
             "concord-config",
-            "concord-easytier-host",
             "concord-net",
             "concord-tls",
             "concord-transport",
@@ -190,19 +193,25 @@ const LAYERS: &[(&str, Opt, &[&str])] = &[
         &[
             "concord-api",
             "concord-common",
+            "concord-net",
             "concord-platform",
             "concord-proto",
         ],
     ),
     (
+        "concord-message",
+        Opt::Inherit,
+        &["concord-common", "concord-proto"],
+    ),
+    (
         "concord-rpc",
         Opt::Inherit,
-        &["concord-api", "concord-common", "concord-proto"],
+        &["concord-api", "concord-message", "concord-proto"],
     ),
     (
         "concord-ipc",
         Opt::Inherit,
-        &["concord-rpc", "concord-proto"],
+        &["concord-message", "concord-proto"],
     ),
     (
         "concord-ffi",
@@ -210,8 +219,9 @@ const LAYERS: &[(&str, Opt, &[&str])] = &[
         &[
             "concord-api",
             "concord-common",
-            "concord-inbound",
             "concord-ipc",
+            "concord-message",
+            "concord-platform",
             "concord-rpc",
         ],
     ),
@@ -240,9 +250,11 @@ const BINS: &[&str] = &[
 /// Third-party packages a crate must not reach through its normal dependencies,
 /// resolved for that crate alone so features other crates turn on do not hide it.
 const FORBIDDEN: &[(&str, &[&str])] = &[
-    // The parser and the rule compiler stay synchronous: `concord-common`'s `io`
-    // feature is what keeps tokio out, and a workspace build unifies it away.
+    // The parser, what makes a profile and the rule compiler stay synchronous:
+    // `concord-common`'s `io` feature is what keeps tokio out, and a workspace build unifies it
+    // away.
     ("concord-config", &["tokio"]),
+    ("concord-compose", &["tokio"]),
     ("concord-rules", &["tokio"]),
 ];
 
@@ -260,6 +272,8 @@ pub fn check() -> Result<(), String> {
         .and_then(Value::as_str)
         .ok_or("cargo metadata has no workspace_root")?;
     let manifest = std::fs::read_to_string(Path::new(root).join("Cargo.toml"))
+        .map_err(|err| format!("{root}/Cargo.toml: {err}"))?
+        .parse()
         .map_err(|err| format!("{root}/Cargo.toml: {err}"))?;
 
     let mut problems = violations(&workspace_graph(&metadata, false));
@@ -351,31 +365,19 @@ fn bin_dependents(graph: &BTreeMap<String, BTreeSet<String>>) -> Vec<String> {
 }
 
 /// `[profile.release.package.<name>]` sections and the `opt-level` each sets.
-fn release_opt_levels(manifest: &str) -> BTreeMap<String, Option<String>> {
-    let mut levels = BTreeMap::new();
-    let mut current: Option<String> = None;
-    for line in manifest.lines().map(str::trim) {
-        if line.starts_with('[') {
-            current = line
-                .strip_prefix("[profile.release.package.")
-                .and_then(|rest| rest.strip_suffix(']'))
-                .map(|name| name.trim_matches('"').to_string());
-            if let Some(name) = &current {
-                levels.insert(name.clone(), None);
-            }
-            continue;
-        }
-        let Some(name) = &current else {
-            continue;
-        };
-        if let Some((key, value)) = line.split_once('=')
-            && key.trim() == "opt-level"
-        {
-            let value = value.trim().trim_matches('"').to_string();
-            levels.insert(name.clone(), Some(value));
-        }
-    }
-    levels
+fn release_opt_levels(manifest: &DocumentMut) -> BTreeMap<String, Option<String>> {
+    let packages = manifest["profile"]["release"]["package"].as_table_like();
+    packages
+        .into_iter()
+        .flat_map(|packages| packages.iter())
+        .map(|(name, package)| {
+            let level = package.get("opt-level").and_then(|level| {
+                let size = level.as_str().map(str::to_string);
+                size.or_else(|| Some(level.as_integer()?.to_string()))
+            });
+            (name.to_string(), level)
+        })
+        .collect()
 }
 
 fn opt_level_problems(levels: &BTreeMap<String, Option<String>>) -> Vec<String> {
@@ -506,10 +508,12 @@ mod tests {
     #[test]
     fn opt_levels_are_read_per_package() {
         let levels = release_opt_levels(
-            "[profile.release]\nopt-level = \"z\"\n\n\
+            &"[profile.release]\nopt-level = \"z\"\n\n\
              [profile.release.package.concord-net]\nopt-level = 3\n\n\
              [profile.release.package.\"concord-config\"]\nopt-level = \"s\"\n\n\
-             [patch.crates-io]\nopt-level = 1\n",
+             [patch.crates-io]\nopt-level = 1\n"
+                .parse()
+                .unwrap(),
         );
         assert_eq!(
             levels,

@@ -6,9 +6,9 @@ const PRESSURE_DENOMINATOR: u64 = 4;
 const DARWIN_OPEN_MAX: u64 = 10_240;
 
 #[cfg(unix)]
-pub use unix::{FdPressure, fd_limit, fd_pressure_ceiling, open_fd_count, raise_fd_limit};
+pub use unix::{FdPressure, fd_pressure_ceiling, raise_fd_limit};
 #[cfg(windows)]
-pub use windows::{FdPressure, fd_limit, fd_pressure_ceiling, open_fd_count, raise_fd_limit};
+pub use windows::{FdPressure, fd_pressure_ceiling, raise_fd_limit};
 
 #[cfg(unix)]
 mod unix {
@@ -31,7 +31,7 @@ mod unix {
         clippy::useless_conversion,
         reason = "rlim_t is 32-bit on armv7 Android"
     )]
-    pub fn fd_limit() -> Option<u64> {
+    pub(crate) fn fd_limit() -> Option<u64> {
         let soft = u64::from(read_rlimit()?.rlim_cur).min(platform_cap());
         (soft > 0).then_some(soft)
     }
@@ -95,7 +95,7 @@ mod unix {
     }
 
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    pub fn open_fd_count() -> Option<usize> {
+    pub(crate) fn open_fd_count() -> Option<usize> {
         let entries = std::fs::read_dir("/proc/self/fd").ok()?.count();
         Some(entries.saturating_sub(1))
     }
@@ -112,46 +112,15 @@ mod unix {
     }
 
     #[cfg(target_os = "ios")]
-    pub fn open_fd_count() -> Option<usize> {
+    pub(crate) fn open_fd_count() -> Option<usize> {
         fd_limit().map(count_open_below)
     }
 
     #[cfg(target_os = "macos")]
-    pub fn open_fd_count() -> Option<usize> {
-        let pid = std::process::id() as libc::c_int;
-        let item = std::mem::size_of::<libc::proc_fdinfo>();
-        let max_cap = libc::c_int::MAX as usize / item;
-        let mut cap = 0usize;
-        loop {
-            // SAFETY: a null buffer asks only for the size the table needs.
-            let size = unsafe {
-                libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0)
-            };
-            let needed = usize::try_from(size).ok().filter(|n| *n > 0)? / item;
-            let next_cap = crate::owner::next_capacity(cap, needed.saturating_add(1), max_cap)?;
-            cap = next_cap;
-            let mut entries = vec![
-                libc::proc_fdinfo {
-                    proc_fd: 0,
-                    proc_fdtype: 0
-                };
-                cap
-            ];
-            // SAFETY: `entries` is writable for `cap * item` bytes, the size passed.
-            let written = unsafe {
-                libc::proc_pidinfo(
-                    pid,
-                    libc::PROC_PIDLISTFDS,
-                    0,
-                    entries.as_mut_ptr().cast(),
-                    (cap * item) as libc::c_int,
-                )
-            };
-            let count = usize::try_from(written).ok().filter(|n| *n > 0)? / item;
-            if count < cap || cap == max_cap {
-                return Some(count);
-            }
-        }
+    pub(crate) fn open_fd_count() -> Option<usize> {
+        let mut fds = Vec::new();
+        crate::owner::list_fds(std::process::id() as i32, &mut fds);
+        (!fds.is_empty()).then_some(fds.len())
     }
 
     #[cfg(not(any(
@@ -160,7 +129,7 @@ mod unix {
         target_os = "macos",
         target_os = "ios"
     )))]
-    pub fn open_fd_count() -> Option<usize> {
+    pub(crate) fn open_fd_count() -> Option<usize> {
         None
     }
 
@@ -345,33 +314,12 @@ mod unix {
 
 #[cfg(windows)]
 mod windows {
-    #[allow(
-        clippy::useless_conversion,
-        reason = "rlim_t is 32-bit on armv7 Android"
-    )]
-    pub fn fd_limit() -> Option<u64> {
-        None
-    }
-
     pub fn fd_pressure_ceiling() -> Option<u64> {
         None
     }
 
-    #[allow(
-        clippy::useless_conversion,
-        reason = "rlim_t is 32-bit on armv7 Android"
-    )]
     pub fn raise_fd_limit() -> Option<u64> {
         None
-    }
-
-    pub fn open_fd_count() -> Option<usize> {
-        use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessHandleCount};
-
-        let mut count = 0u32;
-        // SAFETY: the pseudo handle needs no cleanup and `count` is a valid out-pointer.
-        let ok = unsafe { GetProcessHandleCount(GetCurrentProcess(), &mut count) };
-        (ok != 0).then_some(count as usize)
     }
 
     /// Windows has no descriptor ceiling to protect, so it never refuses a dial.

@@ -3,15 +3,15 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use concord_common::intercept::{ConnMark, FlowName, Offer};
+use concord_common::intercept::{FlowName, Offer};
 use concord_common::sync::lock;
-use concord_common::{Address, ConnStep, InboundKind};
+use concord_common::{Address, ConnStep, Decryption, InboundKind, Undecrypted};
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::testing::{
-    Client, Diagnostics, Handler, Reply, Rig, Service, Wire, client_config, decrypting, echo, flow,
-    flow_of, full_body, leave_free, offer_on, rig_for, start_server, start_service,
+    Client, Diagnostics, Fault, Handler, Reply, Rig, Service, Wire, client_config, decrypting,
+    echo, flow, flow_of, full_body, leave_free, offer_on, rig_for, start_server, start_service,
 };
 use concord_test_support::eventually;
 
@@ -596,6 +596,7 @@ async fn a_pinned_ca_decrypts_only_while_the_host_finds_it_trusted() {
         rig.mitm
             .engine()
             .unwrap()
+            .core
             .match_tcp(&flow("example.test", 443))
     };
     rig.config(pinned).await;
@@ -735,11 +736,11 @@ async fn decrypts_only_for_the_clients_listed() {
     }))
     .await;
     let engine = rig.mitm.engine().unwrap();
-    assert!(!engine.match_tcp(&flow("example.test", 443)));
-    assert!(!engine.match_tcp(&flow("example.test", 80)));
+    assert!(!engine.core.match_tcp(&flow("example.test", 443)));
+    assert!(!engine.core.match_tcp(&flow("example.test", 80)));
     let mut lan = flow("example.test", 443);
     lan.meta.src = "192.168.1.9:50000".parse().unwrap();
-    assert!(engine.match_tcp(&lan));
+    assert!(engine.core.match_tcp(&lan));
     let errors = rig
         .config(json!({"enable": true, "client-source-address": ["lan"]}))
         .await;
@@ -883,7 +884,7 @@ async fn serves_plain_http() {
     assert_eq!(client.get("/x").await.text(), "example.test|/x||");
 }
 
-async fn declined(
+pub(crate) async fn declined(
     rig: &Rig,
     flow: concord_common::intercept::InterceptFlow,
     wire: &[u8],
@@ -895,7 +896,9 @@ async fn declined(
         .unwrap()
         .unwrap()
     {
-        Offer::Declined { mut stream, head } => {
+        Offer::Declined {
+            mut stream, head, ..
+        } => {
             let mut head = head.to_vec();
             let mut rest = vec![0u8; wire.len()];
             let read = tokio::time::timeout(
@@ -908,7 +911,7 @@ async fn declined(
             }
             head
         }
-        Offer::Taken | Offer::Serve(_) => panic!("the connection was taken"),
+        _ => panic!("the connection was taken"),
     }
 }
 
@@ -997,13 +1000,20 @@ async fn leaves_what_it_cannot_decrypt() {
 }
 
 #[tokio::test]
-async fn leaves_a_connection_its_server_fails() {
+async fn ends_a_connection_the_rules_reject() {
     let (_server, rig) = decrypting_rig().await;
     rig.dialer.reject("example.test");
+    let (mut near, offer) = offer_on(rig.mitm.interceptor(), flow("example.test", 443));
     let wire = hello("example.test", &["http/1.1"]);
-    assert_eq!(declined(&rig, flow("example.test", 443), &wire).await, wire);
+    near.write_all(&wire).await.unwrap();
+    let offered = tokio::time::timeout(Duration::from_secs(10), offer).await;
+    assert!(matches!(offered.unwrap().unwrap(), Offer::Taken));
+    assert_eq!(lock(&rig.dialer.flows).len(), 1, "routed again in vain");
     assert_eq!(rig.dialer.marks().len(), 0);
+}
 
+#[tokio::test]
+async fn leaves_a_connection_its_server_fails() {
     let (server, rig) = self::rig(api_or_echo(), true, &["http/1.1"]).await;
     rig.config(json!({"enable": true, "hostname": ["example.test"]}))
         .await;
@@ -1013,7 +1023,87 @@ async fn leaves_a_connection_its_server_fails() {
         wire,
         "the self-signed server fails verification"
     );
+    assert_eq!(lock(&rig.dialer.flows).len(), 1, "dialed again in vain");
     drop(server);
+}
+
+/// What becomes of a connection whose upstream meets `faults` before it recovers. The clock is
+/// paused until then, and runs for the real sockets after.
+async fn after_faults(faults: &[Fault]) -> &'static str {
+    let (_server, rig) = decrypting_rig().await;
+    lock(&rig.dialer.faults).extend(faults);
+    let faulty = faults.iter().filter(|fault| **fault != Fault::Route);
+    let faulty = faulty.count();
+    tokio::time::pause();
+    let (near, offer) = offer_on(rig.mitm.interceptor(), flow("example.test", 443));
+    let name = rustls::pki_types::ServerName::try_from("example.test").unwrap();
+    let connector = tokio_rustls::TlsConnector::from(client_config(&rig.root, &["http/1.1"]));
+    let handshake = tokio::spawn(connector.connect(name, near));
+    let limit = tokio::time::Instant::now() + Duration::from_secs(20);
+    while lock(&rig.dialer.flows).len() <= faulty && tokio::time::Instant::now() < limit {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::resume();
+    let offered = tokio::time::timeout(Duration::from_secs(10), offer);
+    tokio::select! {
+        biased;
+        shaken = handshake => if shaken.unwrap().is_ok() { "decrypted" } else { "closed" },
+        offered = offered => match offered.expect("neither served nor given up").unwrap() {
+            Offer::Declined { .. } => "relayed",
+            Offer::Taken => "closed",
+            _ => unreachable!("the client spoke and the rig serves what it is given"),
+        },
+    }
+}
+
+#[tokio::test]
+async fn a_server_out_of_reach_for_a_moment_is_still_decrypted() {
+    for fault in [Fault::Route, Fault::Dial, Fault::Cut, Fault::Silent] {
+        assert_eq!(after_faults(&[fault]).await, "decrypted", "{fault:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_server_whose_handshakes_are_cut_is_relayed_and_a_refused_one_closed() {
+    assert_eq!(after_faults(&[Fault::Cut, Fault::Cut]).await, "relayed");
+    assert_eq!(after_faults(&[Fault::Refused]).await, "closed");
+}
+
+#[tokio::test]
+async fn a_server_that_stays_out_of_reach_is_dialed_four_times_and_its_client_closed() {
+    let (_server, rig) = decrypting_rig().await;
+    lock(&rig.dialer.faults).extend([Fault::Dial; 16]);
+    tokio::time::pause();
+    let started = tokio::time::Instant::now();
+    let tasks = tokio::runtime::Handle::current().metrics();
+    let before = tasks.num_alive_tasks();
+    let (mut near, mut offer) = offer_on(rig.mitm.interceptor(), flow("example.test", 443));
+    near.write_all(&hello("example.test", &["http/1.1"]))
+        .await
+        .unwrap();
+    let outcome = ended_within(&mut offer, Duration::from_secs(15)).await;
+    assert!(matches!(outcome, Some(Offer::Taken)), "not closed");
+    assert_eq!(started.elapsed().as_secs(), 3);
+    assert_eq!(near.read(&mut [0]).await.unwrap(), 0, "relayed or answered");
+    tokio::time::sleep(Duration::from_secs(3600)).await;
+    assert_eq!(lock(&rig.dialer.flows).len(), 4);
+    assert_eq!(tasks.num_alive_tasks(), before, "something is left running");
+}
+
+#[tokio::test]
+async fn a_client_that_leaves_ends_the_dials_for_it() {
+    let (_server, rig) = decrypting_rig().await;
+    lock(&rig.dialer.faults).extend([Fault::Dial; 16]);
+    tokio::time::pause();
+    let (mut near, mut offer) = offer_on(rig.mitm.interceptor(), flow("example.test", 443));
+    near.write_all(&hello("example.test", &["http/1.1"]))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    drop(near);
+    let outcome = ended_within(&mut offer, Duration::from_millis(100)).await;
+    assert!(matches!(outcome, Some(Offer::Taken)), "still waiting");
+    assert_eq!(lock(&rig.dialer.flows).len(), 2);
 }
 
 #[tokio::test]
@@ -1023,7 +1113,7 @@ async fn reads_the_server_name_when_only_the_address_is_known() {
     let flow = flow_of(InboundKind::Tun, address);
     let engine = rig.mitm.engine().unwrap();
     assert!(
-        !engine.match_tcp(&flow_of(
+        !engine.core.match_tcp(&flow_of(
             InboundKind::Tun,
             Address::new("203.0.113.9", 8443)
         )),
@@ -1056,7 +1146,7 @@ async fn marks_and_keeps_what_decrypting_a_client_refused() {
 
     let mut client = rig.client().await;
     client.get("/").await;
-    assert_eq!(rig.dialer.marks(), vec![Some(ConnMark::Decrypted)]);
+    assert_eq!(rig.dialer.marks(), vec![Some(Some(Decryption::Decrypted))]);
     assert_eq!(rig.dialer.steps(), vec![vec![ConnStep::TargetTls]]);
 
     let (near, offer) = offer_on(rig.mitm.interceptor(), flow("example.test", 443));
@@ -1072,7 +1162,10 @@ async fn marks_and_keeps_what_decrypting_a_client_refused() {
     drop(refused);
     let _ = tokio::time::timeout(Duration::from_secs(10), offer).await;
     assert!(eventually(|| rig.dialer.marks().len() == 2 && rig.dialer.marks()[1].is_some()).await);
-    assert_eq!(rig.dialer.marks()[1], Some(ConnMark::Refused));
+    assert_eq!(
+        rig.dialer.marks()[1],
+        Some(Some(Decryption::Failed(Undecrypted::Refused)))
+    );
 
     let mut again = rig.client().await;
     assert_eq!(
@@ -1108,10 +1201,10 @@ async fn leaves_the_hosts_own_connections_alone() {
         ("other.test", 80),
     ] {
         let ordinary = flow_of(InboundKind::Http, Address::new(host, port));
-        assert!(engine.match_tcp(&ordinary), "{host}:{port}");
+        assert!(engine.core.match_tcp(&ordinary), "{host}:{port}");
         let mut own = ordinary.clone();
         own.meta.inbound.host = true;
-        assert!(!engine.match_tcp(&own), "{host}:{port}");
+        assert!(!engine.core.match_tcp(&own), "{host}:{port}");
     }
 }
 
@@ -1211,9 +1304,14 @@ async fn a_connection_dropped_before_decrypting_lists_as_plain() {
     tokio::io::AsyncWriteExt::write_all(&mut near, &hello("example.test", &["http/1.1"]))
         .await
         .unwrap();
+    assert!(eventually(|| !rig.dialer.marks().is_empty()).await);
     drop(near);
     let _ = tokio::time::timeout(Duration::from_secs(10), offer).await;
-    assert!(eventually(|| rig.dialer.marks() == vec![Some(ConnMark::Plain)]).await);
+    let plain = || match rig.dialer.marks()[..] {
+        [Some(result)] => result != Some(Decryption::Decrypted),
+        _ => false,
+    };
+    assert!(eventually(plain).await, "{:?}", rig.dialer.marks());
 }
 
 #[tokio::test]
@@ -1223,17 +1321,17 @@ async fn widens_a_bare_entry_to_a_port_it_sniffed_a_name_on() {
         .await;
     let engine = rig.mitm.engine().unwrap();
     let mut sniffed = flow_of(InboundKind::Tun, Address::new("203.0.113.7", 8443));
-    sniffed.name.sniff_unnamed("example.test");
-    assert!(engine.match_tcp(&sniffed));
+    sniffed.name.sniff("example.test");
+    assert!(engine.core.match_tcp(&sniffed));
     assert!(
-        !engine.match_tcp(&flow("example.test", 8443)),
+        !engine.core.match_tcp(&flow("example.test", 8443)),
         "a bare entry covers 8443 only for a sniffed name"
     );
     sniffed.name = FlowName::Sniffed {
         name: "skip.test".into(),
         dialed: None,
     };
-    assert!(!engine.match_tcp(&sniffed));
+    assert!(!engine.core.match_tcp(&sniffed));
 }
 
 #[tokio::test]
@@ -1256,8 +1354,8 @@ async fn rewrites_plain_http_without_decrypting_tls() {
     decrypt_off.config(config(false)).await;
     for rig in [&without_ca, &decrypt_off] {
         let engine = rig.mitm.engine().unwrap();
-        assert!(!engine.match_tcp(&flow("example.test", 443)));
-        assert!(engine.match_tcp(&flow("example.test", 80)));
+        assert!(!engine.core.match_tcp(&flow("example.test", 443)));
+        assert!(engine.core.match_tcp(&flow("example.test", 80)));
         let mut client = Client::plain(rig, "example.test", 80).await;
         let answer = client.get("/ad").await;
         assert_eq!(
@@ -1277,8 +1375,8 @@ async fn reads_plain_http_to_any_host_while_a_rule_acts_on_requests() {
         .await;
     let engine = rig.mitm.engine().unwrap();
     let ip = flow_of(InboundKind::Tun, Address::new("203.107.1.33", 80));
-    assert!(!engine.match_tcp(&ip), "no rule, no reason to read it");
-    assert!(!engine.match_tcp(&flow("other.test", 80)));
+    assert!(!engine.core.match_tcp(&ip), "no rule, no reason to read it");
+    assert!(!engine.core.match_tcp(&flow("other.test", 80)));
 
     rig.config(json!({
         "enable": true,
@@ -1288,10 +1386,10 @@ async fn reads_plain_http_to_any_host_while_a_rule_acts_on_requests() {
         ],
     })).await;
     let engine = rig.mitm.engine().unwrap();
-    assert!(engine.match_tcp(&ip));
-    assert!(engine.match_tcp(&flow("other.test", 80)));
-    assert!(!engine.match_tcp(&flow("other.test", 443)));
-    assert!(!engine.match_tcp(&flow("other.test", 8080)));
+    assert!(engine.core.match_tcp(&ip));
+    assert!(engine.core.match_tcp(&flow("other.test", 80)));
+    assert!(!engine.core.match_tcp(&flow("other.test", 443)));
+    assert!(!engine.core.match_tcp(&flow("other.test", 8080)));
     let wire = b"SSH-2.0-OpenSSH_9.9\r\n".to_vec();
     assert_eq!(declined(&rig, ip.clone(), &wire).await, wire);
 }
@@ -1307,10 +1405,18 @@ async fn plain_http_leaves_an_excluded_host_alone() {
     }))
     .await;
     let engine = rig.mitm.engine().unwrap();
-    assert!(!engine.match_tcp(&flow("www.bank.test", 80)));
-    assert!(!engine.match_tcp(&flow_of(InboundKind::Tun, Address::new("203.0.113.9", 80))));
-    assert!(engine.match_tcp(&flow("other.test", 80)));
-    assert!(engine.match_tcp(&flow_of(InboundKind::Tun, Address::new("203.0.113.10", 80))));
+    assert!(!engine.core.match_tcp(&flow("www.bank.test", 80)));
+    assert!(
+        !engine
+            .core
+            .match_tcp(&flow_of(InboundKind::Tun, Address::new("203.0.113.9", 80)))
+    );
+    assert!(engine.core.match_tcp(&flow("other.test", 80)));
+    assert!(
+        engine
+            .core
+            .match_tcp(&flow_of(InboundKind::Tun, Address::new("203.0.113.10", 80)))
+    );
 }
 
 #[tokio::test]
@@ -1334,6 +1440,22 @@ async fn plain_http_to_an_unlisted_host_is_not_peeked_without_a_rule() {
         Duration::ZERO,
         "a peek waits for the first byte, so the clock would have moved"
     );
+}
+
+#[tokio::test]
+async fn a_ca_another_process_wrote_is_used_once_the_host_asks_for_it() {
+    let (_server, mut rig) = rig(api_or_echo(), true, &["http/1.1"]).await;
+    rig.config(decrypting(json!({}))).await;
+    let old = rig.mitm.authority().current().unwrap();
+    let written = crate::ca::generate_ca(rig.mitm.authority().home()).unwrap();
+    assert!(Arc::ptr_eq(&old, &rig.mitm.authority().current().unwrap()));
+
+    let asked = rig.mitm.certificate().unwrap().unwrap();
+    assert_eq!(asked.fingerprint, written.fingerprint());
+    assert!(old.retired().is_cancelled());
+    let (_, pem) = x509_parser::pem::parse_x509_pem(asked.pem.as_bytes()).unwrap();
+    rig.root = rustls::pki_types::CertificateDer::from(pem.contents);
+    rig.client().await.get("/").await;
 }
 
 #[tokio::test]
@@ -1727,7 +1849,7 @@ async fn plain_http_cost() {
     async fn relayed_get(rig: &Rig, server: std::net::SocketAddr) {
         let (near, offer) = offer_on(rig.mitm.interceptor(), flow("other.test", 80));
         let relay = tokio::spawn(async move {
-            let Offer::Declined { stream, head } = offer.await.unwrap() else {
+            let Offer::Declined { stream, head, .. } = offer.await.unwrap() else {
                 panic!("taken")
             };
             let mut stream = concord_common::PeekedStream::new(head, stream);
@@ -1994,15 +2116,18 @@ async fn a_body_holding_budget_does_not_queue_for_more() {
     );
     let before = tokio::time::Instant::now();
     let refused = session
-        .top_up_body_lease(
-            &mut lease,
-            "example.test",
-            crate::body::Coding::Identity,
-            Some(64),
-            1024,
-        )
+        .top_up_body_lease(&mut lease, crate::body::Coding::Identity, Some(64), 1024)
         .await;
-    assert_eq!((refused, lease.accounted()), (false, 8));
+    assert_eq!(
+        (refused, lease.accounted()),
+        (Err(crate::shortage::Shortage::Bodies), 8)
+    );
+    let mut empty = lease.sibling();
+    let past_the_pool = i64::try_from(pool.limit()).unwrap() + 1;
+    let refused = session
+        .top_up_body_lease(&mut empty, crate::body::Coding::Gzip, None, past_the_pool)
+        .await;
+    assert_eq!(refused, Err(crate::shortage::Shortage::Size));
     assert_eq!(before.elapsed(), Duration::ZERO);
 }
 
@@ -2177,6 +2302,65 @@ async fn an_apply_of_the_same_section_leaves_the_sessions_open() {
     assert!(old.upgrade().is_some());
 }
 
+#[derive(Clone, Copy, Debug)]
+enum EndedBy {
+    Client,
+    Reload,
+    NewCa,
+    TurnedOff,
+}
+
+/// Whether a decrypted client that ends so is told of as one without a request.
+async fn told_without_request(alpn: &[&str], asks: bool, by: EndedBy) -> bool {
+    let (_server, rig) = rig(api_or_echo(), true, alpn).await;
+    rig.config(section("a")).await;
+    let mut client = Client::tls(&rig, "example.test", 443, alpn).await.unwrap();
+    if asks {
+        assert_eq!(client.get("/x").await.status, 200);
+    }
+    let Client { wire, offer, .. } = client;
+    let _open = match by {
+        EndedBy::Client => {
+            drop(wire);
+            None
+        }
+        EndedBy::Reload => {
+            rig.config(section("b")).await;
+            Some(wire)
+        }
+        EndedBy::NewCa => {
+            rig.mitm.generate_certificate().unwrap();
+            Some(wire)
+        }
+        EndedBy::TurnedOff => {
+            rig.config(json!({"enable": false})).await;
+            Some(wire)
+        }
+    };
+    let ended = tokio::time::timeout(Duration::from_secs(10), offer).await;
+    drop(ended.unwrap_or_else(|_| panic!("{alpn:?} outlived {by:?}")));
+    let held = lock(&rig.dialer.held)[0].clone();
+    held.no_request.load(Ordering::SeqCst)
+}
+
+#[tokio::test]
+async fn only_a_client_that_leaves_by_itself_is_told_of_as_without_a_request() {
+    let (h1, h2) = (&["http/1.1"][..], &["h2"][..]);
+    // An h2 client sends its SETTINGS all the same.
+    for (alpn, asks, by, told) in [
+        (h1, false, EndedBy::Client, true),
+        (h2, false, EndedBy::Client, true),
+        (h1, true, EndedBy::Client, false),
+        (h2, true, EndedBy::Client, false),
+        (h2, false, EndedBy::Reload, false),
+        (h2, false, EndedBy::NewCa, false),
+        (h2, false, EndedBy::TurnedOff, false),
+    ] {
+        let said = told_without_request(alpn, asks, by).await;
+        assert_eq!(said, told, "{alpn:?} {by:?}, asks: {asks}");
+    }
+}
+
 #[tokio::test]
 async fn turning_mitm_off_closes_the_idle_sessions() {
     let (_server, rig) = rig(api_or_echo(), true, &["http/1.1"]).await;
@@ -2208,6 +2392,29 @@ async fn a_request_under_way_when_its_engine_is_replaced_is_answered_in_full() {
     let (client, answer) = pending.await.unwrap();
     assert_eq!(answer.unwrap().text(), "done");
     assert!(eventually(|| closed(&client)).await);
+}
+
+#[tokio::test]
+async fn a_replaced_engine_s_sessions_count_towards_the_limit() {
+    let (service, entered, release) = held_origin();
+    let server = start_service(&["http/1.1"], service).await;
+    let rig = rig_for(&server, None);
+    let limited = |rewrite| {
+        let mut section = section(rewrite);
+        section["limits"] = json!({"max-sessions": 1});
+        section
+    };
+    rig.config(limited("a")).await;
+    let mut client = rig.client().await;
+    let pending = tokio::spawn(async move { client.get("/slow").await });
+    entered.notified().await;
+
+    rig.config(limited("b")).await;
+    let core = rig.mitm.engine().unwrap().core.clone();
+    assert!(core.enter_session("second.test").is_err());
+    release.notify_one();
+    assert_eq!(pending.await.unwrap().text(), "done");
+    assert!(eventually(|| core.enter_session("second.test").is_ok()).await);
 }
 
 #[tokio::test]
@@ -2296,10 +2503,10 @@ async fn a_disabled_hostname_is_taken_out_of_the_list_as_written() {
         .await;
     assert!(errors.is_empty(), "{errors:?}");
     let engine = rig.mitm.engine().unwrap();
-    assert!(engine.match_tcp(&flow("a.test", 443)));
-    assert!(!engine.match_tcp(&flow("b.test", 443)));
+    assert!(engine.core.match_tcp(&flow("a.test", 443)));
+    assert!(!engine.core.match_tcp(&flow("b.test", 443)));
     assert!(
-        engine.match_tcp(&flow("x.c.test", 443)),
+        engine.core.match_tcp(&flow("x.c.test", 443)),
         "only an entry written the same is taken out"
     );
 }
@@ -2367,7 +2574,8 @@ fn leaf_signing_times_out_when_the_blocking_pool_is_full() {
         );
         let outcome = offer.await.unwrap();
         assert!(matches!(outcome, Offer::Taken));
-        assert_eq!(rig.dialer.marks(), vec![Some(ConnMark::Plain)]);
+        let unsigned = Decryption::Failed(Undecrypted::Unsigned);
+        assert_eq!(rig.dialer.marks(), vec![Some(Some(unsigned))]);
 
         drop(release_tx);
         blocker.await.unwrap();
@@ -2545,7 +2753,7 @@ impl tokio::io::AsyncWrite for Watched {
 impl concord_common::Stream for Watched {}
 
 /// An offer of `flow`, with the bytes read when its engine last waited for more.
-fn offer_watched(
+pub(crate) fn offer_watched(
     rig: &Rig,
     flow: concord_common::intercept::InterceptFlow,
 ) -> (
@@ -2569,7 +2777,10 @@ fn offer_watched(
 }
 
 /// Returns once the engine has read `read` bytes and waits for more.
-async fn waiting_after(waits: &mut tokio::sync::watch::Receiver<Option<usize>>, read: usize) {
+pub(crate) async fn waiting_after(
+    waits: &mut tokio::sync::watch::Receiver<Option<usize>>,
+    read: usize,
+) {
     tokio::time::timeout(
         Duration::from_secs(10),
         waits.wait_for(|w| *w == Some(read)),
@@ -2922,9 +3133,13 @@ fn unpinned() -> serde_json::Value {
     json!({"enable": true, "hostname": ["example.test"], "skip-server-cert-verify": true})
 }
 
-fn first_mark(rig: &Rig) -> Option<concord_common::intercept::ConnMark> {
+fn first_mark(rig: &Rig) -> Option<Option<Decryption>> {
     let held = lock(&rig.dialer.held).first().cloned().unwrap();
     *lock(&held.mark)
+}
+
+fn untrusted() -> Option<Option<Decryption>> {
+    Some(Some(Decryption::Failed(Undecrypted::Untrusted)))
 }
 
 async fn assert_never_decrypted(
@@ -2937,11 +3152,7 @@ async fn assert_never_decrypted(
     let _ = near.write_all(finished).await;
     assert_given_up(rig, offer).await;
     // A replaced engine also ends what it admitted, so the mark tells the two apart.
-    assert_eq!(
-        first_mark(rig),
-        Some(concord_common::intercept::ConnMark::Plain),
-        "decrypted without trust"
-    );
+    assert_eq!(first_mark(rig), untrusted(), "decrypted without trust");
     let mut client = Client::tls(rig, "example.test", 443, &["http/1.1"])
         .await
         .expect("a connection that starts after the restore is decrypted");
@@ -2952,7 +3163,7 @@ async fn assert_never_decrypted(
 async fn assert_decrypted(rig: &Rig, near: &mut tokio::io::DuplexStream, finished: &[u8]) {
     near.write_all(finished).await.unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
-        while first_mark(rig) != Some(concord_common::intercept::ConnMark::Decrypted) {
+        while first_mark(rig) != Some(Some(Decryption::Decrypted)) {
             tokio::task::yield_now().await;
         }
     })
@@ -3019,7 +3230,7 @@ async fn removing_a_host_and_withdrawing_trust_refuses_its_pending_pinned_handsh
     assert_given_up(&rig, &mut offer).await;
     assert_eq!(
         first_mark(&rig),
-        Some(concord_common::intercept::ConnMark::Plain),
+        untrusted(),
         "the old handshake entered decryption after trust was withdrawn"
     );
 }
@@ -3067,47 +3278,6 @@ async fn a_decrypted_connection_outlives_a_withdrawn_pin() {
     client.get("/api").await;
     rig.mitm.set_trusted_ca(Some(String::new()));
     assert_eq!(client.get("/api").await.status, 200);
-}
-
-#[tokio::test]
-async fn a_full_memory_budget_relays_a_hello_untouched() {
-    let (_server, rig) = decrypting_rig().await;
-    let bodies = rig.mitm.engine().unwrap().core.shared.bodies.clone();
-    let _taken = leave_free(&bodies, 0).await;
-    let wire = hello("example.test", &["http/1.1"]);
-    let (mut near, offer) = offer_on(rig.mitm.interceptor(), flow("example.test", 443));
-    near.write_all(&wire).await.unwrap();
-    let outcome = tokio::time::timeout(Duration::from_secs(10), offer)
-        .await
-        .expect("a hello over the budget was taken")
-        .unwrap();
-    let Offer::Declined { mut stream, head } = outcome else {
-        panic!("a hello over the budget was taken");
-    };
-    let mut relayed = head.to_vec();
-    near.shutdown().await.unwrap();
-    stream.read_to_end(&mut relayed).await.unwrap();
-    assert_eq!(relayed, wire, "relayed as it came");
-}
-
-#[tokio::test]
-async fn a_hello_left_to_the_tunnel_keeps_its_budget_until_dropped() {
-    let (_server, rig, _fingerprint) = pinned_rig().await;
-    let pool = rig.mitm.engine().unwrap().core.shared.bodies.clone();
-    let (mut near, offer) = offer_on(rig.mitm.interceptor(), flow("example.test", 443));
-    near.write_all(&hello("example.test", &["spdy/1"]))
-        .await
-        .unwrap();
-    let outcome = tokio::time::timeout(Duration::from_secs(10), offer)
-        .await
-        .unwrap()
-        .unwrap();
-    let Offer::Declined { head, .. } = outcome else {
-        panic!("a protocol not served here was taken");
-    };
-    assert!(pool.used() >= head.len() && !head.is_empty());
-    drop(head);
-    assert_eq!(pool.used(), 0);
 }
 
 #[tokio::test]

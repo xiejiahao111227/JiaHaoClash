@@ -20,6 +20,7 @@ fn read(text: &str, values: &[(&str, &str)]) -> ModuleDef {
     let environment = Environment {
         system: String::new(),
         language: String::new(),
+        system_version: String::new(),
     };
     read_module(
         text,
@@ -27,8 +28,10 @@ fn read(text: &str, values: &[(&str, &str)]) -> ModuleDef {
             arguments: &values,
             attachments: &attachments,
             environment: &environment,
+            limit: super::ModuleLimit::default(),
         },
     )
+    .unwrap()
 }
 
 fn ignored(def: &ModuleDef) -> Vec<(u32, IgnoreReason)> {
@@ -379,6 +382,56 @@ fn a_stash_override_reads_with_its_arguments() {
 }
 
 #[test]
+fn a_stash_nameserver_policy_with_a_bad_entry_changes_nothing() {
+    let def = read(
+        "dns:\n  nameserver-policy:\n    a.example: 192.0.2.1\n    b.example: []\n",
+        &[],
+    );
+    assert_eq!(ignored(&def), [(2, IgnoreReason::Unreadable)]);
+    assert!(def.network.is_empty());
+    assert_eq!(def.network.nameserver_policy, []);
+}
+
+#[test]
+fn a_stash_override_with_a_bracketed_line_is_not_read_as_surge() {
+    let def = read("http:\n  mitm:\n    [a.test]\n", &[]);
+    assert_eq!(def.format, ModuleFormat::Stash);
+    assert_eq!(def.lists.hostname.len(), 1);
+}
+
+#[test]
+fn a_stash_line_that_would_break_the_exchange_is_left_out() {
+    let kept = |header: &str, status: &str, size: &str| {
+        let def = read(
+            &format!(
+                "http:\n  header-rewrite:\n    - ^https://a request-replace {header} 1\n  \
+                 mock:\n    - match: ^https://a\n      status-code: {status}\n      text: x\n  \
+                 script:\n    - match: ^https://a\n      name: s\n      type: request\n      \
+                 max-size: {size}\nscript-providers:\n  s:\n    url: https://a.test/s.js\n"
+            ),
+            &[],
+        );
+        let lists = &def.lists;
+        [
+            lists
+                .header_rewrite
+                .iter()
+                .filter(|line| line.def.is_ok())
+                .count(),
+            lists
+                .map_local
+                .iter()
+                .filter(|line| line.def.is_ok())
+                .count(),
+            lists.script.iter().filter(|line| line.def.is_ok()).count(),
+        ]
+    };
+    assert_eq!(kept("X-A", "201", "100"), [1, 1, 1]);
+    assert_eq!(kept("Content-Length", "100", "big"), [0, 0, 0]);
+    assert_eq!(kept("Transfer-Encoding", "201", "100"), [0, 1, 1]);
+}
+
+#[test]
 fn a_profile_like_yaml_without_override_keys_reads_as_surge() {
     assert_eq!(read("name: x\n", &[]).format, ModuleFormat::Surge);
 }
@@ -453,4 +506,16 @@ fn a_stash_rule_provider_keeps_mihomo_s_behavior_and_format() {
         .unwrap();
     assert_eq!(own[0].rule, "10.0.0.0/8");
     assert_eq!(def.rules.len(), 4);
+}
+
+#[test]
+fn a_stash_base64_mock_keeps_the_data_as_written() {
+    let def = read(
+        "http:\n  mock:\n    - match: ^https?://a\\.test/\n      base64: 'e30='\n",
+        &[],
+    );
+    assert_eq!(ignored(&def), []);
+    let mock = def.lists.map_local[0].def.as_ref().unwrap();
+    assert_eq!(mock.body, MapLocalBody::Base64(b"{}".to_vec()));
+    assert_eq!(mock.data, "e30=");
 }

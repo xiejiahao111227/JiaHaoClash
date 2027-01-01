@@ -1,7 +1,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::{ChangeOrigin, LogLevel, Network, RouteStamp, StateChangeKind, WatchOptions};
+use super::{ChangeOrigin, LogLevel, Network, StateChangeKind, WatchOptions};
 
 dto! {
     #[derive(Default)]
@@ -80,6 +80,9 @@ dto! {
         /// only opens and closes, each close still with its final totals.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub counters: Option<bool>,
+        /// List only this many in the snapshot, the newest. Absent lists every one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub limit: Option<u32>,
         #[serde(flatten)]
         pub watch: WatchOptions,
     }
@@ -135,8 +138,8 @@ dto! {
         pub special_proxy: Option<String>,
         #[serde(default)]
         pub mitm: bool,
-        #[serde(default)]
-        pub mitm_refused: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub decryption: Option<ConnectionDecryption>,
         /// The exit first.
         pub chains: Vec<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -198,6 +201,13 @@ dto! {
         pub decrypted: Option<u32>,
     }
 
+    pub struct ConnectionDecryption {
+        pub outcome: DecryptionOutcome,
+        /// One of the codes in `docs/usage.md`; more may be added.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub reason: Option<String>,
+    }
+
     pub struct ConnectionFailure {
         pub kind: ConnectionFailureKind,
         /// The error as the core logs it.
@@ -206,6 +216,10 @@ dto! {
 
     pub struct ConnectionSnapshot {
         pub connections: Vec<ConnectionInfo>,
+        /// How many older open connections the `limit` left out. The deltas never have them in
+        /// `opened`, only in `counters` and `closed`, by an id the client was not given.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub more: Option<u32>,
     }
 
     pub struct ConnectionCounter {
@@ -223,6 +237,8 @@ dto! {
         /// The error's text for `timeout`, `reset` and `error`, for display only.
         #[serde(default, skip_serializing_if = "String::is_empty")]
         pub message: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        pub no_request: bool,
     }
 
     /// An `opened` entry that a client already has is a repeat and replaces it.
@@ -298,6 +314,9 @@ dto! {
         pub rcode: String,
         #[serde(default, skip_serializing_if = "String::is_empty")]
         pub error: String,
+        /// Whether `error` is that no answer came in time.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        pub timed_out: bool,
         pub delay: i64,
         pub time: i64,
     }
@@ -338,12 +357,16 @@ dto! {
     pub struct DnsRecord {
         pub name: String,
         pub rtype: u16,
+        /// `rtype` as `dns.watch` names it, such as `AAAA`; `TYPE<n>` where it has no name.
+        pub type_name: String,
         pub ttl: u32,
         pub data: String,
     }
 
     pub struct DnsQueryResult {
         pub rcode: u16,
+        /// `rcode` as `dns.watch` names it, such as `NXDOMAIN`; `RCODE<n>` where it has no name.
+        pub rcode_name: String,
         pub questions: Vec<DnsQuestion>,
         pub truncated: bool,
         pub recursion_desired: bool,
@@ -383,6 +406,15 @@ dto! {
         pub message: String,
     }
 
+    #[derive(Default)]
+    pub struct EngineStartParams {
+        /// The `127.x.y.z:port`, port 0 excluded, an Android host gave the system as its VPN's
+        /// HTTP proxy, which the engine listens on until it stops. Only apps the platform names
+        /// an owner for are served there, without a login; rules see them on the mixed port.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub system_proxy: Option<String>,
+    }
+
     pub struct TunStartParams {
         pub source: TunSource,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -391,6 +423,10 @@ dto! {
         pub address: Vec<String>,
         #[serde(default)]
         pub dns: Vec<String>,
+        /// An inherited device takes IPv6 only for it to be refused at once, so that no app goes
+        /// around the device over it. The core's own IPv6 connections are not affected.
+        #[serde(default)]
+        pub refuse_ipv6: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub congestion_controller: Option<String>,
     }
@@ -402,6 +438,15 @@ dto! {
         /// The default network changed: connections over the old one are closed.
         #[serde(default)]
         pub interface_changed: bool,
+        /// The name of the default network's interface, empty when there is none. Only an Android or
+        /// HarmonyOS host gives it. The joined networks take its presence for a change of link, also
+        /// without `interfaceChanged`; the name itself is not read.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub default_interface: Option<String>,
+        /// The IPv4 address of the default network's router, empty when there is none. Only an
+        /// Android or HarmonyOS host gives it: a Tailscale node asks that router to map its port.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub gateway: Option<String>,
     }
 }
 
@@ -418,6 +463,14 @@ pub enum ConnectionFailureKind {
     Dns,
     Handshake,
     Other,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DecryptionOutcome {
+    Decrypted,
+    Relayed,
+    Failed,
 }
 
 /// Why a connection ended. `local`, `remote`: that side finished first. `finished`: both
@@ -562,17 +615,3 @@ pub enum CoreEvent {
         change: StateChangeKind,
     },
 }
-
-/// One entry of `delay.run`: a result for each proxy, then `done`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(tag = "type", rename_all = "camelCase")]
-pub enum DelayRunEvent {
-    Result {
-        name: String,
-        url: String,
-        value: i32,
-    },
-    Done,
-}
-
-pub type RouteSnapshot = RouteStamp;

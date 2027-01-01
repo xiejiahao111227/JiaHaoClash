@@ -8,14 +8,12 @@ use std::sync::{Arc, Weak};
 use std::task::{Context, Poll};
 
 use concord_common::mesh::InboundPorts;
-use concord_common::packet::SendFuture;
-use concord_common::waiters::{Ticket, send_future};
+use concord_common::waiters::Ticket;
 use concord_common::{
     Address, FlowHandler, FlowMeta, InboundInfo, InboundKind, Network, UdpAssoc, UdpFlow,
     UdpPayload, UdpReply,
 };
-use concord_netstack::wire::{BuildError, L4Checksum, build_udp};
-use concord_netstack::{Accepted, Admit, Egress as _, NetStream};
+use concord_netstack::{Accepted, Admit, NetStream};
 use tokio_util::sync::CancellationToken;
 
 use super::{Inner, Stack};
@@ -231,21 +229,12 @@ impl Stack {
             inner.send_wakers.register(ticket, cx.waker());
             return Poll::Pending;
         }
-        let mut result = Ok(());
-        inner.tx.out().send(
-            &mut |buf| match build_udp(buf, src, dst, data, L4Checksum::Full) {
-                Ok(len) => Some(len),
-                Err(BuildError::TooLarge | BuildError::Family) => {
-                    result = Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "datagram larger than the tunnel MTU",
-                    ));
-                    None
-                }
-            },
-        );
+        let result = inner.tx.send_udp(src, dst, data);
+        let queued = !inner.tx.queue.is_empty();
         drop(guard);
-        self.poke();
+        if queued {
+            self.poke();
+        }
         Poll::Ready(result)
     }
 }
@@ -307,32 +296,18 @@ struct Reply {
     peer: SocketAddr,
 }
 
-impl Reply {
-    fn poll_with(
+impl UdpReply for Reply {
+    fn poll_write_back(
         &self,
         cx: &mut Context<'_>,
         ticket: Option<&mut Ticket>,
         payload: &[u8],
+        _from: &Address,
     ) -> Poll<io::Result<()>> {
         let Some(stack) = self.stack.upgrade() else {
             return Poll::Ready(Err(io::Error::from(io::ErrorKind::NotConnected)));
         };
         stack.poll_send_udp(cx, ticket, payload, |_| Ok(self.node), self.peer)
-    }
-}
-
-impl UdpReply for Reply {
-    fn poll_write_back(
-        &self,
-        cx: &mut Context<'_>,
-        payload: &[u8],
-        _from: &Address,
-    ) -> Poll<io::Result<()>> {
-        self.poll_with(cx, None, payload)
-    }
-
-    fn write_back<'a>(&'a self, payload: &'a [u8], _from: &'a Address) -> SendFuture<'a> {
-        send_future(move |cx, ticket| self.poll_with(cx, ticket, payload))
     }
 }
 

@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use concord_common::serve::{InboundCx, Peer, ServeFuture};
-use concord_common::{Address, InboundKind, PacketBuf};
+use concord_common::{Address, InboundKind};
 use concord_config::listener::TuicServer;
 use concord_quic::{CONN_WINDOW, ObfsSpec, SERVER_STREAMS, STREAM_WINDOW, Sessions, Transport};
 use quinn::{AsyncUdpSocket, Incoming, VarInt};
@@ -20,17 +20,17 @@ use super::mux::Mux;
 use super::packets::{IdleSession, UdpSender};
 use super::quic::{self, BoundSocket, QuicServer};
 use super::{ServerError, TlsSetup, bounded, flows, packets};
+use crate::quic::controller;
 use crate::tuic::udp::{Relay, Sender, UdpMode};
 use crate::tuic::wire::{
-    self, CMD_AUTH, CMD_CONNECT, CMD_DISSOCIATE, CMD_PACKET, CMD_RESPONSE, Command, Credential,
+    self, CMD_AUTH, CMD_CONNECT, CMD_DISSOCIATE, CMD_PACKET, CMD_RESPONSE, Credential,
     Incoming as Relayed, V4_OVERHEAD, V5_OVERHEAD, Version,
 };
-use crate::tuic::{MAX_FRAG_V5, controller};
+use crate::tuic::{MAX_FRAG_V5, MAX_FRAME};
 
 const MAX_IDLE: Duration = Duration::from_millis(15_000);
 const AUTH_TIMEOUT: Duration = Duration::from_millis(1_000);
 const UDP_PACKET: usize = 1500;
-const MAX_FRAME: usize = 1400;
 const AUTH_FAILED: u32 = 0xffff_fff1;
 const AUTH_TIMED_OUT: u32 = 0xffff_fff2;
 const SUCCEEDED: u8 = 0;
@@ -92,7 +92,11 @@ impl Tuic {
                 datagram_frame: frame_u64,
                 streams: Some(SERVER_STREAMS),
                 mtu_discovery: true,
-                congestion: controller(&server.congestion, &server.bbr_profile, server.cwnd),
+                congestion: Some(controller(
+                    server.congestion,
+                    server.bbr_profile,
+                    server.cwnd,
+                )),
                 limit: None,
             }
             .build(),
@@ -415,7 +419,7 @@ impl Conn {
             return;
         };
         while let Ok(datagram) = self.conn.read_datagram().await {
-            if let Ok(Command::Packet(packet)) = wire::parse_command(version, &datagram) {
+            if let Ok(Some(packet)) = wire::parse_datagram(version, &datagram) {
                 self.relay(version, packet, UdpMode::Datagram, user.clone());
             }
         }
@@ -464,19 +468,19 @@ fn tuic_session(
     inbox: concord_quic::Inbox,
 ) -> IdleSession<Sender> {
     IdleSession::new(inbox, |timer| {
-        Sender::with_on_sent(assoc, relay, conn, tasks, move || timer.touch())
+        Sender::server(assoc, relay, conn, tasks, move || timer.touch())
     })
 }
 
 impl UdpSender for Sender {
-    fn poll_send_with(
+    fn poll_send(
         &self,
         cx: &mut std::task::Context<'_>,
         ticket: Option<&mut concord_common::waiters::Ticket>,
-        pkt: &mut PacketBuf,
+        payload: &[u8],
         dst: &Address,
     ) -> std::task::Poll<io::Result<()>> {
-        Sender::poll_send_with(self, cx, ticket, pkt.as_slice(), dst)
+        Sender::poll_send_with(self, cx, ticket, payload, dst)
     }
 
     fn close(&self) {
@@ -489,7 +493,8 @@ mod tests {
     use std::sync::Mutex;
 
     use bytes::Bytes;
-    use concord_common::{PacketSession, PacketSessionExt, Tasks};
+    use concord_common::{PacketBuf, PacketSession, PacketSessionExt, Tasks};
+    use concord_config::congestion::{BbrProfile, Congestion};
     use concord_config::listener::TuicServer;
     use indexmap::IndexMap;
     use tokio_util::sync::CancellationToken;
@@ -497,8 +502,8 @@ mod tests {
 
     use super::super::packets::UDP_IDLE;
     use super::super::quic_testing::{
-        Flows, Running, client_endpoint, close_and_drain, close_code, inbound_cx, tls_setup,
-        unnamed_tls,
+        Flows, Running, client_endpoint, client_lets_go_when_idle, close_and_drain, close_code,
+        inbound_cx, tls_setup, unnamed_tls,
     };
     use super::*;
     use crate::util::lock;
@@ -511,9 +516,9 @@ mod tests {
             users: IndexMap::from([(UUID.to_owned(), "pw".to_owned())]),
             tls: unnamed_tls(),
             alpn: Vec::new(),
-            congestion: String::new(),
+            congestion: Congestion::default(),
             cwnd: 0,
-            bbr_profile: String::new(),
+            bbr_profile: BbrProfile::default(),
             max_idle_ms: 0,
             auth_timeout_ms: 300,
             max_udp_relay_packet: 0,
@@ -523,6 +528,16 @@ mod tests {
 
     fn running() -> Running {
         Running::start(quic::endpoint(Tuic::new(&config(), tls_setup()).unwrap()))
+    }
+
+    #[tokio::test]
+    async fn a_node_not_kept_idle_closes_its_connection_after_the_last_stream() {
+        let node = serde_json::json!({
+            "name": "tuic", "type": "tuic", "server": "127.0.0.1", "uuid": UUID,
+            "password": "pw", "sni": "localhost", "alpn": ["h3"], "skip-cert-verify": true,
+        });
+        let service = quic::endpoint(Tuic::new(&config(), tls_setup()).unwrap());
+        client_lets_go_when_idle(service, node).await;
     }
 
     async fn send_uni(conn: &quinn::Connection, command: &[u8]) {
@@ -968,6 +983,89 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), tracker.wait())
             .await
             .expect("uni-stream writer task was not stopped");
+    }
+
+    #[tokio::test]
+    async fn a_closed_association_ends_its_writer_while_the_peer_grants_no_stream() {
+        let (conn, _peer, _client_ep, _server_ep) = crate::tuic::udp::test_quic_pair(|t| {
+            t.max_concurrent_uni_streams(VarInt::from_u32(0));
+        })
+        .await;
+        let sessions = Sessions::<Address>::default();
+        let (_, inbox) = sessions.register(|_| Some(15)).unwrap();
+        let tracker = TaskTracker::new();
+        let tasks = Tasks::current(tracker.clone(), CancellationToken::new());
+        let relay = Relay {
+            version: Version::V5,
+            mode: UdpMode::UniStream,
+            max_packet: 1200,
+        };
+        let session = Arc::new(tuic_session(15, relay, &conn, &tasks, inbox));
+        tracker.close();
+        let replies = tokio::spawn({
+            let session = session.clone();
+            async move {
+                let dst = Address::new("1.1.1.1", 53);
+                let mut taken = 0;
+                while session
+                    .send(&mut PacketBuf::from_slice(b"reply"), &dst)
+                    .await
+                    .is_ok()
+                {
+                    taken += 1;
+                }
+                taken
+            }
+        });
+        for _ in 0..500 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!replies.is_finished());
+        session.close();
+        let limit = Duration::from_secs(5);
+        let taken = tokio::time::timeout(limit, replies)
+            .await
+            .expect("the close left a reply parked")
+            .unwrap();
+        assert!(taken > 1);
+        tokio::time::timeout(limit, tracker.wait())
+            .await
+            .expect("the writer outlived its association");
+        assert!(conn.close_reason().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_closed_association_drops_its_queued_datagram_replies() {
+        let (conn, peer, _client_ep, _server_ep) = crate::tuic::udp::test_quic_pair(|_| {}).await;
+        let sessions = Sessions::<Address>::default();
+        let (_, inbox) = sessions.register(|_| Some(16)).unwrap();
+        let tracker = TaskTracker::new();
+        let tasks = Tasks::current(tracker.clone(), CancellationToken::new());
+        let relay = Relay {
+            version: Version::V5,
+            mode: UdpMode::Datagram,
+            max_packet: 1200,
+        };
+        let session = tuic_session(16, relay, &conn, &tasks, inbox);
+        tracker.close();
+        let dst = Address::new("1.1.1.1", 53);
+        for _ in 0..8 {
+            session
+                .send(&mut PacketBuf::from_slice(b"reply"), &dst)
+                .await
+                .unwrap();
+        }
+        session.close();
+        tokio::time::timeout(Duration::from_secs(5), tracker.wait())
+            .await
+            .expect("the writer outlived its association");
+        // Written after the replies were queued, so it arrives behind any that got out.
+        conn.send_datagram(Bytes::from_static(b"end")).unwrap();
+        let first = tokio::time::timeout(Duration::from_secs(5), peer.read_datagram())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(first, b"end".as_slice());
     }
 
     #[tokio::test]

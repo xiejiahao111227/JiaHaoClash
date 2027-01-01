@@ -1,8 +1,8 @@
 use std::io;
+use std::ops::RangeInclusive;
 use std::sync::atomic::{AtomicU8, Ordering};
 
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD;
+use concord_common::basic;
 use concord_common::{Address, CoreError};
 use http::header::{HeaderName, HeaderValue};
 use http::{HeaderMap, Method, Request, StatusCode};
@@ -11,6 +11,9 @@ use rand::RngExt;
 
 use super::padding::PaddingType;
 use crate::ctx::BuildError;
+
+#[cfg(feature = "server")]
+pub(crate) mod server;
 
 const PADDING: &str = "padding";
 const PADDING_TYPE_REQUEST: &str = "padding-type-request";
@@ -28,19 +31,22 @@ const PADDING_UNIQUE: usize = 16;
 /// naiveproxy's `padding` request value: up to 16 characters picked by 4 random bits each,
 /// the rest the 17th character.
 pub(super) fn padding_value() -> String {
+    padding_of(NON_INDEX, PADDING_MIN..=PADDING_MAX)
+}
+
+fn padding_of(characters: &[u8; 17], lengths: RangeInclusive<usize>) -> String {
+    let [unique @ .., fill] = characters;
     let mut rng = rand::rng();
-    let len = rng.random_range(PADDING_MIN..=PADDING_MAX);
+    let len = rng.random_range(lengths);
     let mut bits: u64 = rng.random();
     (0..len)
         .map(|i| {
-            let index = if i < PADDING_UNIQUE {
-                let index = (bits & 0b1111) as usize;
-                bits >>= 4;
-                index
-            } else {
-                NON_INDEX.len() - 1
-            };
-            char::from(NON_INDEX.get(index).copied().unwrap_or(b'X'))
+            if i >= PADDING_UNIQUE {
+                return char::from(*fill);
+            }
+            let index = (bits & 0b1111) as usize;
+            bits >>= 4;
+            char::from(unique.get(index).copied().unwrap_or(*fill))
         })
         .collect()
 }
@@ -60,10 +66,7 @@ impl Template {
         headers: &IndexMap<String, String>,
     ) -> Result<Template, BuildError> {
         let authorization = (!username.is_empty())
-            .then(|| {
-                let token = STANDARD.encode(format!("{username}:{password}"));
-                HeaderValue::try_from(format!("Basic {token}"))
-            })
+            .then(|| HeaderValue::try_from(basic::encode(format!("{username}:{password}"))))
             .transpose()
             .map_err(|err| BuildError::invalid(format!("invalid naive credentials: {err}")))?;
         let extra = headers

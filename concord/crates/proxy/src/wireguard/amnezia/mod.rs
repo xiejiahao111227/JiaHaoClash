@@ -112,8 +112,9 @@ fn default_headers() -> [Span; 4] {
     [Span::one(1), Span::one(2), Span::one(3), Span::one(4)]
 }
 
+/// mihomo hands these options to the device as it first connects.
 fn invalid(message: impl Into<String>) -> BuildError {
-    BuildError::invalid(format!("amnezia-wg-option: {}", message.into()))
+    BuildError::unavailable(format!("amnezia-wg-option: {}", message.into()))
 }
 
 impl Settings {
@@ -273,7 +274,11 @@ impl Settings {
         if !opts.header_protection_key.is_empty() {
             let raw = STANDARD
                 .decode(opts.header_protection_key.trim())
-                .map_err(|err| invalid(format!("decode header protection key: {err}")))?;
+                .map_err(|err| {
+                    BuildError::invalid(format!(
+                        "amnezia-wg-option: decode header-protection-key: {err}"
+                    ))
+                })?;
             let key = <[u8; 32]>::try_from(raw.as_slice())
                 .map_err(|_| invalid("header-protection-key should be 32 bytes"))?;
             if self.pad.iter().any(|pad| *pad < NONCE) {
@@ -348,9 +353,15 @@ impl Amnezia {
         }
     }
 
-    pub(super) fn set_endpoint(&self, peer: usize, endpoint: SocketAddr) {
+    /// The bytes put before each data message.
+    pub(super) fn transport_pad(&self) -> usize {
+        self.settings.pad.get(TRANSPORT).copied().unwrap_or(0)
+    }
+
+    /// Adds an address of `peer`. The ones before it stay, so that what the device still sends to
+    /// them is framed for the same peer.
+    pub(super) fn add_endpoint(&self, peer: usize, endpoint: SocketAddr) {
         let mut map = (**self.endpoints.load()).clone();
-        map.retain(|_, held| *held != peer);
         map.insert(endpoint, peer);
         self.endpoints.store(Arc::new(map));
     }

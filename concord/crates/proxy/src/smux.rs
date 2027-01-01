@@ -1,15 +1,17 @@
+use std::any::Any;
 use std::io;
 use std::sync::Arc;
-use std::time::Duration;
 
 use async_trait::async_trait;
-use concord_common::dial::MUX_DIALS;
+use concord_common::dial::{MUX_DIALS, enter_dial};
+use concord_common::idle::hold_all;
 use concord_common::{
-    Address, BoxStream, CoreError, DialCx, Network, Outbound, OutboundInfo, PacketSession, Tasks,
+    Address, BoxStream, DialCx, IdleConnections, Network, Outbound, OutboundInfo, PacketSession,
+    Tasks, UdpIp,
 };
 use concord_config::proxy::SmuxOpts;
 use concord_transport::{
-    Brutal, DialScope, MuxDialFn, MuxProtocol, SingMuxClient, SingMuxOptions, current_dial_scope,
+    DialScope, MuxDialFn, MuxProtocol, SingMuxClient, SingMuxOptions, current_dial_scope,
 };
 
 use crate::addr_codec::SOCKS;
@@ -18,8 +20,6 @@ use crate::dgram::StreamSession;
 use crate::lazy::Kick;
 use crate::uot::AddrFrames;
 use crate::util::parse_bps;
-
-const TCP_TIMEOUT: Duration = Duration::from_secs(5);
 
 struct Muxed {
     info: OutboundInfo,
@@ -64,6 +64,14 @@ impl Outbound for Muxed {
         )))
     }
 
+    async fn resolve_udp(&self, cx: &DialCx<'_>, host: &str) -> Option<io::Result<UdpIp>> {
+        self.inner.resolve_udp(cx, host).await
+    }
+
+    async fn exchange_dns(&self, cx: &DialCx<'_>, query: &[u8]) -> Option<io::Result<Vec<u8>>> {
+        self.inner.exchange_dns(cx, query).await
+    }
+
     fn multi_destination_udp(&self) -> bool {
         !self.only_tcp || self.inner.multi_destination_udp()
     }
@@ -77,8 +85,28 @@ impl Outbound for Muxed {
         self.client.reset();
     }
 
+    fn idle(&self) -> Option<&dyn IdleConnections> {
+        Some(self)
+    }
+
     fn link_changed(&self) {
         self.inner.link_changed();
+    }
+}
+
+impl Muxed {
+    fn pools(&self) -> impl Iterator<Item = &dyn IdleConnections> {
+        [self.client.idle()].into_iter().chain(self.inner.idle())
+    }
+}
+
+impl IdleConnections for Muxed {
+    fn keep(&self, keep: bool) {
+        self.pools().for_each(|pool| pool.keep(keep));
+    }
+
+    fn hold(&self) -> Option<Arc<dyn Any + Send + Sync>> {
+        hold_all(self.pools())
     }
 }
 
@@ -86,13 +114,7 @@ fn dial_through(inner: Arc<dyn Outbound>) -> MuxDialFn {
     Arc::new(move |target: Address| {
         let inner = inner.clone();
         Box::pin(async move {
-            let node = &inner.info().name;
-            let mut dialing = MUX_DIALS.try_with(Clone::clone).unwrap_or_default();
-            // By instance: two nodes of different providers may share a name.
-            if dialing.iter().any(|seen| Arc::ptr_eq(seen, node)) {
-                return Err(CoreError::DialerLoop(node.to_string()).into());
-            }
-            dialing.push(node.clone());
+            let dialing = enter_dial(&MUX_DIALS, &inner.info().name)?;
             let scope = current_dial_scope().unwrap_or_default();
             let cx = scope.cx()?;
             MUX_DIALS.scope(dialing, inner.connect(&cx, &target)).await
@@ -110,10 +132,7 @@ pub(crate) fn wrap(
         .brutal
         .as_ref()
         .filter(|brutal| brutal.enabled)
-        .map(|brutal| Brutal {
-            send_bps: parse_bps(&brutal.up),
-            receive_bps: parse_bps(&brutal.down),
-        });
+        .map(|brutal| parse_bps(&brutal.down));
     let protocol =
         MuxProtocol::parse(&opts.protocol).map_err(|err| BuildError::invalid(err.to_string()))?;
     let client = SingMuxClient::with_windows(
@@ -123,7 +142,6 @@ pub(crate) fn wrap(
             min_streams: opts.min_streams as usize,
             max_streams: opts.max_streams as usize,
             padding: opts.padding,
-            tcp_timeout: TCP_TIMEOUT,
             brutal,
         },
         dial_through(inner.clone()),
@@ -146,7 +164,7 @@ mod tests {
     use std::sync::OnceLock;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use concord_common::{Initiator, OutboundKind};
+    use concord_common::{CoreError, Initiator, OutboundKind};
 
     use super::*;
     use crate::reject::Reject;
@@ -174,9 +192,33 @@ mod tests {
             self.closed.associate(cx, hint).await
         }
 
+        async fn resolve_udp(&self, _: &DialCx<'_>, host: &str) -> Option<io::Result<UdpIp>> {
+            Some(Err(io::Error::other(host.to_owned())))
+        }
+
+        async fn exchange_dns(&self, _: &DialCx<'_>, query: &[u8]) -> Option<io::Result<Vec<u8>>> {
+            Some(Ok(query.to_vec()))
+        }
+
         fn link_changed(&self) {
             self.links.fetch_add(1, Ordering::SeqCst);
         }
+    }
+
+    #[tokio::test]
+    async fn what_a_node_resolves_itself_is_put_to_the_node_under_the_mux() {
+        let tracked = crate::testing::Tracked::new();
+        let inner = Arc::new(Heard {
+            closed: Reject::new("inner", OutboundKind::Reject),
+            links: AtomicUsize::new(0),
+        });
+        let muxed = wrap(inner, &SmuxOpts::default(), &tracked.tasks, None).unwrap();
+        let env = crate::testing::test_env();
+        let cx = DialCx::new(&env, Initiator::Direct, None);
+        let answer = muxed.resolve_udp(&cx, "inside.test").await;
+        assert_eq!(answer.unwrap().unwrap_err().to_string(), "inside.test");
+        let reply = muxed.exchange_dns(&cx, b"query").await;
+        assert_eq!(reply.unwrap().unwrap(), b"query");
     }
 
     #[tokio::test]
@@ -267,9 +309,13 @@ mod tests {
         }
     }
 
+    fn plain_info(name: &str) -> OutboundInfo {
+        crate::direct::info(name, OutboundKind::Direct)
+    }
+
     fn through(name: &str) -> Arc<Through> {
         Arc::new(Through {
-            info: crate::node::info(name, OutboundKind::Direct, "127.0.0.1", 443, false),
+            info: plain_info(name),
             next: OnceLock::new(),
         })
     }
@@ -328,7 +374,7 @@ mod tests {
         let dials = Arc::new(AtomicUsize::new(0));
         let streams_accepted = Arc::new(AtomicUsize::new(0));
         let inner = Arc::new(MeshInner {
-            info: crate::node::info("mesh-inner", OutboundKind::Direct, "127.0.0.1", 443, false),
+            info: plain_info("mesh-inner"),
             tasks: tracked.tasks.clone(),
             dials: dials.clone(),
             streams_accepted: streams_accepted.clone(),

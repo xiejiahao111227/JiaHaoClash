@@ -13,75 +13,18 @@ use arc_swap::{ArcSwap, Guard};
 use concord_common::cidr::IpCidrSet;
 use concord_common::sync::lock;
 use concord_common::{Address, FlowMeta, InboundInfo, InboundKind, Network, RouteState};
-use concord_config::provider::{RuleBehavior, RuleFormat};
 
-pub use convert::{CompileSetError, CompiledRuleSet, SetInfo, compile_rule_set, dump_mrs};
+pub use concord_config::provider::{RuleBehavior as Behavior, RuleFormat as Format};
+pub use convert::{CompileSetError, SetInfo, dump_mrs};
 pub use detect::inspect_rule_set;
 
 use crate::domain_set::{DomainSet, DomainSetBuilder};
 use crate::error::FormatError;
-use crate::eval::{Ev, EvResult};
-use crate::geo::{GeoFile, GeoStore};
+use crate::eval::{Ev, EvResult, Names};
+use crate::geo::{GeoError, GeoFile, GeoStore};
 use crate::mrs::{self, MrsBehavior, MrsPayload};
 use crate::prog::Prog;
-use crate::program::{CompileEnv, CompileError, Demands};
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Behavior {
-    Domain,
-    IpCidr,
-    Classical,
-}
-
-impl Behavior {
-    pub fn name(self) -> &'static str {
-        match self {
-            Behavior::Domain => "domain",
-            Behavior::IpCidr => "ipcidr",
-            Behavior::Classical => "classical",
-        }
-    }
-}
-
-impl From<RuleBehavior> for Behavior {
-    fn from(value: RuleBehavior) -> Self {
-        match value {
-            RuleBehavior::Domain => Behavior::Domain,
-            RuleBehavior::IpCidr => Behavior::IpCidr,
-            RuleBehavior::Classical => Behavior::Classical,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Format {
-    Yaml,
-    Text,
-    Mrs,
-    DomainSet,
-}
-
-impl Format {
-    pub fn name(self) -> &'static str {
-        match self {
-            Format::Yaml => "yaml",
-            Format::Text => "text",
-            Format::Mrs => "mrs",
-            Format::DomainSet => "domain-set",
-        }
-    }
-}
-
-impl From<RuleFormat> for Format {
-    fn from(value: RuleFormat) -> Self {
-        match value {
-            RuleFormat::Yaml => Format::Yaml,
-            RuleFormat::Text => Format::Text,
-            RuleFormat::Mrs => Format::Mrs,
-            RuleFormat::DomainSet => Format::DomainSet,
-        }
-    }
-}
+use crate::program::{CompileEnv, CompileError};
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum RuleSetError {
@@ -103,7 +46,8 @@ enum Body {
     Classical {
         prog: Prog,
         heap_bytes: usize,
-        demands: Demands,
+        http: bool,
+        looked_outside: bool,
     },
     /// Bare domains and bare IP ranges in one list; it counts as classical.
     Mixed {
@@ -139,17 +83,26 @@ pub struct ParsedRuleSet {
     pub geo_faults: Vec<GeoFault>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum GeoFault {
     Missing(GeoFile),
     Invalid(GeoFile),
 }
 
 impl GeoFault {
-    pub(crate) fn of(err: &CompileError) -> Option<GeoFault> {
-        err.missing_geo_file()
-            .map(GeoFault::Missing)
-            .or_else(|| err.invalid_geo_file().map(GeoFault::Invalid))
+    pub fn of(err: &CompileError) -> Option<GeoFault> {
+        match err {
+            CompileError::Geo { source, .. } => GeoFault::from_geo(source),
+            _ => None,
+        }
+    }
+
+    /// Set when fetching the file may mend the failure.
+    pub fn from_geo(err: &GeoError) -> Option<GeoFault> {
+        match err {
+            GeoError::Missing { file, .. } => Some(GeoFault::Missing(*file)),
+            err => err.invalid_file().map(GeoFault::Invalid),
+        }
     }
 }
 
@@ -174,7 +127,8 @@ impl RuleSet {
             Behavior::Classical => Body::Classical {
                 prog: Prog::default(),
                 heap_bytes: 0,
-                demands: Demands::default(),
+                http: false,
+                looked_outside: false,
             },
         };
         RuleSet {
@@ -212,6 +166,17 @@ impl RuleSet {
         }
     }
 
+    /// Its source alone decided it: no geo file or other rule set had a part.
+    pub fn is_self_contained(&self) -> bool {
+        !matches!(
+            self.body,
+            Body::Classical {
+                looked_outside: true,
+                ..
+            }
+        )
+    }
+
     pub fn ip_ranges(&self) -> Option<&IpCidrSet> {
         match &self.body {
             Body::Ip(set) => Some(set),
@@ -224,25 +189,8 @@ impl RuleSet {
         self.count
     }
 
-    pub(crate) fn demands(&self) -> Demands {
-        match &self.body {
-            Body::Domain(_) => Demands {
-                domain: true,
-                ..Demands::default()
-            },
-            Body::Ip(_) => Demands {
-                ip: true,
-                resolve_ip: true,
-                ..Demands::default()
-            },
-            Body::Classical { demands, .. } => *demands,
-            Body::Mixed { .. } => Demands {
-                domain: true,
-                ip: true,
-                resolve_ip: true,
-                ..Demands::default()
-            },
-        }
+    pub(crate) fn reads_http(&self) -> bool {
+        matches!(self.body, Body::Classical { http: true, .. })
     }
 
     pub fn from_entries(
@@ -285,7 +233,8 @@ impl RuleSet {
                 Body::Classical {
                     heap_bytes: built.prog.heap_bytes(),
                     prog: built.prog,
-                    demands: built.demands,
+                    http: built.http,
+                    looked_outside: built.looked_outside,
                 }
             }
         };
@@ -338,7 +287,7 @@ impl RuleSet {
         match &self.body {
             Body::Domain(set) => Ok(set.as_ref().is_some_and(|set| set.has(ev.host))),
             Body::Ip(set) => {
-                let ip = ev.dst_ip(true)?;
+                let ip = ev.ip(false, true)?;
                 Ok(ip.is_some_and(|ip| set.contains(ip)))
             }
             Body::Classical { prog, .. } => prog.any_match(ev),
@@ -346,7 +295,7 @@ impl RuleSet {
                 if domains.as_ref().is_some_and(|set| set.has(ev.host)) {
                     return Ok(true);
                 }
-                let ip = ev.dst_ip(true)?;
+                let ip = ev.ip(false, true)?;
                 Ok(ip.is_some_and(|ip| ips.contains(ip)))
             }
         }
@@ -386,11 +335,12 @@ impl RuleSet {
             ..RouteState::default()
         };
         static EMPTY_URLS: crate::runs::UrlSet = crate::runs::UrlSet::empty();
+        let names = Names::of(&state);
         let mut ev = Ev::new(
             &flow,
             &state,
+            &names,
             geo,
-            0,
             0,
             Default::default(),
             &EMPTY_URLS,
@@ -516,14 +466,6 @@ impl RuleSetStore {
             .filter(|set| seen.insert(Arc::as_ptr(set)))
             .try_fold(0u64, |sum, set| sum.checked_add(set.heap_bytes() as u64))?;
         Some((seen.len(), bytes))
-    }
-
-    pub fn names(&self) -> Vec<String> {
-        self.lock().keys().cloned().collect()
-    }
-
-    pub fn remove(&self, name: &str) -> Option<Arc<RuleSetHandle>> {
-        self.lock().remove(name)
     }
 }
 

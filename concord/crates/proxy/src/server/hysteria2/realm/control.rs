@@ -6,23 +6,17 @@ use std::sync::Arc;
 use bytes::Bytes;
 use concord_common::serve::InboundCx;
 use concord_common::{Address, BoxStream};
-use concord_platform::HomeDir;
-use concord_tls::{TlsConnector, TlsOptions, TrustStore};
-use http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HOST};
-use http::{Method, Request, StatusCode};
-use http_body_util::{BodyExt, Full, Limited};
+use http::header::ACCEPT;
+use http::{Method, StatusCode};
 use hyper::body::Incoming;
-use hyper::client::conn::http1;
-use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 use tokio::time::timeout;
 
 use super::{
-    CONNECT_RESP_TIMEOUT, CONTROL_TIMEOUT, DEFAULT_TTL_SECS, DEREGISTER_TIMEOUT, MAX_CONTROL_BODY,
-    RealmConfig,
+    CONNECT_RESP_TIMEOUT, CONTROL_TIMEOUT, DEFAULT_TTL_SECS, DEREGISTER_TIMEOUT, RealmConfig,
 };
-use crate::hysteria2::realm::control::{path_escape, status_error};
-use crate::server::{ServerError, inner};
+use crate::hysteria2::realm::control::{path_escape, read, send, status_error};
+use crate::server::inner;
 
 #[derive(Debug)]
 pub(super) enum ControlError {
@@ -94,38 +88,8 @@ impl ControlClient {
         bearer: &str,
         body: Bytes,
     ) -> io::Result<(StatusCode, Bytes)> {
-        let io = self.dial().await?;
-        let (mut sender, conn) = http1::handshake(TokioIo::new(io))
-            .await
-            .map_err(|err| io::Error::other(format!("realm http1 handshake: {err}")))?;
-        self.cx.tasks.spawn(async move {
-            let _ = conn.await;
-        });
-        let uri = format!("{}{path}", self.cfg.target.prefix);
-        let mut builder = Request::builder()
-            .method(method)
-            .uri(&uri)
-            .header(HOST, &self.cfg.target.authority);
-        if !bearer.is_empty() {
-            builder = builder.header(AUTHORIZATION, format!("Bearer {bearer}"));
-        }
-        if !body.is_empty() {
-            builder = builder.header(CONTENT_TYPE, "application/json");
-        }
-        let req = builder
-            .body(Full::new(body))
-            .map_err(|err| io::Error::other(format!("realm build request: {err}")))?;
-        let resp = sender
-            .send_request(req)
-            .await
-            .map_err(|err| io::Error::other(format!("realm send request: {err}")))?;
-        let status = resp.status();
-        let bytes = Limited::new(resp.into_body(), MAX_CONTROL_BODY)
-            .collect()
-            .await
-            .map_err(|err| io::Error::other(format!("realm read body: {err}")))?
-            .to_bytes();
-        Ok((status, bytes))
+        let request = self.cfg.target.request(method, path, bearer);
+        read(send(self.dial().await?, request, body, &self.cx.tasks).await?).await
     }
 
     pub(super) async fn register(
@@ -235,134 +199,14 @@ impl ControlClient {
     }
 
     pub(super) async fn open_sse(&self, session_id: &str) -> io::Result<Incoming> {
-        let io = self.dial().await?;
-        let (mut sender, conn) = http1::handshake(TokioIo::new(io))
-            .await
-            .map_err(|err| io::Error::other(format!("realm sse handshake: {err}")))?;
-        self.cx.tasks.spawn(async move {
-            let _ = conn.await;
-        });
-        let uri = format!(
-            "{}/v1/{}/events",
-            self.cfg.target.prefix,
-            path_escape(&self.cfg.realm_id)
-        );
-        let req = Request::builder()
-            .method(Method::GET)
-            .uri(&uri)
-            .header(HOST, &self.cfg.target.authority)
-            .header(AUTHORIZATION, format!("Bearer {session_id}"))
-            .header(ACCEPT, "text/event-stream")
-            .body(Full::new(Bytes::new()))
-            .map_err(|err| io::Error::other(format!("realm build sse request: {err}")))?;
-        let resp = sender
-            .send_request(req)
-            .await
-            .map_err(|err| io::Error::other(format!("realm send sse request: {err}")))?;
-        if !resp.status().is_success() {
-            let status = resp.status().as_u16();
-            let body = Limited::new(resp.into_body(), MAX_CONTROL_BODY)
-                .collect()
-                .await
-                .map(|c| c.to_bytes())
-                .unwrap_or_default();
-            return Err(status_error(status, &body));
+        let path = format!("/v1/{}/events", path_escape(&self.cfg.realm_id));
+        let request = (self.cfg.target.request(Method::GET, &path, session_id))
+            .header(ACCEPT, "text/event-stream");
+        let response = send(self.dial().await?, request, Bytes::new(), &self.cx.tasks).await?;
+        if !response.status().is_success() {
+            let (status, body) = read(response).await?;
+            return Err(status_error(status.as_u16(), &body));
         }
-        Ok(resp.into_body())
-    }
-}
-
-pub(super) fn build_tls(
-    opts: &concord_config::proxy::Hysteria2Realm,
-    home: &Arc<HomeDir>,
-    trust: Option<&Arc<TrustStore>>,
-) -> Result<TlsConnector, ServerError> {
-    let mut tls_opts = TlsOptions {
-        server_name: (!opts.sni.is_empty()).then(|| opts.sni.clone()),
-        skip_cert_verify: opts.skip_cert_verify,
-        name_cert_verify: (!opts.name_cert_verify.is_empty())
-            .then(|| opts.name_cert_verify.clone()),
-        fingerprint: (!opts.fingerprint.is_empty()).then(|| opts.fingerprint.clone()),
-        alpn: vec!["http/1.1".into()],
-        ..TlsOptions::default()
-    };
-    if !opts.certificate.is_empty() && !opts.private_key.is_empty() {
-        tls_opts.certificate = Some(
-            crate::ctx::read_pem_or_file(
-                Some(home),
-                &opts.certificate,
-                concord_tls::has_certificate_pem,
-            )
-            .map_err(|source| ServerError::File {
-                diagnostic_name: opts.certificate.clone(),
-                source,
-            })?,
-        );
-        tls_opts.private_key = Some(
-            crate::ctx::read_pem_or_file(
-                Some(home),
-                &opts.private_key,
-                concord_tls::has_private_key_pem,
-            )
-            .map_err(|source| ServerError::File {
-                diagnostic_name: opts.private_key.clone(),
-                source,
-            })?,
-        );
-    }
-    let store = trust
-        .cloned()
-        .unwrap_or_else(|| TrustStore::new(&[], Vec::new()));
-    TlsConnector::new(tls_opts, store)
-        .map_err(|err| ServerError::Invalid(format!("realm-opts TLS: {err}")))
-}
-
-#[cfg(all(test, unix))]
-mod tests {
-    use std::os::unix::fs::{MetadataExt, symlink};
-
-    use super::*;
-
-    #[test]
-    fn elevated_realm_resolve_pem_refuses_hard_links_and_symlink_parents() {
-        let dir = tempfile::tempdir().unwrap();
-        let outside = tempfile::tempdir().unwrap();
-        let made = rcgen::generate_simple_self_signed(vec!["realm.test".into()]).unwrap();
-        let pem = made.cert.pem();
-        let key_pem = made.signing_key.serialize_pem();
-        std::fs::write(dir.path().join("cert.pem"), &pem).unwrap();
-        std::fs::write(dir.path().join("origin.pem"), &pem).unwrap();
-        std::fs::hard_link(dir.path().join("origin.pem"), dir.path().join("hard.pem")).unwrap();
-        std::fs::hard_link(
-            dir.path().join("origin.pem"),
-            dir.path().join("-----BEGIN-hard.pem"),
-        )
-        .unwrap();
-        std::fs::write(outside.path().join("ext.pem"), &pem).unwrap();
-        symlink(outside.path(), dir.path().join("linkdir")).unwrap();
-        symlink(outside.path(), dir.path().join("-----BEGIN")).unwrap();
-
-        let meta = std::fs::metadata(dir.path()).unwrap();
-        let home = Arc::new(HomeDir::with_owner(dir.path(), meta.uid(), meta.gid()));
-        let opts = |cert: &str, key: &str| concord_config::proxy::Hysteria2Realm {
-            certificate: cert.into(),
-            private_key: key.into(),
-            ..Default::default()
-        };
-
-        assert!(build_tls(&opts("cert.pem", &key_pem), &home, None).is_ok());
-        assert!(build_tls(&opts(&pem, &key_pem), &home, None).is_ok());
-        for bad in [
-            "hard.pem",
-            "-----BEGIN-hard.pem",
-            "linkdir/ext.pem",
-            "-----BEGIN/ext.pem",
-            &outside.path().join("ext.pem").to_string_lossy(),
-        ] {
-            assert!(
-                build_tls(&opts(bad, &key_pem), &home, None).is_err(),
-                "{bad} must be rejected when elevated"
-            );
-        }
+        Ok(response.into_body())
     }
 }

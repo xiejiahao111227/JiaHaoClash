@@ -12,7 +12,6 @@ import 'package:prism_ui/surface.dart';
 import 'package:prism_ui/theme_data.dart';
 import 'package:prism_ui/typography.dart';
 
-import 'fade_box.dart';
 import 'list.dart';
 import 'press_surface.dart';
 import 'text.dart';
@@ -108,8 +107,8 @@ class Card extends StatelessWidget {
     this.onPressed,
     this.radius,
     this.padding,
-    this.enterAnimated = false,
     this.shape,
+    this.stateShapes,
     this.isError = false,
     this.enterActionsOnRight = false,
     this.statesController,
@@ -121,7 +120,6 @@ class Card extends StatelessWidget {
 
   /// Ignores presses in the enabled colors, so toggling it animates nothing.
   final bool inert;
-  final bool enterAnimated;
   final bool enterActionsOnRight;
 
   /// A selected card keeps its fill unless [fillsSelection]; callers mark it.
@@ -137,6 +135,7 @@ class Card extends StatelessWidget {
   final EdgeInsets? padding;
   final double? radius;
   final OutlinedBorder? shape;
+  final StateShapes? stateShapes;
   final WidgetStatesController? statesController;
 
   static const minimumSize = Size(64, 40);
@@ -176,13 +175,14 @@ class Card extends StatelessWidget {
     final colorScheme = theme.colorScheme;
     final level = context.raisedSurfaceLevel;
     final content = _contentColorsOf(colorScheme);
-    final card = PressSurface(
+    return PressSurface(
       fill: switch ((isError, _filled)) {
         (true, _) => colorScheme.errorContainer,
         (_, true) => colorScheme.primary,
         _ => fill ?? level.colorOf(colorScheme),
       },
       shape: shape ?? AppShape.all(radius ?? AppCorner.md),
+      stateShapes: stateShapes,
       inkColor: _filled ? content.text : null,
       ringColor: isError ? colorScheme.error : null,
       padding: padding ?? EdgeInsets.zero,
@@ -208,7 +208,6 @@ class Card extends StatelessWidget {
         ),
       ),
     );
-    return enterAnimated ? FadeScaleEnterBox(child: card) : card;
   }
 
   static KeyEventResult _enterActionOnRight(FocusNode _, KeyEvent event) {

@@ -1,11 +1,12 @@
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use concord_common::mesh::InboundPorts;
 use concord_common::{CoreOptions, Origin};
 use concord_engine::{
-    ControllerCors, ControllerPatch, Failure, GeneralPatch, IpCidr, Legacy, LifeTicket,
-    OnCommitted, Outcome, PeerAdmission, ProfileSource, SetupRequest, TunPatch as EngineTunPatch,
-    UpdateRequest, inbound_table, is_geox_key, ops,
+    ControllerCors, ControllerPatch, Credential, Failure, GeneralPatch, GeoPatch, IpCidr, Legacy,
+    LifeTicket, OnCommitted, Outcome, PeerAdmission, ProfileSource, SetupRequest,
+    TunPatch as EngineTunPatch, UpdateRequest, inbound_table, ops,
 };
 use concord_proto::ApiError;
 use concord_proto::types::*;
@@ -21,35 +22,22 @@ pub enum Reload {
     Started,
 }
 
-#[derive(Default)]
-pub(super) struct Apply {
-    keep_listener_settings: bool,
+fn credentials(lines: Vec<String>) -> Result<Vec<Credential>, ApiError> {
+    let users: Option<_> = lines.iter().map(|line| Credential::parse(line)).collect();
+    users.ok_or_else(|| ApiError::invalid_field("authentication", "a line is not `user:password`"))
 }
 
-/// A value the engine would pass over while committing the rest of the patch.
-fn patchable(params: &ConfigPatchParams) -> Result<(), ApiError> {
-    if let Some(hours) = params.geo_update_interval
-        && u32::try_from(hours).is_err()
-    {
-        return Err(ApiError::invalid_field(
+fn hours(hours: i64) -> Result<u32, ApiError> {
+    u32::try_from(hours).map_err(|_| {
+        ApiError::invalid_field(
             "geoUpdateInterval",
             format!("{hours} is not a number of hours"),
-        ));
-    }
-    if let Some(key) = params.geox_url.keys().find(|key| !is_geox_key(key)) {
-        return Err(ApiError::invalid_field(
-            "geoxUrl",
-            format!("unknown geo resource {key:?}"),
-        ));
-    }
-    let lines = params.authentication.iter().flatten();
-    if lines.into_iter().any(|line| !line.contains(':')) {
-        return Err(ApiError::invalid_field(
-            "authentication",
-            "a line is not `user:password`",
-        ));
-    }
-    Ok(())
+        )
+    })
+}
+
+fn geo_links(links: BTreeMap<String, String>) -> Result<GeoPatch, ApiError> {
+    GeoPatch::parse(links).map_err(|err| ApiError::invalid_field("geoxUrl", err.to_string()))
 }
 
 fn core_options(options: Options) -> CoreOptions {
@@ -68,10 +56,9 @@ fn core_options(options: Options) -> CoreOptions {
 
 impl Control {
     /// What a reload that names no profile reads again, as mihomo's does.
-    pub fn set_started_from(&self, config: Option<PathBuf>, compose: Option<PathBuf>) {
+    pub fn set_started_from(&self, config: Option<PathBuf>) {
         let file = config.map(|path| (self.read_scope(), path));
-        self.engine
-            .set_started_from(concord_engine::StartedFrom { file, compose });
+        self.engine.set_started_from(file);
     }
 
     /// Startup CLI watchdog defaults (`concord run`): lower precedence than explicit host patches,
@@ -131,10 +118,7 @@ impl Control {
             failure => core_error(failure),
         };
         let params = ApplySetup::default();
-        let apply = Apply {
-            keep_listener_settings: !force,
-        };
-        self.config_apply_with(ticket, origin, source, params, profile_error, apply)
+        self.config_apply_with(ticket, origin, source, params, profile_error, !force)
             .await
     }
 
@@ -145,24 +129,21 @@ impl Control {
     ) -> Result<ConfigApplyResult, ApiError> {
         let ticket = self.life_ticket()?;
         let (source, setup) = match params.source {
-            ApplySource::Whole { path, setup } => (ProfileSource::Whole { path }, setup),
-            ApplySource::Compose { compose, setup } => {
-                let recipe = super::compose::recipe_of(compose)?;
-                (ProfileSource::Recipe(recipe), setup)
-            }
+            ApplySource::Whole {
+                path,
+                sha256,
+                setup,
+            } => (ProfileSource::Whole { path, sha256 }, setup),
             ApplySource::Fallback { reason, setup } => (ProfileSource::Fallback { reason }, setup),
             ApplySource::Replay(ReplaySource { platform, legacy }) => {
                 let PlatformInput {
-                    secret,
-                    host_credential,
+                    host,
                     mitm_trusted_ca,
-                    external_controller,
-                    external_controller_cors,
                 } = platform;
                 let setup = ApplySetup {
                     host: Some(HostSettings {
-                        host_credential: Some(host_credential.unwrap_or_default()),
-                        secret: secret.filter(|secret| !secret.is_empty()),
+                        host_credential: Some(host.host_credential.unwrap_or_default()),
+                        secret: host.secret.filter(|secret| !secret.is_empty()),
                         ..HostSettings::default()
                     }),
                     options: Options {
@@ -181,8 +162,8 @@ impl Control {
                         }),
                         tailscale_inbound: (inbound.tcp, inbound.udp),
                         controller: ControllerPatch {
-                            address: external_controller,
-                            cors: external_controller_cors.map(controller_cors),
+                            address: host.external_controller,
+                            cors: host.external_controller_cors.map(controller_cors),
                             secret: None,
                         },
                     }
@@ -190,19 +171,18 @@ impl Control {
                 (ProfileSource::Replay { legacy }, setup)
             }
         };
-        let apply = Apply::default();
-        self.config_apply_with(ticket, origin, source, setup, core_error, apply)
+        self.config_apply_with(ticket, origin, source, setup, core_error, false)
             .await
     }
 
-    pub(super) async fn config_apply_with(
+    async fn config_apply_with(
         &self,
         ticket: LifeTicket,
         origin: Origin,
         source: ProfileSource,
         params: ApplySetup,
         error: impl FnOnce(Failure) -> ApiError,
-        apply: Apply,
+        keep_listener_settings: bool,
     ) -> Result<ConfigApplyResult, ApiError> {
         self.require_initialized()?;
         let _answering = self.engine.hold_first_loads();
@@ -210,16 +190,14 @@ impl Control {
         let host_credential = host.host_credential.take();
         let admission = PeerAdmission {
             host_ports: self.host_peer_ports(params.tailscale_inbound)?,
-            keep_listener_settings: apply.keep_listener_settings,
-            host_controller: ControllerPatch {
-                address: host.external_controller,
-                cors: host.external_controller_cors.map(controller_cors),
-                secret: host.secret,
-            },
+            keep_listener_settings,
+            host_controller: controller_patch(host),
+            selection_seq: params.selection_seq,
+            label: params.label,
         };
         let installed = self
             .engine
-            .setup_admitting(
+            .setup(
                 ticket,
                 origin,
                 SetupRequest {
@@ -239,8 +217,7 @@ impl Control {
                 .into_iter()
                 .map(convert::warning)
                 .collect(),
-            compose: installed.compose.map(convert::compose_report),
-            digest: installed.digest,
+            replaced: installed.replaced.map(convert::picks),
         })
     }
 
@@ -285,7 +262,6 @@ impl Control {
                 self.publish(Some(ticket), Some(&ApiError::internal(failure.to_string())));
             }
         }
-        self.refresh();
     }
 
     pub async fn config_update_as(
@@ -303,39 +279,54 @@ impl Control {
         params: ConfigPatchParams,
     ) -> Result<ChangeSeq, ApiError> {
         let ticket = self.life_ticket()?;
-        patchable(&params)?;
-        self.require_configured()?;
+        let ConfigPatchParams {
+            tun,
+            allow_lan,
+            bind_address,
+            lan_allowed_ips,
+            lan_disallowed_ips,
+            mixed_port,
+            find_process_mode,
+            mode,
+            log_level,
+            ipv6,
+            tcp_concurrent,
+            mut host,
+            unified_delay,
+            authentication,
+            geo_auto_update,
+            geo_update_interval,
+            geox_url,
+            options,
+        } = params;
         let request = UpdateRequest {
+            host_credential: host.host_credential.take(),
+            controller: controller_patch(host),
             general: GeneralPatch {
-                tun: params.tun.map(|tun| EngineTunPatch {
+                tun: tun.map(|tun| EngineTunPatch {
                     enable: tun.enable,
                     device: tun.device,
                     auto_route: tun.auto_route,
                 }),
-                allow_lan: params.allow_lan,
-                bind_address: params.bind_address,
-                lan_allowed_ips: prefixes(params.lan_allowed_ips)?,
-                lan_disallowed_ips: prefixes(params.lan_disallowed_ips)?,
-                mixed_port: params.mixed_port,
-                find_process_mode: params.find_process_mode.map(convert::engine_lookup),
-                mode: params.mode.map(convert::engine_mode),
-                log_level: params.log_level.map(convert::engine_level),
-                ipv6: params.ipv6,
-                tcp_concurrent: params.tcp_concurrent,
-                unified_delay: params.unified_delay,
-                authentication: params.authentication,
-                geo_auto_update: params.geo_auto_update,
-                geo_update_interval: params.geo_update_interval,
-                geox_url: params.geox_url,
+                allow_lan,
+                bind_address,
+                lan_allowed_ips: prefixes(lan_allowed_ips)?,
+                lan_disallowed_ips: prefixes(lan_disallowed_ips)?,
+                mixed_port,
+                find_process_mode: find_process_mode.map(convert::engine_lookup),
+                mode: mode.map(convert::engine_mode),
+                log_level: log_level.map(convert::engine_level),
+                ipv6,
+                tcp_concurrent,
+                unified_delay,
+                authentication: authentication.map(credentials).transpose()?,
+                geo_auto_update,
+                geo_update_interval: geo_update_interval.map(hours).transpose()?,
+                geox_url: geo_links(geox_url)?,
             },
-            host_credential: params.host_credential,
-            options: params.options.map(core_options),
-            controller: ControllerPatch {
-                address: params.external_controller,
-                cors: params.external_controller_cors.map(controller_cors),
-                secret: params.secret,
-            },
+            options: options.map(core_options),
         };
+        self.require_configured()?;
         self.commit_config_update(ticket, Origin::Host, request)
             .await
     }
@@ -383,15 +374,19 @@ impl Control {
             issues: message.into_iter().map(Issue::message).collect(),
         })
     }
+}
 
-    pub(super) async fn config_decrypt(
-        &self,
-        params: ConfigDecryptParams,
-    ) -> Result<TextResult, ApiError> {
-        let text = ops::decrypt_config(self.read_scope(), params.profile.path, params.key)
-            .await
-            .map_err(data_error)?;
-        self.text_result(params.output, text)
+fn controller_patch(host: HostSettings) -> ControllerPatch {
+    let HostSettings {
+        external_controller,
+        secret,
+        external_controller_cors,
+        host_credential: _,
+    } = host;
+    ControllerPatch {
+        address: external_controller,
+        cors: external_controller_cors.map(controller_cors),
+        secret,
     }
 }
 

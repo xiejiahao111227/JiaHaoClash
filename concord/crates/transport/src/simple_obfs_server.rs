@@ -5,23 +5,26 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE;
 use concord_common::BoxStream;
+use concord_common::http_date::http_date;
+use concord_common::http_text::is_token;
 use concord_common::layered::Layered;
+use concord_common::plugin::SimpleObfsMode;
 use rand::RngExt;
 
 use crate::http_obfs::{FirstRequest, HeadStrip};
 use crate::http1::{HeadReader, invalid, percent_decode};
 use crate::request_target::split_request_target;
 use crate::server::MAX_REQUEST_HEAD;
-use crate::simple_obfs::{ObfsMode, TlsRead, TlsWrite};
+use crate::simple_obfs::{TlsRead, TlsWrite};
 
 static NGINX_VERSION: LazyLock<(u8, u8)> = LazyLock::new(|| {
     let mut rng = rand::rng();
     (rng.random_range(0..11), rng.random_range(0..12))
 });
 
-pub fn wrap_simple_obfs_server(io: BoxStream, mode: ObfsMode) -> BoxStream {
+pub fn wrap_simple_obfs_server(io: BoxStream, mode: SimpleObfsMode) -> BoxStream {
     match mode {
-        ObfsMode::Http => Box::new(Layered::new(
+        SimpleObfsMode::Http => Box::new(Layered::new(
             io,
             HeadStrip::validated(
                 HeadReader::with_limit(MAX_REQUEST_HEAD).with_line_check(check_head_line),
@@ -29,19 +32,12 @@ pub fn wrap_simple_obfs_server(io: BoxStream, mode: ObfsMode) -> BoxStream {
             ),
             FirstRequest::new(Box::new(http_response)),
         )),
-        ObfsMode::Tls => Box::new(Layered::new(
+        SimpleObfsMode::Tls => Box::new(Layered::new(
             io,
             TlsRead::server(),
             TlsWrite::new(server_hello),
         )),
     }
-}
-
-fn is_token(bytes: &[u8]) -> bool {
-    !bytes.is_empty()
-        && bytes
-            .iter()
-            .all(|&b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
 }
 
 /// `http.ReadRequest`'s `parseRequestLine`, `validMethod`, `ParseHTTPVersion` and
@@ -130,43 +126,10 @@ fn validate_http_head(head: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-pub(crate) fn rfc1123_utc(at: SystemTime) -> String {
-    const DAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
-    const MONTHS: [&str; 12] = [
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-    ];
-    let secs = at.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
-    let days = (secs / 86_400) as i64;
-    let tod = secs % 86_400;
-    let wday = DAYS
-        .get((days.rem_euclid(7)) as usize)
-        .copied()
-        .unwrap_or("Thu");
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let mut year = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    if month <= 2 {
-        year += 1;
-    }
-    let mon = MONTHS.get((month - 1) as usize).copied().unwrap_or("Jan");
-    format!(
-        "{wday}, {day:02} {mon} {year:04} {:02}:{:02}:{:02} GMT",
-        tod / 3600,
-        (tod % 3600) / 60,
-        tod % 60
-    )
-}
-
 fn http_response(data: &[u8]) -> Vec<u8> {
     let (major, minor) = *NGINX_VERSION;
     let accept: [u8; 16] = rand::rng().random();
-    let date = rfc1123_utc(SystemTime::now());
+    let date = http_date(SystemTime::now());
     let head = format!(
         "HTTP/1.1 101 Switching Protocols\r\n\
          Server: nginx/1.{major}.{minor}\r\n\
@@ -219,7 +182,7 @@ mod tests {
     use super::*;
     use crate::simple_obfs::{ObfsOptions, wrap};
 
-    async fn round_trip(mode: ObfsMode) {
+    async fn round_trip(mode: SimpleObfsMode) {
         let (client_io, server_io) = duplex(1 << 16);
         let mut client = wrap(
             Box::new(client_io),
@@ -264,8 +227,8 @@ mod tests {
 
     #[tokio::test]
     async fn http_and_tls_obfs_round_trip_between_client_and_server() {
-        round_trip(ObfsMode::Http).await;
-        round_trip(ObfsMode::Tls).await;
+        round_trip(SimpleObfsMode::Http).await;
+        round_trip(SimpleObfsMode::Tls).await;
     }
 
     #[tokio::test]
@@ -288,7 +251,7 @@ mod tests {
             &b"GET / HTTP/1.1\r\nConnection: Upgrade\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n"[..],
         ] {
             let (mut peer, server_io) = duplex(1024);
-            let mut server = wrap_simple_obfs_server(Box::new(server_io), ObfsMode::Http);
+            let mut server = wrap_simple_obfs_server(Box::new(server_io), SimpleObfsMode::Http);
             peer.write_all(bad).await.unwrap();
             drop(peer);
             let err = server.read(&mut [0u8; 16]).await.unwrap_err();
@@ -307,7 +270,7 @@ mod tests {
             &b"GET http://[fe80::1%25\xff]/ HTTP/1.1\r\nConnection: Upgrade\r\n\r\nhello"[..],
         ] {
             let (mut peer, server_io) = duplex(1024);
-            let mut server = wrap_simple_obfs_server(Box::new(server_io), ObfsMode::Http);
+            let mut server = wrap_simple_obfs_server(Box::new(server_io), SimpleObfsMode::Http);
             peer.write_all(ok).await.unwrap();
             let mut got = [0u8; 5];
             server.read_exact(&mut got).await.unwrap();
@@ -315,7 +278,7 @@ mod tests {
         }
 
         let (mut peer, server_io) = duplex(1 << 16);
-        let mut server = wrap_simple_obfs_server(Box::new(server_io), ObfsMode::Http);
+        let mut server = wrap_simple_obfs_server(Box::new(server_io), SimpleObfsMode::Http);
         let flood = tokio::spawn(async move {
             let line = [b'X'; 4096];
             for _ in 0..300 {
@@ -347,7 +310,7 @@ mod tests {
             &b"GET / HTTP/1.1\r\nHost: a\x01\r\nX"[..],
         ] {
             let (mut peer, server_io) = duplex(1024);
-            let mut server = wrap_simple_obfs_server(Box::new(server_io), ObfsMode::Http);
+            let mut server = wrap_simple_obfs_server(Box::new(server_io), SimpleObfsMode::Http);
             peer.write_all(early_reject).await.unwrap();
             let err = tokio::time::timeout(Duration::from_secs(2), server.read(&mut [0u8; 16]))
                 .await
@@ -370,7 +333,7 @@ mod tests {
             &b"GET / HTTP/1.1\r\nHost: a\x01\r\n"[..],
         ] {
             let (mut peer, server_io) = duplex(1024);
-            let mut server = wrap_simple_obfs_server(Box::new(server_io), ObfsMode::Http);
+            let mut server = wrap_simple_obfs_server(Box::new(server_io), SimpleObfsMode::Http);
             peer.write_all(wait_for_head).await.unwrap();
             assert!(
                 tokio::time::timeout(Duration::from_millis(80), server.read(&mut [0u8; 16]))
@@ -385,7 +348,7 @@ mod tests {
     #[tokio::test]
     async fn http_server_streams_without_buffering_huge_content_length() {
         let (mut peer, server_io) = duplex(1024);
-        let mut server = wrap_simple_obfs_server(Box::new(server_io), ObfsMode::Http);
+        let mut server = wrap_simple_obfs_server(Box::new(server_io), SimpleObfsMode::Http);
         peer.write_all(
             b"GET / HTTP/1.1\r\nHost: a.test\r\nConnection: Upgrade\r\nContent-Length: 999999999\r\n\r\nhello",
         )
@@ -397,16 +360,7 @@ mod tests {
     }
 
     #[test]
-    fn http_server_keeps_one_nginx_version_and_formats_fixed_dates() {
-        assert_eq!(rfc1123_utc(UNIX_EPOCH), "Thu, 01 Jan 1970 00:00:00 GMT");
-        assert_eq!(
-            rfc1123_utc(UNIX_EPOCH + Duration::from_secs(1_709_210_096)),
-            "Thu, 29 Feb 2024 12:34:56 GMT"
-        );
-        assert_eq!(
-            rfc1123_utc(UNIX_EPOCH + Duration::from_secs(1_709_251_200)),
-            "Fri, 01 Mar 2024 00:00:00 GMT"
-        );
+    fn http_server_keeps_one_nginx_version() {
         let server_line = |resp: Vec<u8>| {
             String::from_utf8(resp)
                 .unwrap()
@@ -424,7 +378,7 @@ mod tests {
     #[tokio::test]
     async fn tls_server_streams_long_sni_byte_by_byte_and_rejects_truncated_length() {
         let (mut peer, server_io) = duplex(4096);
-        let mut server = wrap_simple_obfs_server(Box::new(server_io), ObfsMode::Tls);
+        let mut server = wrap_simple_obfs_server(Box::new(server_io), SimpleObfsMode::Tls);
         let mut wire = vec![0u8; 9 * 16 - 4];
         wire.extend_from_slice(&[0, 2, b'h', b'i']);
         wire.extend_from_slice(&[0u8; 7]);
@@ -443,7 +397,7 @@ mod tests {
         assert_eq!(&got, b"hibye");
 
         let (mut peer, server_io) = duplex(1024);
-        let mut server = wrap_simple_obfs_server(Box::new(server_io), ObfsMode::Tls);
+        let mut server = wrap_simple_obfs_server(Box::new(server_io), SimpleObfsMode::Tls);
         peer.write_all(&[0u8; 9 * 16 - 4 + 1]).await.unwrap();
         drop(peer);
         let err = server.read(&mut [0u8; 16]).await.unwrap_err();

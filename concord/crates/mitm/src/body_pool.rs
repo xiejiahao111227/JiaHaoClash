@@ -4,6 +4,8 @@ use std::sync::{Arc, Mutex};
 use concord_common::sync::lock;
 use tokio::sync::oneshot;
 
+use crate::shortage::Shortage;
+
 /// Gives `buf` room for `need` bytes: its capacity, doubled up to `cap` when it is short,
 /// is put to `charge` first, and nothing is reserved if that refuses.
 pub(crate) fn reserve_charged(
@@ -43,7 +45,8 @@ impl State {
 }
 
 /// Cross-reload dynamic FIFO budget shared across all [`crate::engine::MitmEngine`]
-/// generations: bytes of bodies, and what [`crate::limits::ScriptPool`] counts.
+/// generations: bytes of bodies, decrypted connections, and what [`crate::limits::ScriptPool`]
+/// counts.
 pub(crate) struct BodyPool {
     state: Mutex<State>,
 }
@@ -117,6 +120,21 @@ impl BodyLease {
         self.held.clear();
     }
 
+    /// Gives back what this lease alone holds past `needed`.
+    pub(crate) fn shrink(&mut self, needed: usize) {
+        let mut spare = self.accounted().saturating_sub(needed);
+        while let Some(whole) = self.held.pop_if(|last| last.bytes <= spare) {
+            spare -= whole.bytes;
+        }
+        if let Some(own) = self.held.last_mut().and_then(Arc::get_mut) {
+            own.bytes -= spare;
+            drop(BodyPermit {
+                pool: self.pool.clone(),
+                bytes: spare,
+            });
+        }
+    }
+
     pub(crate) fn add_permit(&mut self, permit: BodyPermit) {
         assert!(
             Arc::ptr_eq(&self.pool, &permit.pool),
@@ -138,6 +156,11 @@ impl BodyLease {
         };
         self.add_permit(acquired);
         true
+    }
+
+    /// [`Self::ensure`], for a caller that leaves its work undone when there is no room.
+    pub(crate) fn cover(&mut self, needed: usize) -> Result<(), Shortage> {
+        self.ensure(needed).then_some(()).ok_or(Shortage::Bodies)
     }
 }
 
@@ -237,6 +260,7 @@ impl BodyPool {
 #[cfg(test)]
 mod tests {
     use std::future::Future;
+    use std::pin::pin;
     use std::task::{Context, Poll, Waker};
 
     use super::*;
@@ -285,7 +309,7 @@ mod tests {
             pool.try_acquire(10).is_none(),
             "try_acquire must not cut ahead of a queued waiter"
         );
-        let mut small = Box::pin(pool.acquire(20));
+        let mut small = pin!(pool.acquire(20));
         assert!(
             poll_once(small.as_mut()).is_pending(),
             "smaller waiter behind a queued head must wait in FIFO order"
@@ -303,9 +327,9 @@ mod tests {
         assert_eq!(pool.used(), 60);
 
         // 3. Releasing bytes wakes queued waiters in strict FIFO order.
-        let mut large2 = Box::pin(pool.acquire(80));
+        let mut large2 = pin!(pool.acquire(80));
         assert!(poll_once(large2.as_mut()).is_pending());
-        let mut small2 = Box::pin(pool.acquire(20));
+        let mut small2 = pin!(pool.acquire(20));
         assert!(poll_once(small2.as_mut()).is_pending());
         drop(p1);
         let p80 = match poll_once(large2.as_mut()) {
@@ -322,9 +346,9 @@ mod tests {
 
         // 4. Tightening limit holds queued waiters until used drops below new limit, then wakes
         //    in FIFO order; raising limit wakes queued waiters immediately.
-        let mut w50 = Box::pin(pool.acquire(50));
+        let mut w50 = pin!(pool.acquire(50));
         assert!(poll_once(w50.as_mut()).is_pending());
-        let mut w10 = Box::pin(pool.acquire(10));
+        let mut w10 = pin!(pool.acquire(10));
         assert!(poll_once(w10.as_mut()).is_pending());
         pool.set_limit(60);
         assert!(poll_once(w50.as_mut()).is_pending());
@@ -341,7 +365,7 @@ mod tests {
         assert_eq!(pool.used(), 60);
         drop(g10);
 
-        let mut w40 = Box::pin(pool.acquire(40));
+        let mut w40 = pin!(pool.acquire(40));
         assert!(poll_once(w40.as_mut()).is_pending());
         pool.set_limit(100);
         let g40 = match poll_once(w40.as_mut()) {

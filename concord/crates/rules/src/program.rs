@@ -1,14 +1,13 @@
-use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use arc_swap::ArcSwapOption;
+use concord_common::RuleKind;
 use concord_common::sync::lock;
 use indexmap::IndexMap;
 use smallvec::SmallVec;
 
 use crate::geo::{GeoError, GeoFile, GeoStore};
-use crate::kind::RuleKind;
 use crate::prog::Prog;
 use crate::ruleset::{RuleSetHandle, RuleSetStore};
 use crate::run::{Frame, Run};
@@ -54,47 +53,22 @@ pub enum Step<'p> {
     },
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Demands {
-    pub domain: bool,
-    pub ip: bool,
-    pub resolve_ip: bool,
-    pub process: bool,
-    /// Some rule reads an HTTP request: URL-REGEX or USER-AGENT.
-    pub http: bool,
-}
-
-impl Demands {
-    pub(crate) fn merge(&mut self, other: Demands) {
-        self.domain |= other.domain;
-        self.ip |= other.ip;
-        self.resolve_ip |= other.resolve_ip;
-        self.process |= other.process;
-        self.http |= other.http;
-    }
-}
-
 #[derive(Clone, Copy)]
 pub struct MatchCtx<'a> {
     pub geo: &'a GeoStore,
-    pub dscp: u8,
 }
 
 impl<'a> MatchCtx<'a> {
     pub fn new(geo: &'a GeoStore) -> Self {
-        MatchCtx { geo, dscp: 0 }
+        MatchCtx { geo }
     }
 }
-
-type TargetCheck = dyn Fn(&str) -> bool + Send + Sync;
 
 pub struct CompileEnv {
     pub geo: Arc<GeoStore>,
     pub rule_sets: Arc<RuleSetStore>,
     /// Runs shorter than this stay as individual rules.
     pub merge_min: usize,
-    /// Rejects a rule whose target is not a known outbound, group or sub-rule name.
-    pub known_target: Option<Box<TargetCheck>>,
 }
 
 impl CompileEnv {
@@ -103,136 +77,46 @@ impl CompileEnv {
             geo,
             rule_sets,
             merge_min: 8,
-            known_target: None,
         }
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, thiserror::Error)]
 pub enum CompileError {
-    UnknownTarget {
-        section: String,
-        index: usize,
-        line: String,
-        target: String,
-    },
+    #[error("{section}[{index}] [{line}] error: sub-rule [{name}] not found")]
     UnknownSubRule {
         section: String,
         index: usize,
         line: String,
         name: String,
     },
+    #[error("{section}[{index}] [{line}] error: rule set [{name}] not found")]
     UnknownRuleSet {
         section: String,
         index: usize,
         line: String,
         name: String,
     },
+    #[error("sub-rule error: circular references [{0}]")]
     SubRuleCycle(String),
+    #[error("sub-rule name is empty")]
     EmptySubRuleName,
+    #[error("{section}[{index}] [{line}] error: {message}")]
     Invalid {
         section: String,
         index: usize,
         line: String,
         message: String,
     },
+    #[error("{section}[{index}] [{line}] error: {source}")]
     Geo {
         section: String,
         index: usize,
         line: String,
         source: GeoError,
     },
+    #[error("too many distinct rule targets")]
     TooManyTargets,
-}
-
-impl CompileError {
-    /// Set when the failure is an absent geo file, which the caller may download and retry.
-    pub fn invalid_geo_file(&self) -> Option<GeoFile> {
-        match self {
-            CompileError::Geo { source, .. } => source.invalid_file(),
-            _ => None,
-        }
-    }
-
-    pub fn missing_geo_file(&self) -> Option<GeoFile> {
-        match self {
-            CompileError::Geo {
-                source: GeoError::Missing { file, .. },
-                ..
-            } => Some(*file),
-            _ => None,
-        }
-    }
-}
-
-impl fmt::Display for CompileError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            CompileError::UnknownTarget {
-                section,
-                index,
-                line,
-                target,
-            } => {
-                write!(
-                    f,
-                    "{section}[{index}] [{line}] error: proxy [{target}] not found"
-                )
-            }
-            CompileError::UnknownSubRule {
-                section,
-                index,
-                line,
-                name,
-            } => {
-                write!(
-                    f,
-                    "{section}[{index}] [{line}] error: sub-rule [{name}] not found"
-                )
-            }
-            CompileError::UnknownRuleSet {
-                section,
-                index,
-                line,
-                name,
-            } => {
-                write!(
-                    f,
-                    "{section}[{index}] [{line}] error: rule set [{name}] not found"
-                )
-            }
-            CompileError::SubRuleCycle(path) => {
-                write!(f, "sub-rule error: circular references [{path}]")
-            }
-            CompileError::EmptySubRuleName => f.write_str("sub-rule name is empty"),
-            CompileError::Invalid {
-                section,
-                index,
-                line,
-                message,
-            } => {
-                write!(f, "{section}[{index}] [{line}] error: {message}")
-            }
-            CompileError::Geo {
-                section,
-                index,
-                line,
-                source,
-            } => {
-                write!(f, "{section}[{index}] [{line}] error: {source}")
-            }
-            CompileError::TooManyTargets => f.write_str("too many distinct rule targets"),
-        }
-    }
-}
-
-impl std::error::Error for CompileError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            CompileError::Geo { source, .. } => Some(source),
-            _ => None,
-        }
-    }
 }
 
 pub struct RouteProgram {
@@ -240,11 +124,11 @@ pub struct RouteProgram {
     pub(crate) progs: Box<[Prog]>,
     pub(crate) sub_rule_names: Box<[Box<str>]>,
     pub(crate) targets: Box<[Box<str>]>,
-    pub(crate) rule_sets: Box<[(Arc<RuleSetHandle>, bool, bool)]>,
-    /// The sets among `rule_sets` that are or may turn out classical, once each: only their
-    /// contents can ask for the HTTP request.
+    /// The rule sets that are or may turn out classical, once each: only their contents can
+    /// ask for the HTTP request.
     pub(crate) classical: Box<[Arc<RuleSetHandle>]>,
-    pub(crate) demands: Demands,
+    /// Some rule reads an HTTP request: URL-REGEX or USER-AGENT.
+    pub(crate) http: bool,
     pub(crate) deferred_geo: Box<[GeoFile]>,
     /// The rule scripts by the index `Node::Script` names them with.
     pub(crate) scripts: Box<[Box<str>]>,
@@ -283,6 +167,12 @@ impl RouteProgram {
     /// Evaluates with disabled rules honoured but without updating hit/miss counters.
     pub fn start_uncounted(&self) -> Run<'_> {
         Run::new(self, SmallVec::from_elem(Frame::default(), 1), false)
+    }
+
+    /// As `start_uncounted`, for a flow no connection is behind: a condition on what only a
+    /// connection carries is undecided, and [`Run::undecided`] lists the rules left so.
+    pub fn start_trial(&self) -> Run<'_> {
+        self.start_uncounted().on_trial()
     }
 
     /// Allocates or releases per-rule counters and disable flags. Returns `true` if
@@ -337,26 +227,9 @@ impl RouteProgram {
         &self.deferred_geo
     }
 
-    pub fn demands(&self) -> Demands {
-        let mut demands = self.demands;
-        for (handle, src, resolves) in self.rule_sets.iter() {
-            let mut inner = handle.load().demands();
-            if *src {
-                inner.ip = false;
-            }
-            inner.resolve_ip &= *resolves;
-            demands.merge(inner);
-        }
-        demands
-    }
-
-    /// As `demands().http`, asking only the sets whose contents can change it.
+    /// Whether a rule of its own or of one of its sets reads an HTTP request.
     pub fn reads_http(&self) -> bool {
-        self.demands.http
-            || self
-                .classical
-                .iter()
-                .any(|handle| handle.load().demands().http)
+        self.http || self.classical.iter().any(|set| set.load().reads_http())
     }
 
     pub fn rule_at(&self, rule: RuleRef) -> RuleInfo<'_> {
@@ -412,6 +285,11 @@ impl RouteProgram {
 
     pub fn provider_memory(&self) -> Option<(usize, u64)> {
         self.providers.upgrade()?.memory_usage()
+    }
+
+    /// Every policy a rule of the main or a sub-rule list names, disabled rules included.
+    pub fn targets(&self) -> impl Iterator<Item = &str> {
+        self.targets.iter().map(|target| &**target)
     }
 
     pub(crate) fn target_name(&self, id: u32) -> &str {

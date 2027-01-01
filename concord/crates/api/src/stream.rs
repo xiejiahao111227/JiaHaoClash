@@ -6,11 +6,13 @@ use std::task::{Context, Poll, Waker};
 use concord_common::sync::lock;
 use concord_proto::StreamPolicy;
 use futures_util::stream::{BoxStream, Stream};
+use tokio::sync::Notify;
 
 /// One step of a subscription as the RPC layer consumes it.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Delivery<E> {
-    /// `dropped` counts the events a `drop_oldest` queue evicted since the last one.
+    /// `dropped` counts the events a `drop_oldest` queue evicted since the last one, or the
+    /// connections a `connection.watch` never told of.
     Event { data: E, dropped: u64 },
     /// The queue overflowed. This is the last delivery: the client subscribes
     /// again to get a fresh snapshot.
@@ -24,11 +26,17 @@ pub type EventStream<E> = BoxStream<'static, Delivery<E>>;
 pub struct Subscription<S, E> {
     pub snapshot: Option<S>,
     pub events: EventStream<E>,
+    /// Notified when the stream wants to be read before its batch window is over.
+    pub due: Arc<Notify>,
 }
 
 impl<S, E> Subscription<S, E> {
     pub fn new(snapshot: Option<S>, events: EventStream<E>) -> Self {
-        Subscription { snapshot, events }
+        Subscription {
+            snapshot,
+            events,
+            due: Arc::default(),
+        }
     }
 }
 
@@ -209,13 +217,7 @@ mod tests {
 
     #[test]
     fn every_queue_policy_name_is_a_stream_method() {
-        for method in [
-            "log.watch",
-            "dns.watch",
-            "route.watch",
-            "events.watch",
-            "delay.run",
-        ] {
+        for method in ["log.watch", "dns.watch", "route.watch", "events.watch"] {
             policy_of(method);
         }
     }

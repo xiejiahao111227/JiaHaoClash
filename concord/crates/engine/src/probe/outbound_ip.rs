@@ -1,8 +1,7 @@
-use std::net::{IpAddr, Ipv4Addr};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use concord_common::RouteStamp;
-use concord_common::addr::unmap;
+use concord_common::addr::mentions_public_ip;
 use concord_common::sync::lock;
 use concord_download::http::Target;
 use futures_util::StreamExt;
@@ -14,7 +13,7 @@ use url::Url;
 
 use super::ctx::{Ctx, ProbeError, Stop};
 use super::fetch::ProbeRequest;
-use super::{BROWSER_USER_AGENT, DEFAULT_PROBE_TIMEOUT, LookupClaim, Prober, timeout_from_millis};
+use super::{BROWSER_USER_AGENT, LookupClaim, Prober, timeout_or_default};
 
 const STAGGER: Duration = Duration::from_millis(800);
 const MAX_BODY: usize = 4096;
@@ -119,7 +118,7 @@ impl Prober {
         &self,
         proxy: &str,
         urls: &[String],
-        timeout_ms: i64,
+        timeout: Option<Duration>,
         reuse: Option<&str>,
     ) -> OutboundIpResult {
         let stamp = self.env.stamp();
@@ -133,7 +132,7 @@ impl Prober {
             return failure(ProbeError::Failed);
         }
 
-        let timeout = timeout_from_millis(timeout_ms, DEFAULT_PROBE_TIMEOUT);
+        let timeout = timeout_or_default(timeout);
         let ctx = Ctx::new(timeout);
         if let Some(token) = reuse {
             let standing = tokio::select! {
@@ -234,8 +233,10 @@ impl Prober {
         request.headers = vec![("User-Agent".to_string(), BROWSER_USER_AGENT.to_string())];
         request.timeout = timeout;
         request.max_body = MAX_BODY;
-        let result = self.run_probe(ctx, request).await?;
-        if result.error.is_some() || result.status != 200 || !mentions_ip(&result.body) {
+        let result = self.run_probe(ctx, request).await;
+        // A rate-limit or captcha page can still answer 200, and Dart cannot fall back once the
+        // race is decided.
+        if result.error.is_some() || result.status != 200 || !mentions_public_ip(&result.body) {
             return None;
         }
         Some(OutboundIpResult {
@@ -252,43 +253,6 @@ impl Prober {
             reused: false,
         })
     }
-}
-
-/// A rate-limit or captcha page can still answer 200, and Dart cannot fall back
-/// once the race is decided, so a body without a public address must not win it.
-pub(super) fn mentions_ip(body: &str) -> bool {
-    body.split(|ch: char| !(ch == '.' || ch == ':' || ch.is_ascii_alphanumeric()))
-        .filter_map(|token| token.parse::<IpAddr>().ok())
-        .map(unmap)
-        .any(is_public)
-}
-
-/// Global unicast the way Go defines it, minus private, ULA and the RFC 6598
-/// space for carrier-grade NAT.
-fn is_public(addr: IpAddr) -> bool {
-    match addr {
-        IpAddr::V4(v4) => {
-            !(v4.is_unspecified()
-                || v4.is_loopback()
-                || v4.is_multicast()
-                || v4.is_link_local()
-                || v4.is_broadcast()
-                || v4.is_private()
-                || shared_address_space(v4))
-        }
-        IpAddr::V6(v6) => {
-            !(v6.is_unspecified()
-                || v6.is_loopback()
-                || v6.is_multicast()
-                || v6.is_unicast_link_local()
-                || v6.is_unique_local())
-        }
-    }
-}
-
-fn shared_address_space(addr: Ipv4Addr) -> bool {
-    let [first, second, ..] = addr.octets();
-    first == 100 && (64..128).contains(&second)
 }
 
 #[cfg(test)]

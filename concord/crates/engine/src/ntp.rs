@@ -28,8 +28,10 @@ pub(crate) struct NtpSettings {
 
 type SystemClockWriter = Box<dyn Fn(SystemTime) -> io::Result<()> + Send + Sync>;
 
+/// The environment in force when it is asked: `config.patch` replaces it under a running service.
+pub(crate) type CurrentEnv = Box<dyn Fn() -> Arc<DialEnv> + Send + Sync>;
+
 struct Reply {
-    server_time: SystemTime,
     offset_nanos: i128,
 }
 
@@ -95,16 +97,10 @@ fn parse(
     let destination = stamp_nanos(ntp_stamp(received_at));
     let offset_nanos =
         ((stamp_nanos(receive) - origin) + (stamp_nanos(transmit) - destination)) / 2;
-    let transmit_unix = unix_nanos(transmit);
-    let server_time = u64::try_from(transmit_unix)
-        .ok()
-        .map(Duration::from_nanos)
-        .and_then(|since| UNIX_EPOCH.checked_add(since))
-        .ok_or_else(|| bad("time before 1970"))?;
-    Ok(Reply {
-        server_time,
-        offset_nanos,
-    })
+    if unix_nanos(transmit) < 0 {
+        return Err(bad("time before 1970"));
+    }
+    Ok(Reply { offset_nanos })
 }
 
 async fn query(env: &DialEnv, settings: &NtpSettings) -> io::Result<Reply> {
@@ -160,7 +156,7 @@ async fn through(env: &DialEnv, via: &str, target: &Address, packet: &[u8]) -> i
 
 struct Service {
     settings: NtpSettings,
-    env: Arc<DialEnv>,
+    env: CurrentEnv,
     clock: Arc<ClockOffset>,
     write: SystemClockWriter,
     stop: CancellationToken,
@@ -170,9 +166,10 @@ impl Service {
     async fn update(&mut self) -> io::Result<()> {
         let mut last = io::Error::other("ntp: no attempt made");
         for _ in 0..ATTEMPTS {
+            let env = (self.env)();
             let result = tokio::select! {
                 () = self.stop.cancelled() => return Ok(()),
-                result = timeout(EXCHANGE_TIMEOUT, query(&self.env, &self.settings)) => result,
+                result = timeout(EXCHANGE_TIMEOUT, query(&env, &self.settings)) => result,
             };
             let reply = match result {
                 Ok(Ok(reply)) => reply,
@@ -193,17 +190,26 @@ impl Service {
             } else if reply.offset_nanos < 0 {
                 tracing::info!("System clock is ahead of NTP time by {offset:?}");
             }
-            self.clock
-                .set(i64::try_from(reply.offset_nanos).unwrap_or(0));
+            let mut left = i64::try_from(reply.offset_nanos).unwrap_or(0);
             if self.settings.write_to_system {
-                match (self.write)(reply.server_time) {
-                    Ok(()) => tracing::info!("Sync system time success: {:?}", reply.server_time),
+                let now = SystemTime::now();
+                let time = if reply.offset_nanos < 0 {
+                    now - offset
+                } else {
+                    now + offset
+                };
+                match (self.write)(time) {
+                    Ok(()) => {
+                        tracing::info!("Sync system time success: {time:?}");
+                        left = 0;
+                    }
                     Err(err) => {
                         tracing::error!("Write time to system: {err}");
                         self.settings.write_to_system = false;
                     }
                 }
             }
+            self.clock.set(left);
             return Ok(());
         }
         Err(last)
@@ -233,7 +239,7 @@ impl Service {
 pub(crate) fn start(
     tasks: &Tasks,
     settings: NtpSettings,
-    env: Arc<DialEnv>,
+    env: CurrentEnv,
     clock: Arc<ClockOffset>,
     stop: CancellationToken,
 ) {
@@ -245,27 +251,6 @@ pub(crate) fn start(
         stop,
     };
     tasks.spawn_to_end(service.run());
-}
-
-#[cfg(test)]
-fn start_with(
-    handle: &tokio::runtime::Handle,
-    settings: NtpSettings,
-    env: Arc<DialEnv>,
-    clock: Arc<ClockOffset>,
-    write: SystemClockWriter,
-    stop: CancellationToken,
-) {
-    handle.spawn(
-        Service {
-            settings,
-            env,
-            clock,
-            write,
-            stop,
-        }
-        .run(),
-    );
 }
 
 #[cfg(test)]
@@ -286,6 +271,26 @@ mod tests {
     use concord_common::sync::lock;
 
     const HOUR: i64 = 3_600_000_000_000;
+
+    fn start_with(
+        handle: &tokio::runtime::Handle,
+        settings: NtpSettings,
+        env: CurrentEnv,
+        clock: Arc<ClockOffset>,
+        write: SystemClockWriter,
+        stop: CancellationToken,
+    ) {
+        handle.spawn(
+            Service {
+                settings,
+                env,
+                clock,
+                write,
+                stop,
+            }
+            .run(),
+        );
+    }
 
     struct NoResolver;
 
@@ -366,8 +371,8 @@ mod tests {
         reply
     }
 
-    fn env(nodes: Arc<dyn NodeDialer>) -> Arc<DialEnv> {
-        Arc::new(DialEnv {
+    fn env(nodes: Arc<dyn NodeDialer>) -> CurrentEnv {
+        let env = Arc::new(DialEnv {
             sockets: Arc::new(Sockets::new(Arc::new(NativePlatform::new()))),
             resolver: Arc::new(NoResolver),
             nodes,
@@ -376,7 +381,8 @@ mod tests {
             tcp_concurrent: false,
             ipv6: true,
             mesh: None,
-        })
+        });
+        Box::new(move || env.clone())
     }
 
     fn settings(server: &str, port: u16, via: &str, write: bool) -> NtpSettings {
@@ -431,6 +437,32 @@ mod tests {
         (nanos - want).abs() < 2_000_000_000
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_running_service_asks_through_the_environment_in_force() {
+        let via = |skew| {
+            env(Arc::new(ViaSkewed {
+                skew,
+                asked: Mutex::default(),
+            }))()
+        };
+        let current = Arc::new(Mutex::new(via(HOUR)));
+        let clock = Arc::new(ClockOffset::default());
+        let stop = CancellationToken::new();
+        let read = current.clone();
+        start_with(
+            &tokio::runtime::Handle::current(),
+            settings("ntp.test", 123, "hop", false),
+            Box::new(move || lock(&read).clone()),
+            clock.clone(),
+            recorder().0,
+            stop.clone(),
+        );
+        assert!(settled(&clock, |nanos| near(nanos, HOUR)).await);
+        *lock(&current) = via(-HOUR);
+        assert!(settled(&clock, |nanos| near(nanos, -HOUR)).await);
+        stop.cancel();
+    }
+
     #[test]
     fn the_wire_form_matches_the_rfc() {
         let packet = request(0x0102_0304_0506_0708);
@@ -471,7 +503,6 @@ mod tests {
             "{}",
             parsed.offset_nanos
         );
-        assert_eq!(parsed.server_time, server_clock);
     }
 
     #[tokio::test]
@@ -515,9 +546,9 @@ mod tests {
             write,
             stop.clone(),
         );
-        assert!(settled(&clock, |nanos| near(nanos, -HOUR)).await);
+        assert!(settled(&clock, |_| lock(&written).len() > 1).await);
+        assert_eq!(clock.nanos(), 0, "the correction was applied twice");
         let written = lock(&written).clone();
-        assert!(!written.is_empty());
         let behind = SystemTime::now().duration_since(written[0]).unwrap();
         assert!(behind > Duration::from_secs(3_500), "{behind:?}");
         stop.cancel();

@@ -13,15 +13,15 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::crypto::{Aead, Ctr};
 use super::padding::Padding;
-use super::record::{Encrypted, Session};
+use super::record::{Encrypted, Receive, Session};
 use super::wire::{
-    EXPIRED_NOISE_MAX, EXPIRED_NOISE_MIN, GapFlush, HASH32_LEN, IV_LEN, MAX_NONCE, MAX_RECORD_BODY,
-    MIN_PFS_LEN, MIN_RECORD_BODY, MLKEM768_CT_LEN, MLKEM768_SEED_LEN, PFS_EXCHANGE_LEN,
-    PFS_OFFER_LEN, PFS_SECRET_LEN, PfsOffer, PfsReply, SEALED_LEN_SIZE, SEALED_TICKET_SIZE,
-    TAG_LEN, TICKET_LEN, TicketWire, X25519_KEY_LEN, append_sealed, append_sealed_padding,
-    make_pfs_secret, unite_secrets, write_paced, x25519_agree, x25519_from_raw, x25519_public,
+    EXPIRED_NOISE_MAX, EXPIRED_NOISE_MIN, GapFlush, HASH32_LEN, IV_LEN, MAX_NONCE, MIN_PFS_LEN,
+    MLKEM768_CT_LEN, MLKEM768_SEED_LEN, PFS_EXCHANGE_LEN, PFS_OFFER_LEN, PFS_SECRET_LEN, PfsOffer,
+    PfsReply, SEALED_LEN_SIZE, SEALED_TICKET_SIZE, TAG_LEN, TICKET_LEN, TicketWire, X25519_KEY_LEN,
+    append_sealed, append_sealed_padding, make_pfs_secret, record_body_len, unite_secrets,
+    write_paced, x25519_agree, x25519_from_raw, x25519_public,
 };
-use super::{Mode, decode_raw_url_base64, invalid, parse_mlkem_public, parse_mode};
+use super::{Mode, Spec, invalid, parse_mlkem_public};
 use crate::ctx::BuildError;
 
 const TICKET_GRACE: Duration = Duration::from_secs(120);
@@ -168,24 +168,11 @@ impl Server {
     }
 
     fn parse_enabled(value: &str) -> io::Result<Self> {
-        let parts: Vec<_> = value.split('.').collect();
-        let ["mlkem768x25519plus", mode, seconds, segments @ ..] = parts.as_slice() else {
-            return Err(invalid("invalid decryption value"));
-        };
-        if segments.is_empty() {
-            return Err(invalid("invalid decryption value"));
-        }
-        let mode = parse_mode(mode)?;
-        let (seconds_from, seconds_to) = parse_seconds(seconds)?;
+        let spec = Spec::parse(value)?;
+        let (seconds_from, seconds_to) = parse_seconds(spec.resumption)?;
         let mut relays = Vec::new();
-        let mut padding = Vec::new();
         let mut relays_length = 0usize;
-        for part in segments {
-            if part.len() < 20 {
-                padding.push(*part);
-                continue;
-            }
-            let bytes = decode_raw_url_base64(part)?;
+        for bytes in spec.keys {
             let (key, public_bytes, wire_len) = match bytes.len() {
                 X25519_KEY_LEN => {
                     let raw: [u8; X25519_KEY_LEN] = bytes.as_slice().try_into().map_err(invalid)?;
@@ -219,16 +206,13 @@ impl Server {
                 hash,
             });
         }
-        if relays.is_empty() {
-            return Err(invalid("empty secret keys"));
-        }
         Ok(Self {
             relays,
             relays_length: relays_length - HASH32_LEN,
-            mode,
+            mode: spec.mode,
             seconds_from,
             seconds_to,
-            padding: Padding::parse(&padding)?,
+            padding: spec.padding,
             sessions: Mutex::default(),
         })
     }
@@ -317,13 +301,13 @@ impl Server {
         iv: &[u8; IV_LEN],
         nfs_key: &[u8; 32],
         sealed: &[u8; SEALED_LEN_SIZE],
-    ) -> io::Result<(Aead, bool, usize)> {
+    ) -> io::Result<(Aead, usize)> {
         for use_aes in [true, false] {
             let mut aead = Aead::new(iv, nfs_key, use_aes)?;
             let mut buf = sealed.to_vec();
             if aead.open(&mut buf, &[]).is_ok() {
                 let raw: [u8; 2] = buf.as_slice().try_into().map_err(invalid)?;
-                return Ok((aead, use_aes, usize::from(u16::from_be_bytes(raw))));
+                return Ok((aead, usize::from(u16::from_be_bytes(raw))));
             }
         }
         Err(invalid("failed to authenticate handshake length"))
@@ -335,12 +319,11 @@ impl Server {
         let (iv, nfs_key) = self.open_relays(&mut iv_and_relays)?;
         let mut sealed_len = [0u8; SEALED_LEN_SIZE];
         io.read_exact(&mut sealed_len).await?;
-        let (mut nfs_aead, use_aes, length) = Self::open_length(&iv, &nfs_key, &sealed_len)?;
+        let (mut nfs_aead, length) = Self::open_length(&iv, &nfs_key, &sealed_len)?;
         if length == SEALED_TICKET_SIZE {
-            self.handshake_0rtt(io, iv, nfs_key, &mut nfs_aead, use_aes)
-                .await
+            self.handshake_0rtt(io, iv, nfs_key, &mut nfs_aead).await
         } else {
-            self.handshake_1rtt(io, iv, nfs_key, &mut nfs_aead, use_aes, length)
+            self.handshake_1rtt(io, iv, nfs_key, &mut nfs_aead, length)
                 .await
         }
     }
@@ -351,7 +334,6 @@ impl Server {
         iv: [u8; IV_LEN],
         nfs_key: [u8; 32],
         nfs_aead: &mut Aead,
-        use_aes: bool,
     ) -> io::Result<Encrypted> {
         if !self.allows_0rtt() {
             return Err(invalid("0-RTT is not allowed"));
@@ -378,20 +360,20 @@ impl Server {
         };
         let united = unite_secrets(&pfs_key, &nfs_key);
         let server_random: [u8; IV_LEN] = rand::rng().random();
-        let send = Aead::new(&server_random, &united, use_aes)?;
-        let recv = Aead::new(&sealed_ticket, &united, use_aes)?;
+        let send = Aead::new(&server_random, &united, nfs_aead.uses_aes())?;
+        let recv = Aead::new(&sealed_ticket, &united, nfs_aead.uses_aes())?;
         Ok(Encrypted::new(
             io,
             Session {
                 united,
                 send,
-                recv: Some(recv),
-                aes: use_aes,
+                receive: Receive::Keyed {
+                    aead: recv,
+                    iv,
+                    padding: None,
+                },
                 iv: server_random,
-                recv_iv: Some(iv),
-                padding: None,
                 prewrite: server_random.to_vec(),
-                resume: None,
                 random: self.mode == Mode::Random,
             },
         ))
@@ -403,7 +385,6 @@ impl Server {
         iv: [u8; IV_LEN],
         nfs_key: [u8; 32],
         nfs_aead: &mut Aead,
-        use_aes: bool,
         length: usize,
     ) -> io::Result<Encrypted> {
         if length < MIN_PFS_LEN {
@@ -425,11 +406,11 @@ impl Server {
         let pfs_key: [u8; PFS_SECRET_LEN] = make_pfs_secret(mlkem_shared.as_ref(), &x_shared)?;
         let server_pfs_pub = PfsReply::encode(ct.as_ref(), &x25519_public(&server_x)?);
         let united = unite_secrets(&pfs_key, &nfs_key);
-        let mut send = Aead::new(&server_pfs_pub, &united, use_aes)?;
+        let mut send = Aead::new(&server_pfs_pub, &united, nfs_aead.uses_aes())?;
         let client_pfs_ctx = pfs_pub
             .get(..PFS_OFFER_LEN)
             .ok_or_else(|| invalid("short PFS public key"))?;
-        let recv = Aead::new(client_pfs_ctx, &united, use_aes)?;
+        let recv = Aead::new(client_pfs_ctx, &united, nfs_aead.uses_aes())?;
 
         let raw_ticket: [u8; TICKET_LEN] = rand::rng().random();
         let seconds = self.draw_ticket_seconds();
@@ -464,13 +445,13 @@ impl Server {
             Session {
                 united,
                 send,
-                recv: Some(recv),
-                aes: use_aes,
+                receive: Receive::Keyed {
+                    aead: recv,
+                    iv,
+                    padding: None,
+                },
                 iv: ticket,
-                recv_iv: Some(iv),
-                padding: None,
                 prewrite: Vec::new(),
-                resume: None,
                 random: self.mode == Mode::Random,
             },
         ))
@@ -525,15 +506,10 @@ fn parse_seconds(token: &str) -> io::Result<(u16, u16)> {
     Ok((from as u16, to as u16))
 }
 
-fn valid_record_header(h: &[u8]) -> bool {
-    let Some(&[b0, b1, b2, b3, b4]) = h.get(..5) else {
-        return false;
-    };
-    if b0 != 23 || b1 != 3 || b2 != 3 {
-        return false;
-    }
-    let len = usize::from(u16::from_be_bytes([b3, b4]));
-    (MIN_RECORD_BODY..=MAX_RECORD_BODY).contains(&len)
+fn starts_a_record(bytes: &[u8]) -> bool {
+    bytes
+        .first_chunk()
+        .is_some_and(|header| record_body_len(*header).is_some())
 }
 
 fn expired_ticket_noise() -> Vec<u8> {
@@ -542,10 +518,10 @@ fn expired_ticket_noise() -> Vec<u8> {
     let mut noise = vec![0u8; len];
     loop {
         rng.fill_bytes(&mut noise);
-        if !valid_record_header(&noise)
+        if !starts_a_record(&noise)
             && noise
                 .get(IV_LEN..)
-                .is_some_and(|tail| !valid_record_header(tail))
+                .is_some_and(|tail| !starts_a_record(tail))
         {
             return noise;
         }

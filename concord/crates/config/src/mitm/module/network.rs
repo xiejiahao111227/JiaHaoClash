@@ -3,10 +3,12 @@
 
 use std::net::IpAddr;
 
+use indexmap::IndexMap;
 use ipnetwork::IpNetwork;
 use serde::Serialize;
 
 use super::source::{ListMark, list_mark};
+use crate::dns::{UpstreamScheme, parse_upstream};
 use crate::hosts::SCRIPT_PREFIX;
 use crate::mitm::text::quote;
 
@@ -20,7 +22,7 @@ pub struct ListEdit {
 }
 
 impl ListEdit {
-    fn of(mark: ListMark, loon: bool, values: Vec<String>) -> ListEdit {
+    pub(super) fn of(mark: ListMark, loon: bool, values: Vec<String>) -> ListEdit {
         match mark {
             ListMark::Insert => ListEdit {
                 before: values,
@@ -42,20 +44,20 @@ impl ListEdit {
         }
     }
 
-    /// This edit, then `next` over its result.
-    pub fn then(self, next: ListEdit) -> ListEdit {
-        if next.replace {
-            return next;
-        }
-        let mut before = next.before;
-        before.extend(self.before);
-        let mut after = self.after;
-        after.extend(next.after);
-        ListEdit {
-            replace: self.replace,
-            before,
-            after,
-        }
+    /// `edits` as one, each made over the result of those ahead of it.
+    pub fn merged(edits: impl IntoIterator<Item = ListEdit>) -> Option<ListEdit> {
+        let mut edits: Vec<ListEdit> = edits.into_iter().collect();
+        let kept = edits.split_off(edits.iter().rposition(|edit| edit.replace).unwrap_or(0));
+        let replace = kept.first()?.replace;
+        let (before, after): (Vec<_>, Vec<_>) = kept
+            .into_iter()
+            .map(|edit| (edit.before, edit.after))
+            .unzip();
+        Some(ListEdit {
+            replace,
+            before: before.into_iter().rev().flatten().collect(),
+            after: after.into_iter().flatten().collect(),
+        })
     }
 }
 
@@ -110,11 +112,16 @@ enum Key {
     Bypass,
 }
 
+/// By domain, what it maps to and its line. A later line replaces an earlier one's in place.
+type Domains = IndexMap<String, (Vec<String>, u32)>;
+
 /// What a module's lines ask for, before Loon's and Surge's readings of an unmarked list are
 /// told apart.
 #[derive(Debug, Default)]
 pub(super) struct NetworkEdits {
     edits: Vec<(Key, ListMark, Vec<String>)>,
+    policy: Domains,
+    hosts: Domains,
     def: NetworkDef,
     /// A key only Loon writes.
     pub(super) loon: bool,
@@ -154,27 +161,32 @@ impl NetworkEdits {
             self.loon = true;
         }
         match key {
-            "dns-server" => self.edit(Key::PlainDns, mark, read(dns_server)?),
+            "dns-server" => self.edit(Key::PlainDns, mark, read(dns_server)?)?,
             "encrypted-dns-server" | "doh-server" | "doh3-server" | "doq-server" => {
-                self.edit(Key::EncryptedDns, mark, read(dns_server)?)
+                self.edit(Key::EncryptedDns, mark, read(dns_server)?)?
             }
-            "skip-proxy" => self.edit(Key::Bypass, mark, plain(&items)),
+            "skip-proxy" => self.edit(Key::Bypass, mark, plain(&items))?,
             "tun-excluded-routes" | "bypass-tun" => {
-                self.edit(Key::RouteExclude, mark, read(route)?)
+                self.edit(Key::RouteExclude, mark, read(route)?)?
             }
             "tun-included-routes" | "include-tun" => {
                 let routes = read(route)?;
                 self.def.route_address.extend(routes);
             }
-            "always-real-ip" | "real-ip" => self.edit(Key::FakeIpFilter, mark, plain(&items)),
+            "always-real-ip" | "real-ip" => self.edit(Key::FakeIpFilter, mark, plain(&items))?,
             _ => return Err(Refused::Setting),
         }
         self.def.lines.push(line);
         Ok(())
     }
 
-    fn edit(&mut self, key: Key, mark: ListMark, values: Vec<String>) {
+    /// An empty list, as an argument left empty makes one, would clear the profile's.
+    fn edit(&mut self, key: Key, mark: ListMark, values: Vec<String>) -> Result<(), Refused> {
+        if values.is_empty() {
+            return Err(Refused::Unreadable("no value".to_string()));
+        }
         self.edits.push((key, mark, values));
+        Ok(())
     }
 
     /// `domain = address[, address]`, `domain = alias` or `domain = server:<dns server>`.
@@ -190,9 +202,10 @@ impl NetworkEdits {
             .and_then(|_| value.get(7..))
         {
             let server = dns_server(server).ok_or_else(|| Refused::Unreadable(quote(server)))?;
-            put(&mut self.def.nameserver_policy, host, vec![server], line);
+            self.policy.insert(host.to_string(), (vec![server], line));
         } else if value.starts_with(SCRIPT_PREFIX) {
-            put(&mut self.def.hosts, host, vec![value.to_string()], line);
+            let script = vec![value.to_string()];
+            self.hosts.insert(host.to_string(), (script, line));
         } else {
             let targets: Vec<String> = value
                 .split(',')
@@ -206,7 +219,7 @@ impl NetworkEdits {
             {
                 return Err(Refused::Unreadable(quote(bad)));
             }
-            put(&mut self.def.hosts, host, targets, line);
+            self.hosts.insert(host.to_string(), (targets, line));
         }
         self.def.lines.push(line);
         Ok(())
@@ -217,59 +230,58 @@ impl NetworkEdits {
     pub(super) fn finish(self, loon: bool) -> NetworkDef {
         let NetworkEdits {
             edits,
+            policy,
+            hosts,
             mut def,
             loon: loon_key,
         } = self;
         let loon = loon || loon_key;
         let fold = |key: Key| {
-            edits
-                .iter()
-                .filter(|(each, ..)| *each == key)
-                .map(|(_, mark, values)| ListEdit::of(*mark, loon, values.clone()))
-                .reduce(ListEdit::then)
+            let of_key = edits.iter().filter(|(each, ..)| *each == key);
+            ListEdit::merged(
+                of_key.map(|(_, mark, values)| ListEdit::of(*mark, loon, values.clone())),
+            )
         };
         let plain = fold(Key::PlainDns);
         let encrypted = fold(Key::EncryptedDns);
         def.default_nameserver = match (&plain, &encrypted) {
-            (Some(plain), Some(_)) if !loon => Some(ListEdit {
-                replace: plain.replace,
-                before: plain
-                    .before
-                    .iter()
-                    .filter(|s| is_plain_dns(s))
-                    .cloned()
-                    .collect(),
-                after: plain
-                    .after
-                    .iter()
-                    .filter(|s| is_plain_dns(s))
-                    .cloned()
-                    .collect(),
-            }),
+            (Some(plain), Some(_)) if !loon => {
+                let kept = |servers: &[String]| -> Vec<String> {
+                    let usable = servers.iter().filter(|server| needs_no_lookup(server));
+                    usable.cloned().collect()
+                };
+                let (before, after) = (kept(&plain.before), kept(&plain.after));
+                (!before.is_empty() || !after.is_empty()).then_some(ListEdit {
+                    replace: plain.replace,
+                    before,
+                    after,
+                })
+            }
             _ => None,
         };
         def.nameserver = match (plain, encrypted) {
-            (Some(plain), Some(encrypted)) if loon => Some(plain.then(encrypted)),
+            (Some(plain), Some(encrypted)) if loon => ListEdit::merged([plain, encrypted]),
             (_, Some(encrypted)) => Some(encrypted),
             (plain, None) => plain,
         };
         def.fake_ip_filter = fold(Key::FakeIpFilter);
         def.route_exclude_address = fold(Key::RouteExclude);
         def.bypass_domain = fold(Key::Bypass);
+        def.nameserver_policy = entries(policy);
+        def.hosts = entries(hosts);
         def
     }
 }
 
-/// A later line for the same domain replaces an earlier one.
-fn put(list: &mut Vec<DomainEntry>, domain: &str, values: Vec<String>, line: u32) {
-    match list.iter_mut().find(|entry| entry.domain == domain) {
-        Some(entry) => (entry.values, entry.line) = (values, line),
-        None => list.push(DomainEntry {
-            domain: domain.to_string(),
+fn entries(domains: Domains) -> Vec<DomainEntry> {
+    domains
+        .into_iter()
+        .map(|(domain, (values, line))| DomainEntry {
+            domain,
             values,
             line,
-        }),
-    }
+        })
+        .collect()
 }
 
 fn is_host(text: &str) -> bool {
@@ -286,21 +298,32 @@ pub(super) fn dns_server(server: &str) -> Option<String> {
     if value == "system" || value == "syslib" {
         return Some("system://".to_string());
     }
-    if let Some(rest) = value.strip_prefix("h3://") {
-        let mark = if rest.contains('#') { '&' } else { '#' };
-        return Some(format!("https://{rest}{mark}h3=true"));
-    }
-    if let Some((scheme, rest)) = value.split_once("://")
-        && [
-            "udp", "tcp", "tls", "https", "http", "quic", "system", "dhcp", "rcode",
-        ]
-        .contains(&scheme)
-        && !rest.is_empty()
-        && !rest.contains(char::is_whitespace)
-    {
-        return Some(value.to_string());
-    }
-    plain_address(value).map(|_| value.to_string())
+    let written = match value.strip_prefix("h3://") {
+        Some(rest) => {
+            let mark = if rest.contains('#') { '&' } else { '#' };
+            format!("https://{rest}{mark}h3=true")
+        }
+        None => value.to_string(),
+    };
+    let upstream = parse_upstream(&written).ok()?;
+    let taken = match value.split_once("://") {
+        // An `easytier` server names a node of the profile, which no module can know.
+        Some((_, rest)) => {
+            upstream.scheme != UpstreamScheme::EasyTier
+                && !rest.is_empty()
+                && !rest.contains(char::is_whitespace)
+        }
+        None => plain_address(value).is_some(),
+    };
+    taken.then_some(written)
+}
+
+pub(super) fn bootstrap_server(server: &str) -> Option<String> {
+    dns_server(server).filter(|server| needs_no_lookup(server))
+}
+
+fn needs_no_lookup(server: &str) -> bool {
+    parse_upstream(server).is_ok_and(|upstream| upstream.is_pure_ip())
 }
 
 fn plain_address(value: &str) -> Option<IpAddr> {
@@ -325,10 +348,6 @@ fn is_port(text: &str) -> bool {
     !text.is_empty() && text.len() <= 5 && text.bytes().all(|b| b.is_ascii_digit())
 }
 
-fn is_plain_dns(server: &str) -> bool {
-    server == "system://" || plain_address(server).is_some()
-}
-
 /// A route as a CIDR; an address alone covers that host.
 fn route(text: &str) -> Option<String> {
     let value = text.trim();
@@ -336,7 +355,7 @@ fn route(text: &str) -> Option<String> {
         return value.parse::<IpNetwork>().ok().map(|_| value.to_string());
     }
     let address: IpAddr = value.parse().ok()?;
-    let bits = if address.is_ipv4() { 32 } else { 128 };
+    let bits = concord_common::cidr::width(address);
     Some(format!("{value}/{bits}"))
 }
 
@@ -397,6 +416,28 @@ mod tests {
             Some(servers(&["a.test", "b.test"]))
         );
         assert_eq!(def.lines, [2, 3, 4]);
+    }
+
+    #[test]
+    fn edits_apply_in_order_over_the_last_that_replaces() {
+        let mut edits = NetworkEdits::default();
+        for (line, value) in [
+            "%APPEND% dropped.test",
+            "a.test",
+            "%INSERT% b.test",
+            "%APPEND% c.test",
+            "%INSERT% d.test",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let line = u32::try_from(line).unwrap();
+            assert!(edits.read_general("skip-proxy", value, line).is_ok());
+        }
+        let edit = edits.finish(false).bypass_domain.unwrap();
+        assert!(edit.replace);
+        assert_eq!(edit.before, ["d.test", "b.test", "a.test"]);
+        assert_eq!(edit.after, ["c.test"]);
     }
 
     #[test]

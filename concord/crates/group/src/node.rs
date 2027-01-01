@@ -1,6 +1,8 @@
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use concord_common::{Outbound, OutboundInfo};
+use concord_config::members::Candidate;
 
 use crate::group::Group;
 use crate::health::NodeHealth;
@@ -13,11 +15,16 @@ pub struct Leaf {
 }
 
 impl Leaf {
+    /// The node keeps no idle connection until `Outbounds::refer_to` reaches it.
     pub fn new(outbound: Arc<dyn Outbound>, provider: Option<Arc<str>>) -> Arc<Leaf> {
+        if let Some(idle) = outbound.idle() {
+            idle.keep(false);
+        }
+        let available = outbound.unavailable().is_none();
         Arc::new(Leaf {
             outbound,
             provider,
-            health: NodeHealth::default(),
+            health: NodeHealth::new(available),
         })
     }
 
@@ -40,37 +47,11 @@ impl Leaf {
     pub fn health(&self) -> &NodeHealth {
         &self.health
     }
-}
 
-/// A node the core dropped as unsupported. It keeps its name so that anything
-/// still pointing at it is refused, and so that a group knows it lost a member.
-#[derive(Debug)]
-pub struct Ghost {
-    pub name: Arc<str>,
-    pub kind: Arc<str>,
-    pub reason: Arc<str>,
-    pub provider: Option<Arc<str>>,
-}
-
-/// A place in a member list: a node that works or one the core dropped.
-#[derive(Clone)]
-pub enum Item {
-    Live(Node),
-    Ghost(Arc<Ghost>),
-}
-
-impl Item {
-    pub fn name(&self) -> &Arc<str> {
-        match self {
-            Item::Live(node) => node.name(),
-            Item::Ghost(ghost) => &ghost.name,
-        }
-    }
-
-    pub fn type_name(&self) -> &str {
-        match self {
-            Item::Live(node) => node.type_name(),
-            Item::Ghost(ghost) => &ghost.kind,
+    pub(crate) fn wire_name(&self) -> Cow<'static, str> {
+        match self.outbound.unavailable() {
+            Some(why) => why.type_name.clone(),
+            None => self.info().kind.wire_name().into(),
         }
     }
 }
@@ -82,6 +63,10 @@ pub enum Node {
 }
 
 impl Node {
+    pub(crate) fn is_unavailable(&self) -> bool {
+        matches!(self, Node::Leaf(leaf) if leaf.outbound().unavailable().is_some())
+    }
+
     pub(crate) fn only_direct(&self) -> bool {
         match self {
             Node::Leaf(leaf) => leaf.info().kind.is_direct(),
@@ -97,9 +82,12 @@ impl Node {
     }
 
     /// The spelling the host compares: `Shadowsocks`, `Selector` and so on.
-    pub fn type_name(&self) -> &'static str {
+    pub fn type_name(&self) -> &str {
         match self {
-            Node::Leaf(leaf) => leaf.info().kind.wire_name(),
+            Node::Leaf(leaf) => match leaf.outbound().unavailable() {
+                Some(why) => &why.type_name,
+                None => leaf.info().kind.wire_name(),
+            },
             Node::Group(group) => group.type_name(),
         }
     }
@@ -124,5 +112,15 @@ impl Node {
             Node::Leaf(leaf) => leaf.provider(),
             Node::Group(_) => None,
         }
+    }
+}
+
+impl Candidate for Node {
+    fn name(&self) -> &str {
+        Node::name(self)
+    }
+
+    fn type_name(&self) -> &str {
+        Node::type_name(self)
     }
 }

@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, ready};
 
 use concord_common::sync::lock;
+use concord_common::tls_wire::Extensions;
 use concord_common::{BoxStream, Stream};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -12,8 +13,9 @@ use super::conn::{HMAC_HEADER, HmacSha1, new_hmac};
 use super::frames::{APPLICATION_DATA, FrameReader, HANDSHAKE, HEADER};
 use crate::http1::invalid;
 
-pub(super) const SERVER_HELLO: u8 = 2;
-pub(super) const SERVER_RANDOM_INDEX: usize = HEADER + 1 + 3 + 2;
+const SERVER_HELLO: u8 = 2;
+const EXT_SUPPORTED_VERSIONS: u16 = 43;
+const SERVER_RANDOM_INDEX: usize = HEADER + 1 + 3 + 2;
 pub(super) const RANDOM_SIZE: usize = 32;
 pub(super) const SESSION_ID_LENGTH_INDEX: usize = SERVER_RANDOM_INDEX + RANDOM_SIZE;
 
@@ -125,7 +127,6 @@ impl Stream for HashingRead {}
 pub(super) struct V3State {
     pub server_random: Option<[u8; RANDOM_SIZE]>,
     pub read_mac: Option<HmacSha1>,
-    pub is_tls13: bool,
     pub authorized: bool,
     pub leftover: usize,
 }
@@ -157,20 +158,15 @@ impl V3Tap {
         let mut state = lock(&self.state);
         match frame.first().copied() {
             Some(HANDSHAKE) => {
-                let hello = frame.get(HEADER) == Some(&SERVER_HELLO);
-                if hello
-                    && state.read_mac.is_none()
-                    && let Some(random) =
-                        frame.get(SERVER_RANDOM_INDEX..SERVER_RANDOM_INDEX + RANDOM_SIZE)
-                    && let Ok(random) = <[u8; RANDOM_SIZE]>::try_from(random)
+                if state.read_mac.is_none()
+                    && let Some(random) = server_random(&frame)
                 {
                     let mut mac = new_hmac(&self.password);
                     mac.update(&random);
                     self.key = kdf(&self.password, &random);
                     state.read_mac = Some(mac);
                     state.server_random = Some(random);
-                    state.is_tls13 = server_hello_is_tls13(&frame);
-                    state.authorized = !state.is_tls13;
+                    state.authorized = !server_hello_is_tls13(&frame);
                 }
             }
             Some(APPLICATION_DATA) => {
@@ -180,9 +176,7 @@ impl V3Tap {
                 {
                     let payload = frame.get(HMAC_HEADER..).unwrap_or_default();
                     mac.update(payload);
-                    let expected = mac.sum();
-                    let wire = frame.get(HEADER..HMAC_HEADER).unwrap_or_default();
-                    if expected.get(..wire.len()) != Some(wire) {
+                    if frame.get(HEADER..HMAC_HEADER) != Some(mac.tag().as_slice()) {
                         return Err(invalid(
                             "shadow-tls v3: HMAC mismatch, possible data corruption",
                         ));
@@ -213,6 +207,16 @@ pub(super) fn kdf(password: &[u8], server_random: &[u8]) -> [u8; 32] {
     hasher.finalize().into()
 }
 
+pub(super) fn server_random(frame: &[u8]) -> Option<[u8; RANDOM_SIZE]> {
+    if frame.first() != Some(&HANDSHAKE) || frame.get(HEADER) != Some(&SERVER_HELLO) {
+        return None;
+    }
+    frame
+        .get(SERVER_RANDOM_INDEX..SERVER_RANDOM_INDEX + RANDOM_SIZE)?
+        .try_into()
+        .ok()
+}
+
 pub(super) fn server_hello_is_tls13(frame: &[u8]) -> bool {
     let Some(&id_len) = frame.get(SESSION_ID_LENGTH_INDEX) else {
         return false;
@@ -225,31 +229,13 @@ pub(super) fn server_hello_is_tls13(frame: &[u8]) -> bool {
     else {
         return false;
     };
-    let Some(mut extensions) = frame.get(ext_len_at + 2..ext_len_at + 2 + usize::from(ext_len))
-    else {
-        return false;
-    };
-    while extensions.len() >= 4 {
-        let (Some(kind), Some(len)) = (
-            extensions
-                .get(..2)
-                .and_then(|b| <[u8; 2]>::try_from(b).ok()),
-            extensions
-                .get(2..4)
-                .and_then(|b| <[u8; 2]>::try_from(b).ok()),
-        ) else {
-            return false;
-        };
-        let len = usize::from(u16::from_be_bytes(len));
-        let Some(body) = extensions.get(4..4 + len) else {
-            return false;
-        };
-        if u16::from_be_bytes(kind) == 43 {
-            return body == [0x03, 0x04];
-        }
-        extensions = extensions.get(4 + len..).unwrap_or_default();
-    }
-    false
+    frame
+        .get(ext_len_at + 2..ext_len_at + 2 + usize::from(ext_len))
+        .into_iter()
+        .flat_map(Extensions::new)
+        .map_while(Result::ok)
+        .find(|(kind, _)| *kind == EXT_SUPPORTED_VERSIONS)
+        .is_some_and(|(_, body)| body == [0x03, 0x04])
 }
 
 impl AsyncRead for V3Tap {

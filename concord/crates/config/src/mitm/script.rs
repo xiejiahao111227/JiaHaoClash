@@ -3,24 +3,14 @@ use std::path::Path;
 
 use super::heads::{HeadConditionsDef, REQUEST_HEAD, RESPONSE_HEAD};
 use super::issue::LineError;
+use super::module::is_url;
 use super::pattern::check_pattern;
-use super::text::{quote, split_fields};
+use super::text::{key_value, quote, split_fields};
 
 pub const EVENT_NETWORK_CHANGED: &str = "network-changed";
 pub const EVENT_ENGINE_STARTED: &str = "engine-started";
 pub const EVENT_PROFILE_RELOADED: &str = "profile-reloaded";
 const LOON_NETWORK_CHANGED: &str = "network-changed";
-
-const SCRIPT_TYPES: &[&str] = &[
-    "http-request",
-    "http-response",
-    "cron",
-    "event",
-    "generic",
-    "dns",
-    "rule",
-    LOON_NETWORK_CHANGED,
-];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScriptKind {
@@ -36,6 +26,21 @@ pub enum ScriptKind {
 }
 
 impl ScriptKind {
+    const ALL: [ScriptKind; 7] = [
+        ScriptKind::HttpRequest,
+        ScriptKind::HttpResponse,
+        ScriptKind::Cron,
+        ScriptKind::Event,
+        ScriptKind::Generic,
+        ScriptKind::Rule,
+        ScriptKind::Dns,
+    ];
+
+    /// The kind a `type` names, `None` for one Concord does not run.
+    pub(crate) fn from_name(name: &str) -> Option<ScriptKind> {
+        Self::ALL.into_iter().find(|kind| kind.name() == name)
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             ScriptKind::HttpRequest => "http-request",
@@ -100,54 +105,77 @@ pub struct ScriptDef {
     pub argument: Option<serde_json::Value>,
 }
 
+impl ScriptDef {
+    /// With an empty `name` it takes its file's.
+    pub(crate) fn new(name: String, path: String, kind: ScriptKind) -> ScriptDef {
+        ScriptDef {
+            name,
+            path,
+            kind,
+            pattern: None,
+            conditions: HeadConditionsDef::default(),
+            requires_body: false,
+            body_mode: ScriptBodyMode::Text,
+            full_header: false,
+            max_size: 0,
+            cronexp: String::new(),
+            event: String::new(),
+            timeout: None,
+            argument: None,
+        }
+        .named()
+    }
+
+    pub(crate) fn named(mut self) -> ScriptDef {
+        if self.name.is_empty() {
+            self.name = file_name(&self.path);
+        }
+        self
+    }
+}
+
+fn file_name(path: &str) -> String {
+    let file = if is_url(path) {
+        path.split(['#', '?']).next().unwrap_or(path)
+    } else {
+        path
+    };
+    Path::new(file).file_name().map_or_else(
+        || path.to_string(),
+        |name| name.to_string_lossy().into_owned(),
+    )
+}
+
 type Params = HashMap<String, String>;
+
+/// Whether a script may be given this many seconds.
+pub(crate) fn is_timeout(seconds: &f64) -> bool {
+    *seconds > 0.0 && seconds.is_finite()
+}
+
+pub(crate) fn timeout(text: &str) -> Option<f64> {
+    text.parse().ok().filter(is_timeout)
+}
+
+pub(crate) fn max_size(text: &str) -> Option<i64> {
+    text.parse().ok().filter(|size| *size >= -1)
+}
 
 /// Reads Surge's line and Loon's legacy one.
 pub fn parse_script(line: &str) -> Result<ScriptDef, LineError> {
     let (name, kind, params) = split_script_line(line)?;
     let param = |key: &str| params.get(key).cloned().unwrap_or_default();
-    let kind = match kind.as_str() {
-        "http-request" => ScriptKind::HttpRequest,
-        "http-response" => ScriptKind::HttpResponse,
-        "cron" => ScriptKind::Cron,
-        "event" => ScriptKind::Event,
-        "generic" => ScriptKind::Generic,
-        "rule" => ScriptKind::Rule,
-        "dns" => ScriptKind::Dns,
-        other if SCRIPT_TYPES.contains(&other) => {
-            return Err(LineError::unsupported(format!(
-                "{other} scripts are not supported"
-            )));
+    let kind = ScriptKind::from_name(&kind).ok_or_else(|| match kind.as_str() {
+        LOON_NETWORK_CHANGED => {
+            LineError::unsupported(format!("{LOON_NETWORK_CHANGED} scripts are not supported"))
         }
-        other => return Err(LineError::unknown(format!("unknown type {}", quote(other)))),
-    };
+        _ => LineError::unknown(format!("unknown type {}", quote(&kind))),
+    })?;
     let path = param("script-path");
     if path.is_empty() {
         return Err(LineError::missing("script-path is missing"));
     }
-    let name = if name.is_empty() {
-        Path::new(&path)
-            .file_name()
-            .map(|base| base.to_string_lossy().into_owned())
-            .unwrap_or_else(|| path.clone())
-    } else {
-        name
-    };
-    let mut script = ScriptDef {
-        name,
-        path,
-        kind,
-        pattern: None,
-        conditions: HeadConditionsDef::default(),
-        requires_body: false,
-        body_mode: ScriptBodyMode::Text,
-        full_header: false,
-        max_size: 0,
-        cronexp: String::new(),
-        event: String::new(),
-        timeout: None,
-        argument: None,
-    };
+    let mut script = ScriptDef::new(name, path, kind);
     match kind {
         ScriptKind::HttpRequest | ScriptKind::HttpResponse => {
             script.read_http(&params, kind == ScriptKind::HttpResponse)?
@@ -173,10 +201,7 @@ pub fn parse_script(line: &str) -> Result<ScriptDef, LineError> {
         ScriptKind::Generic | ScriptKind::Rule | ScriptKind::Dns => {}
     }
     if let Some(text) = params.get("timeout") {
-        let seconds = text
-            .parse::<f64>()
-            .ok()
-            .filter(|seconds| *seconds > 0.0 && seconds.is_finite())
+        let seconds = timeout(text)
             .ok_or_else(|| LineError::invalid(format!("invalid timeout {}", quote(text))))?;
         script.timeout = Some(seconds);
     }
@@ -205,12 +230,8 @@ impl ScriptDef {
         self.body_mode = ScriptBodyMode::binary_if(script_bool(params, "binary-body-mode")?);
         self.full_header = script_bool(params, "full-header-mode")?;
         if let Some(text) = params.get("max-size") {
-            let size = text
-                .parse::<i64>()
-                .ok()
-                .filter(|size| *size >= -1)
+            self.max_size = max_size(text)
                 .ok_or_else(|| LineError::invalid(format!("invalid max-size {}", quote(text))))?;
-            self.max_size = size;
         }
         check_pattern(&pattern)?;
         self.pattern = Some(pattern);
@@ -230,7 +251,7 @@ pub(crate) fn split_script_line(line: &str) -> Result<(String, String, Params), 
         matches!(&parsed, Some(Ok(params)) if params.get("type").is_some_and(|t| !t.is_empty()));
     if !typed && let Some(at) = line.find([' ', '\t']).filter(|at| *at > 0) {
         let head = line.get(..at).unwrap_or_default().to_ascii_lowercase();
-        if SCRIPT_TYPES.contains(&head.as_str()) {
+        if ScriptKind::from_name(&head).is_some() || head == LOON_NETWORK_CHANGED {
             return split_legacy_script(&head, line.get(at..).unwrap_or_default());
         }
     }
@@ -311,9 +332,7 @@ fn script_params(text: &str) -> Result<Params, LineError> {
         if item.is_empty() {
             return Ok(());
         }
-        let (key, value) = item
-            .split_once('=')
-            .ok_or_else(|| LineError::syntax(format!("expected key=value, got {}", quote(item))))?;
+        let (key, value) = key_value(item)?;
         let mut value = value.trim().to_string();
         if value.len() >= 2 && value.starts_with('"') && value.ends_with('"') {
             value = value
@@ -321,7 +340,7 @@ fn script_params(text: &str) -> Result<Params, LineError> {
                 .unwrap_or_default()
                 .replace("\\\"", "\"");
         }
-        params.insert(key.trim().to_ascii_lowercase(), value);
+        params.insert(key.trim().to_string(), value);
         Ok(())
     };
     let bytes = text.as_bytes();

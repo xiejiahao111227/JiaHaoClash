@@ -51,7 +51,7 @@ pub(crate) struct TlsSpec {
 /// an unknown name is ignored, as `GetFingerprint` does. The deprecated uTLS names are read as
 /// the modern fingerprint the config warning names.
 fn parse_fingerprint(node: &str) -> Result<Option<ClientFingerprint>, &str> {
-    if node.is_empty() {
+    if matches!(node, "" | "none") {
         return Ok(None);
     }
     let node = deprecated_fingerprint(node).unwrap_or(node);
@@ -71,7 +71,7 @@ pub(crate) fn client_fingerprint(node: &str) -> Option<ClientFingerprint> {
 }
 
 pub(crate) fn has_client_fingerprint(node: &str) -> bool {
-    matches!(parse_fingerprint(node), Ok(Some(fp)) if fp != ClientFingerprint::None)
+    matches!(parse_fingerprint(node), Ok(Some(_)))
 }
 
 fn non_empty(text: &str) -> Option<String> {
@@ -98,15 +98,11 @@ pub(crate) fn tls_options(
             ..TlsOptions::default()
         });
     }
-    let (ech_config_list, ech_lookup) = match tls
-        .ech
-        .as_ref()
-        .filter(|ech| ech.enable && tls.jls.is_none())
-    {
+    let (ech_config_list, ech_lookup) = match tls.ech.as_ref().filter(|ech| ech.enable) {
         None => (None, None),
         Some(ech) if ech.config.is_empty() => {
             if !allow_ech_lookup {
-                return Err(BuildError::unsupported(
+                return Err(BuildError::unavailable(
                     "ech-opts without a config is not implemented for this connection",
                 ));
             }
@@ -128,38 +124,31 @@ pub(crate) fn tls_options(
             if !tls.enabled {
                 return Err(BuildError::invalid("REALITY requires TLS"));
             }
-            if fingerprint.is_none_or(|fp| fp == ClientFingerprint::None) {
-                return Err(BuildError::invalid(
+            if fingerprint.is_none() {
+                return Err(BuildError::unavailable(
                     "REALITY is based on uTLS, please set a client-fingerprint",
                 ));
             }
-            Some(RealityOptions::parse(
+            let parsed = RealityOptions::parse(
                 &reality.public_key,
                 &reality.short_id,
                 reality.support_x25519_mlkem768,
-            )?)
+            );
+            Some(parsed.map_err(|err| BuildError::invalid(err.to_string()))?)
         }
         _ => None,
     };
+    let (certificate, private_key) = client_pair(tls, ctx)?;
     Ok(TlsOptions {
         server_name: non_empty(&spec.sni),
         alpn: spec.alpn,
         tasks: Some(ctx.tasks.clone()),
         skip_cert_verify: tls.skip_cert_verify,
+        tls13_only: false,
         name_cert_verify: non_empty(&tls.name_cert_verify),
         fingerprint: non_empty(&tls.fingerprint),
-        certificate: client_identity(
-            "certificate",
-            &tls.certificate,
-            concord_tls::has_certificate_pem,
-            ctx,
-        )?,
-        private_key: client_identity(
-            "private-key",
-            &tls.private_key,
-            concord_tls::has_private_key_pem,
-            ctx,
-        )?,
+        certificate,
+        private_key,
         client_fingerprint: fingerprint,
         reality,
         jls: None,
@@ -179,7 +168,32 @@ fn client_identity(
     }
     crate::ctx::read_pem_or_file(ctx.home.as_deref(), value, is_valid_pem)
         .map(Some)
-        .map_err(|err| BuildError::invalid(format!("{field} {value}: {err}")))
+        .map_err(|err| BuildError::unavailable(format!("{field} cannot be read: {err}")))
+}
+
+fn client_pair(
+    tls: &TlsOpts,
+    ctx: &BuildCtx,
+) -> Result<(Option<String>, Option<String>), BuildError> {
+    let certificate = concord_tls::has_certificate_pem;
+    let key = concord_tls::has_private_key_pem;
+    Ok((
+        client_identity("certificate", &tls.certificate, certificate, ctx)?,
+        client_identity("private-key", &tls.private_key, key, ctx)?,
+    ))
+}
+
+/// For the node types whose TLS mihomo sets up while loading; on the others a dial finds the mistake.
+pub(crate) fn check_identity(tls: &TlsOpts, ctx: &BuildCtx) -> Result<(), BuildError> {
+    let wrong = |err: &dyn std::fmt::Display| BuildError::invalid(err.to_string());
+    let (certificate, private_key) = client_pair(tls, ctx).map_err(|err| wrong(&err))?;
+    let options = TlsOptions {
+        fingerprint: non_empty(&tls.fingerprint),
+        certificate,
+        private_key,
+        ..TlsOptions::default()
+    };
+    concord_tls::check_identity(&options).map_err(|err| wrong(&err))
 }
 
 pub(crate) fn connector(
@@ -198,6 +212,7 @@ pub(crate) fn connector(
 mod tests {
     use std::sync::Mutex;
 
+    use concord_config::mitm::modules::MITM_DIR;
     use concord_config::proxy::RealityOpts;
 
     use super::*;
@@ -238,7 +253,8 @@ mod tests {
         let outside = dir.path().parent().unwrap().join("id.pem");
         let err = tls_options(&tls(&outside.to_string_lossy()), spec(), &ctx, false).unwrap_err();
         assert!(
-            err.to_string().contains("not subpath of home directory"),
+            err.to_string()
+                .contains("path is outside the home directory"),
             "{err}"
         );
         // A path whose name contains "-----BEGIN" must still go through HomeDir confinement.
@@ -246,10 +262,13 @@ mod tests {
         let err =
             tls_options(&tls(&begin_outside.to_string_lossy()), spec(), &ctx, false).unwrap_err();
         assert!(
-            err.to_string().contains("not subpath of home directory"),
+            err.to_string()
+                .contains("path is outside the home directory"),
             "{err}"
         );
-        assert!(tls_options(&tls("mitm/ca.key"), spec(), &ctx, false).is_err());
+        let ca_key = format!("{MITM_DIR}/ca.key");
+        let err = tls_options(&tls(&ca_key), spec(), &ctx, false).unwrap_err();
+        assert!(err.to_string().contains("protected host state"), "{err}");
     }
 
     #[cfg(unix)]
@@ -306,6 +325,7 @@ mod tests {
     #[test]
     fn only_a_known_node_fingerprint_counts() {
         assert_eq!(client_fingerprint(""), None);
+        assert_eq!(client_fingerprint("none"), None);
         assert_eq!(client_fingerprint("nonsense"), None);
         assert_eq!(
             client_fingerprint("chrome"),
@@ -412,18 +432,16 @@ mod tests {
             }),
             ..TlsOpts::default()
         };
-        assert!(
-            tls_options(&tls(""), spec(), &test_ctx(), false)
-                .unwrap_err()
-                .is_unsupported()
-        );
+        assert!(matches!(
+            tls_options(&tls(""), spec(), &test_ctx(), false),
+            Err(BuildError::Unavailable(_))
+        ));
         let options = tls_options(&tls(""), spec(), &test_ctx(), true).unwrap();
         assert!(options.ech_config_list.is_none() && options.ech_lookup.is_some());
-        assert!(
-            !tls_options(&tls("!"), spec(), &test_ctx(), false)
-                .unwrap_err()
-                .is_unsupported()
-        );
+        assert!(matches!(
+            tls_options(&tls("!"), spec(), &test_ctx(), false),
+            Err(BuildError::Invalid(_))
+        ));
         let options = tls_options(&tls("AQID"), spec(), &test_ctx(), false).unwrap();
         assert_eq!(options.ech_config_list.as_deref(), Some(&[1u8, 2, 3][..]));
         assert!(options.ech_lookup.is_none());
@@ -548,7 +566,7 @@ mod tests {
     async fn concurrent_dials_keep_per_dial_ech_resolver_under_interleaving() {
         use concord_common::mesh::TAILSCALE;
         use concord_common::{Address, BoxStream, DialCx, NodeDialer, PacketSession};
-        use concord_config::{Capabilities, ProxyParse, parse_proxy};
+        use concord_config::{Capabilities, parse_proxy};
         use serde_json::json;
         use tokio::sync::Notify;
 
@@ -641,9 +659,7 @@ mod tests {
         ];
 
         for (label, node, expected_sni) in configs {
-            let Ok(ProxyParse::Ok(def)) =
-                parse_proxy(node.as_object().unwrap(), &Capabilities::full())
-            else {
+            let Ok(def) = parse_proxy(node.as_object().unwrap(), &Capabilities::full()) else {
                 panic!("{label}: failed to parse");
             };
             let outbound = crate::build_outbound(&def, &test_ctx()).unwrap();

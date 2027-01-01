@@ -10,11 +10,11 @@ use std::time::Duration;
 
 use concord_common::sync::lock;
 use concord_common::{
-    Change, CoreEvent, CoreOptions, EventSink, FindProcessMode, LogLevel, Origin, StateChange,
-    TunnelMode,
+    Change, CoreEvent, CoreOptions, EventSink, FindProcessMode, GeneralView, LogLevel, Origin,
+    Picks, StateChange, TunnelMode,
 };
 use concord_engine::{
-    Engine, EngineConfig, Failure, GeneralPatch, SetupRequest, TunPatch, UpdateRequest,
+    Credential, Engine, EngineConfig, Failure, GeneralPatch, SetupRequest, TunPatch, UpdateRequest,
 };
 use concord_platform::NativePlatform;
 use concord_test_support::notified_until;
@@ -72,7 +72,7 @@ impl Rig {
             .unwrap();
         std::fs::write(home.path().join("config.yaml"), config).unwrap();
         engine
-            .setup(SetupRequest {
+            .host_setup(SetupRequest {
                 source: concord_engine::ProfileSource::Working,
                 selected: BTreeMap::new(),
                 options: CoreOptions::default(),
@@ -150,12 +150,16 @@ async fn changes_carry_their_origin_and_are_numbered_in_the_order_they_took_effe
                 change: Change::Selected {
                     group: "G".into(),
                     proxy: "REJECT".into(),
+                    picks: general.picks.clone().map(Box::new),
                 },
             },
             StateChange {
                 seq: start + 2,
                 origin: Origin::Host,
-                change: Change::General(Box::new(general.clone())),
+                change: Change::General(Box::new(GeneralView {
+                    picks: None,
+                    ..general.clone()
+                })),
             },
         ]
     );
@@ -277,6 +281,7 @@ rules:
             change: Change::Selected {
                 group: "F".into(),
                 proxy: "slow".into(),
+                picks: rig.engine.general().await.unwrap().picks.map(Box::new),
             },
         }],
         "the pick is published before the probe, as mihomo stores it before it tests"
@@ -334,6 +339,12 @@ rules:
         .await
         .unwrap();
     let changes = rig.wait_taken(2).await;
+    let dropped = Picks {
+        label: None,
+        seq: 2,
+        selection: BTreeMap::new(),
+        changed: BTreeMap::from([("F".into(), 2)]),
+    };
     assert_eq!(
         changes,
         [
@@ -343,6 +354,12 @@ rules:
                 change: Change::Selected {
                     group: "F".into(),
                     proxy: "gone".into(),
+                    picks: Some(Box::new(Picks {
+                        seq: 1,
+                        selection: BTreeMap::from([("F".into(), "gone".into())]),
+                        changed: BTreeMap::from([("F".into(), 1)]),
+                        ..Picks::default()
+                    })),
                 },
             },
             StateChange {
@@ -351,12 +368,15 @@ rules:
                 change: Change::Selected {
                     group: "F".into(),
                     proxy: String::new(),
+                    picks: Some(Box::new(dropped.clone())),
                 },
             },
         ]
     );
+    let general = rig.engine.general().await.unwrap();
+    assert_eq!(general.picks, Some(dropped));
     assert!(
-        rig.engine.general().await.unwrap().selections.is_empty(),
+        general.selections.is_empty(),
         "a host that mirrors the picks must not put the dead one back"
     );
     rig.engine.shutdown().await;
@@ -389,13 +409,12 @@ fn patches() -> Vec<(&'static str, UpdateRequest)> {
         }),
         patch("unified-delay", |r| r.unified_delay = Some(true)),
         patch("authentication", |r| {
-            r.authentication = Some(vec!["user:pass".into()])
+            r.authentication = Credential::parse("user:pass").map(|user| vec![user])
         }),
         patch("geo-auto-update", |r| r.geo_auto_update = Some(true)),
         patch("geo-update-interval", |r| r.geo_update_interval = Some(12)),
         patch("geox-url", |r| {
-            r.geox_url
-                .insert("mmdb".into(), "http://127.0.0.1:1/mmdb".into());
+            r.geox_url.mmdb = Some("http://127.0.0.1:1/mmdb".into());
         }),
         patch("tun", |r| {
             r.tun = Some(TunPatch {
@@ -420,8 +439,9 @@ async fn every_setting_a_patch_moves_is_a_change_carrying_the_settings_in_force(
             .unwrap();
         seq += 1;
         assert_eq!(answered, seq, "{name} moved nothing");
-        let after = rig.engine.general().await.unwrap();
+        let mut after = rig.engine.general().await.unwrap();
         assert_ne!(before, after, "{name}");
+        assert!(after.picks.take().is_some(), "{name}");
         assert_eq!(
             rig.wait_taken(1).await,
             [StateChange {
@@ -439,7 +459,7 @@ async fn every_setting_a_patch_moves_is_a_change_carrying_the_settings_in_force(
 async fn standalone_restore_respects_membership_and_the_profile_switch() {
     let rig = Rig::new(SELECT).await;
     let apply = || {
-        rig.engine.setup(SetupRequest {
+        rig.engine.host_setup(SetupRequest {
             source: concord_engine::ProfileSource::Working,
             selected: BTreeMap::from([("G".to_string(), "REJECT".to_string())]),
             options: CoreOptions::default(),
@@ -485,7 +505,7 @@ async fn a_home_taken_again_after_another_is_read_from_its_own_selection_file() 
     let rig = Rig::new(SELECT).await;
     rig.engine.set_profile_controller(true);
     let apply = || {
-        rig.engine.setup(SetupRequest {
+        rig.engine.host_setup(SetupRequest {
             source: concord_engine::ProfileSource::Working,
             selected: BTreeMap::new(),
             options: CoreOptions::default(),
@@ -523,7 +543,7 @@ async fn an_unreadable_selection_file_does_not_prevent_apply_or_reload() {
     std::fs::create_dir(&file).unwrap();
     rig.engine.set_profile_controller(true);
     let apply = || {
-        rig.engine.setup(SetupRequest {
+        rig.engine.host_setup(SetupRequest {
             source: concord_engine::ProfileSource::Working,
             selected: BTreeMap::new(),
             options: CoreOptions::default(),
@@ -547,7 +567,7 @@ async fn restoring_a_provider_pick_publishes_a_core_selection_after_apply() {
     let rig = Rig::new(initial).await;
     rig.engine.set_profile_controller(true);
     let apply = || {
-        rig.engine.setup(SetupRequest {
+        rig.engine.host_setup(SetupRequest {
             source: concord_engine::ProfileSource::Working,
             selected: BTreeMap::new(),
             options: CoreOptions::default(),
@@ -586,7 +606,7 @@ proxy-groups: [{name: G, type: select, proxies: [DIRECT], use: [p]}]
         .find(|change| matches!(change.change, Change::Applied))
         .unwrap();
     let selected = changes.iter().find(|event| {
-        matches!(&event.change, Change::Selected { group, proxy } if group == "G" && proxy == "late")
+        matches!(&event.change, Change::Selected { group, proxy, .. } if group == "G" && proxy == "late")
     }).unwrap();
     assert_eq!(selected.origin, Origin::Core);
     assert!(selected.seq > applied.seq);

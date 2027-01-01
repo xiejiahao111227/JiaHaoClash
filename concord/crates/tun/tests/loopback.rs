@@ -9,10 +9,8 @@ use async_trait::async_trait;
 use concord_common::sync::lock;
 use concord_common::{Address, Network};
 use concord_netstack::icmp::{PACKET_TOO_BIG_MAX, build_packet_too_big};
-use concord_tun::testing::{FakeNet, fake_device, fake_queues};
-use concord_tun::{
-    Device, DnsConfig, DnsHijack, DnsMatcher, IpStack, NetStack, StackOptions, StackStats,
-};
+use concord_tun::testing::{FakeNet, fake_device, fake_queues, run_stack};
+use concord_tun::{Device, DnsConfig, DnsHijack, DnsMatcher, StackOptions, StackStats};
 use smoltcp::phy::ChecksumCapabilities;
 use smoltcp::wire::{Icmpv4Packet, Icmpv4Repr, Icmpv6Packet, Icmpv6Repr, IpProtocol};
 use support::{Seg, TcpPeer, TcpRx, UdpRx, channel_sink, parse_udp, split_ip, udp_packet, wrap_ip};
@@ -57,8 +55,7 @@ fn start_with(mut options: StackOptions, device: impl Device, net: FakeNet) -> H
     let stop = CancellationToken::new();
     options.mtu = 1500;
     let stats = Arc::clone(&options.stats);
-    let stack = NetStack::new(options);
-    let task = tokio::spawn(stack.run(device, sink, stop.clone()));
+    let task = tokio::spawn(run_stack(options, device, sink, stop.clone()));
     Harness {
         net,
         tcp,
@@ -220,6 +217,49 @@ async fn a_device_with_checksum_offload_takes_payloads_in_place() {
     h.shutdown().await;
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_device_that_fills_up_gets_each_segment_once_and_in_order() {
+    // Fewer slots than the initial window has segments, so the device refuses some.
+    let (device, net) = fake_device(4, 2048);
+    let (device, placed) = device.gathering();
+    let mut h = start_with(
+        StackOptions::new(concord_common::Tasks::current(
+            Default::default(),
+            Default::default(),
+        )),
+        device,
+        net,
+    );
+    let mut peer = TcpPeer::new("10.0.0.2:40000", "93.184.216.34:443");
+    handshake(&h.net, &mut peer).await;
+    net_data(&h.net, &mut peer, b"hello");
+    let (_, mut stream) = h.tcp.recv().await.unwrap();
+    let big: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+    let sent = big.clone();
+    let sender = tokio::spawn(async move {
+        stream.write_all(&sent).await.unwrap();
+        stream
+    });
+
+    let (mut got, mut segments) = (Vec::new(), 0);
+    while got.len() < big.len() {
+        let seg = next_seg(&h.net, &peer).await;
+        if !seg.payload.is_empty() {
+            assert_eq!(seg.seq, peer.ack, "a segment was lost, repeated or moved");
+            peer.absorb(&seg);
+            got.extend_from_slice(&seg.payload);
+            segments += 1;
+            h.net.inject(&peer.ack());
+        }
+    }
+
+    assert!(got == big);
+    let placed = placed.load(std::sync::atomic::Ordering::Relaxed);
+    assert!(0 < placed && placed < segments, "{placed} of {segments}");
+    drop(sender.await.unwrap());
+    h.shutdown().await;
+}
+
 fn net_data(net: &FakeNet, peer: &mut TcpPeer, payload: &[u8]) {
     assert!(net.inject(&peer.data(payload)));
 }
@@ -353,7 +393,7 @@ async fn segments_on_a_queue_that_does_not_own_the_connection_reach_it() {
         ))
     };
     let stats = Arc::clone(&options.stats);
-    let task = tokio::spawn(NetStack::new(options).run(device, sink, stop.clone()));
+    let task = tokio::spawn(run_stack(options, device, sink, stop.clone()));
     let (owner, other) = (&nets[0], &nets[1]);
 
     let mut peer = TcpPeer::new("10.0.0.2:40000", "93.184.216.34:80");
@@ -634,7 +674,7 @@ async fn udp_round_trip(client: &str, server: &str, batched: bool) {
     drop(packet);
 
     let from = Address::Socket(server);
-    poll_fn(|cx| reply.poll_write_back(cx, b"pong", &from))
+    poll_fn(|cx| reply.poll_write_back(cx, None, b"pong", &from))
         .await
         .unwrap();
     let raw = timeout(Duration::from_secs(2), h.net.take_vec())
@@ -691,7 +731,7 @@ async fn replies_waiting_on_a_full_device_neither_spin_nor_all_wake_for_one_slot
     let mut accepted = 0;
     for _ in 0..2 {
         while reply
-            .poll_write_back(&mut Context::from_waker(&filler), b"pong", &from)
+            .poll_write_back(&mut Context::from_waker(&filler), None, b"pong", &from)
             .is_ready()
         {
             accepted += 1;
@@ -706,7 +746,7 @@ async fn replies_waiting_on_a_full_device_neither_spin_nor_all_wake_for_one_slot
         let waker = Waker::from(Arc::clone(task));
         assert!(
             reply
-                .poll_write_back(&mut Context::from_waker(&waker), b"pong", &from)
+                .poll_write_back(&mut Context::from_waker(&waker), None, b"pong", &from)
                 .is_pending()
         );
     }
@@ -1064,5 +1104,93 @@ async fn a_packet_too_big_from_the_host_resends_at_the_path_size() {
         .expect("the segment the host refused was not resent");
     assert!(resent.len() <= path, "resent {} bytes", resent.len());
     drop(stream);
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn refused_ipv6_is_answered_at_once_and_reaches_nothing() {
+    let mut h = start(StackOptions {
+        refuse_ipv6: true,
+        ..with_dns()
+    });
+    let answer = async |net: &FakeNet| {
+        let taken = timeout(Duration::from_secs(2), net.take_vec()).await;
+        taken.expect("no answer from the stack")
+    };
+    for port in [443, 53] {
+        let mut six = TcpPeer::new("[fd00::2]:4000", &format!("[2001:db8::1]:{port}"));
+        h.net.inject(&six.syn());
+        let reset = six.parse(&answer(&h.net).await).unwrap();
+        assert!(reset.rst && !reset.syn);
+        assert_eq!(reset.ack, Some(six.seq));
+
+        let datagram = udp_packet(six.client, six.server, b"hello");
+        h.net.inject(&datagram);
+        let raw = answer(&h.net).await;
+        let (from, to, l4) = split_ip(&raw).unwrap();
+        assert_eq!((from, to), (six.server.ip(), six.client.ip()));
+        assert_eq!(&l4[..2], [1, 4], "port unreachable");
+        assert_eq!(&l4[8..], datagram);
+    }
+
+    // No multicast is answered, so what comes next is IPv4's.
+    let client = "[fd00::2]:4001".parse().unwrap();
+    let group = "[ff02::fb]:5353".parse().unwrap();
+    h.net.inject(&udp_packet(client, group, b"hello"));
+    let mut four = TcpPeer::new("10.0.0.2:4000", "1.1.1.1:443");
+    h.net.inject(&four.syn());
+    assert!(four.parse(&answer(&h.net).await).unwrap().syn);
+    assert!(h.udp.try_recv().is_err());
+    assert!(h.tcp.try_recv().is_err());
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn every_refusal_of_a_burst_is_answered() {
+    let h = start(StackOptions {
+        refuse_ipv6: true,
+        ..with_dns()
+    });
+    for port in 0..100 {
+        let mut peer = TcpPeer::new(&format!("[fd00::2]:{}", 4000 + port), "[2001:db8::1]:443");
+        let packet = match port % 2 {
+            0 => peer.syn(),
+            _ => udp_packet(peer.client, peer.server, b"hello"),
+        };
+        assert!(h.net.inject(&packet));
+    }
+    for answered in 0..100 {
+        let answer = timeout(Duration::from_secs(2), h.net.take_vec()).await;
+        assert!(answer.is_ok(), "{answered} of 100 were answered");
+    }
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_refusal_takes_no_place_in_a_full_table() {
+    let mut h = start(StackOptions {
+        refuse_ipv6: true,
+        limits: concord_tun::StackLimits {
+            tcp_flows: std::num::NonZeroUsize::new(1),
+            ..Default::default()
+        },
+        ..with_dns()
+    });
+    let mut four = TcpPeer::new("10.0.0.2:4000", "1.1.1.1:443");
+    h.net.inject(&four.syn());
+    let synack = next_seg(&h.net, &four).await;
+    assert!(synack.syn);
+    four.absorb(&synack);
+
+    let mut six = TcpPeer::new("[fd00::2]:4000", "[2001:db8::1]:443");
+    h.net.inject(&six.syn());
+    assert!(next_seg(&h.net, &six).await.rst);
+
+    h.net.inject(&four.ack());
+    let opened = timeout(Duration::from_secs(2), h.tcp.recv()).await;
+    assert_eq!(opened.unwrap().unwrap().0.src, four.client);
+
+    h.net.inject(&six.syn());
+    assert!(next_seg(&h.net, &six).await.rst);
     h.shutdown().await;
 }

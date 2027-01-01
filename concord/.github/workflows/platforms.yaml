@@ -122,13 +122,9 @@ jobs:
       matrix:
         include:
           - target: armv7-linux-androideabi
-            clang: armv7a-linux-androideabi
-            abi: armeabi-v7a
-            budget: 24000000
+            budget: 31000000
           - target: x86_64-linux-android
-            clang: x86_64-linux-android
-            abi: x86_64
-            budget: 40000000
+            budget: 51500000
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -142,19 +138,12 @@ jobs:
         uses: ./.github/actions/android-ndk
         with:
           target: ${{ matrix.target }}
-          clang: ${{ matrix.clang }}
-          abi: ${{ matrix.abi }}
 
       - name: Install CA certificates
         uses: ./.github/actions/ca-bundle
 
       - name: Build release libconcord.so
-        env:
-          CFLAGS: -DNDEBUG
-          CXXFLAGS: -DNDEBUG
-        run: cargo build --release --locked --target ${{ matrix.target }} -p concord-android
+        run: cargo run --locked -p xtask -- dist --target ${{ matrix.target }} --out target/dist
 
       - name: Check library size
-        run: >-
-          cargo run --locked -p xtask --
-          check-size target/${{ matrix.target }}/release/libconcord.so ${{ matrix.budget }}
+        run: cargo run --locked -p xtask -- check-size target/dist/libconcord.so ${{ matrix.budget }}

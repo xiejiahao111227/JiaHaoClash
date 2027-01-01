@@ -1,21 +1,22 @@
 use std::io;
+use std::pin::pin;
 use std::sync::Arc;
-use std::task::{Context, Poll, ready};
+use std::task::{Context, Poll};
 
 use bytes::Bytes;
+use concord_common::packet::{Take, poll_recv_lent};
 use concord_common::waiters::Ticket;
 use concord_common::{Address, PacketBuf, PacketSession, Tasks};
 use tokio::sync::mpsc;
-use tokio::sync::mpsc::error::TrySendError;
-use tokio::task::JoinHandle;
-use tokio_util::sync::PollSender;
+use tokio_util::sync::CancellationToken;
 
 use super::conn::{Counted, Live};
 use super::wire::{self, Fragment, Version};
-use crate::quic::InboxSlot;
+use crate::quic::{InboxSlot, poll_enqueue};
 
 const WRITER_QUEUE: usize = 64;
 
+/// A packet framed whole but for the id its turn in the queue gives it, and where it goes.
 type Outbound = (Vec<u8>, Address);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -31,83 +32,64 @@ pub(crate) struct Relay {
     pub(crate) max_packet: usize,
 }
 
-fn closed_pipe() -> io::Error {
-    io::Error::from(io::ErrorKind::BrokenPipe)
-}
-
 /// How one association sends, for a client and a server alike: a single bounded writer
 /// task owns the unique channel receiver and writes either QUIC datagrams (via
 /// `send_datagram_wait`) or one unidirectional stream per packet.
 pub(crate) struct Sender {
+    assoc: u32,
     relay: Relay,
     queue: mpsc::Sender<Outbound>,
-    task: JoinHandle<()>,
+    closed: CancellationToken,
 }
 
 impl Sender {
     pub(crate) fn new(assoc: u32, relay: Relay, conn: &quinn::Connection, tasks: &Tasks) -> Self {
-        Self::with_on_sent(assoc, relay, conn, tasks, || {})
+        let conn = conn.clone();
+        Self::start(assoc, relay, tasks, |jobs, closed| async move {
+            let written = write_queue(jobs, &conn, assoc, relay, &closed, || {}).await;
+            if written.is_ok()
+                && let Ok(mut stream) = conn.open_uni().await
+                && stream
+                    .write_all(&wire::dissociate(relay.version, assoc))
+                    .await
+                    .is_ok()
+            {
+                let _ = stream.finish();
+            }
+        })
     }
 
-    pub(crate) fn with_on_sent<F: Fn() + Send + 'static>(
+    /// Closed, it ends at once: a peer that grants no credit could otherwise pile up writers.
+    #[cfg(feature = "server")]
+    pub(crate) fn server(
         assoc: u32,
         relay: Relay,
         conn: &quinn::Connection,
         tasks: &Tasks,
-        on_sent: F,
+        on_sent: impl Fn() + Send + 'static,
     ) -> Self {
-        let (queue, mut jobs) = mpsc::channel::<Outbound>(WRITER_QUEUE);
         let conn = conn.clone();
-        let task = tasks.spawn(async move {
-            let mut packet_id: u16 = rand::random();
-            while let Some((data, dst)) = jobs.recv().await {
-                let packet = packet_id;
-                packet_id = packet_id.wrapping_add(1);
-                let wrote = match relay.mode {
-                    UdpMode::Datagram => {
-                        match send_native(&conn, assoc, relay, packet, &data, &dst).await {
-                            Ok(n) => n,
-                            Err(()) => break,
-                        }
-                    }
-                    UdpMode::UniStream => {
-                        let Ok(frame) = wire::packet(
-                            relay.version,
-                            &Fragment {
-                                assoc,
-                                packet,
-                                total: 1,
-                                id: 0,
-                                addr: Some(&dst),
-                                data: &data,
-                            },
-                        ) else {
-                            continue;
-                        };
-                        let Ok(mut stream) = conn.open_uni().await else {
-                            break;
-                        };
-                        match stream.write_all(&frame).await {
-                            Ok(()) => {
-                                let _ = stream.finish();
-                                frame.len()
-                            }
-                            Err(
-                                quinn::WriteError::Stopped(_) | quinn::WriteError::ClosedStream,
-                            ) => 0,
-                            Err(
-                                quinn::WriteError::ConnectionLost(_)
-                                | quinn::WriteError::ZeroRttRejected,
-                            ) => break,
-                        }
-                    }
-                };
-                if wrote > 0 {
-                    on_sent();
-                }
-            }
-        });
-        Sender { relay, queue, task }
+        Self::start(assoc, relay, tasks, |jobs, closed| async move {
+            let write = write_queue(jobs, &conn, assoc, relay, &closed, on_sent);
+            let _ = closed.run_until_cancelled(write).await;
+        })
+    }
+
+    fn start<F: Future<Output = ()> + Send + 'static>(
+        assoc: u32,
+        relay: Relay,
+        tasks: &Tasks,
+        writer: impl FnOnce(mpsc::Receiver<Outbound>, CancellationToken) -> F,
+    ) -> Self {
+        let (queue, jobs) = mpsc::channel::<Outbound>(WRITER_QUEUE);
+        let closed = CancellationToken::new();
+        tasks.spawn(writer(jobs, closed.clone()));
+        Sender {
+            assoc,
+            relay,
+            queue,
+            closed,
+        }
     }
 
     pub(crate) fn poll_send_with(
@@ -126,36 +108,22 @@ impl Sender {
                 "datagram larger than max-udp-relay-packet-size",
             )));
         }
-        if let Some(ticket) = ticket {
-            return ticket.with_held(
-                || PollSender::new(self.queue.clone()),
-                |place| {
-                    ready!(place.poll_reserve(cx)).map_err(|_| closed_pipe())?;
-                    let job = (data.to_vec(), dst.clone());
-                    Poll::Ready(place.send_item(job).map_err(|_| closed_pipe()))
-                },
-            );
-        }
-        match self.queue.try_reserve() {
-            Ok(place) => {
-                place.send((data.to_vec(), dst.clone()));
-                Poll::Ready(Ok(()))
-            }
-            Err(TrySendError::Full(())) => {
-                // By its null data: `will_wake` misses a no-op waker another crate made.
-                debug_assert!(
-                    cx.waker().data().is_null(),
-                    "a send that waits for a place holds a ticket"
-                );
-                Poll::Pending
-            }
-            Err(TrySendError::Closed(())) => Poll::Ready(Err(closed_pipe())),
-        }
+        poll_enqueue(&self.queue, cx, ticket, || {
+            let whole = Fragment {
+                assoc: self.assoc,
+                packet: 0,
+                total: 1,
+                id: 0,
+                addr: Some(dst),
+                data,
+            };
+            Ok((wire::packet(self.relay.version, &whole)?, dst.clone()))
+        })
     }
 
-    /// Aborts the writer task, dropping its unique receiver and waking parked senders.
+    /// Refuses further packets and wakes parked senders.
     pub(crate) fn close(&self) {
-        self.task.abort();
+        self.closed.cancel();
     }
 }
 
@@ -165,50 +133,100 @@ impl Drop for Sender {
     }
 }
 
+/// Returns once `closed` and the queue is written; an error once the connection is gone.
+async fn write_queue(
+    mut jobs: mpsc::Receiver<Outbound>,
+    conn: &quinn::Connection,
+    assoc: u32,
+    relay: Relay,
+    closed: &CancellationToken,
+    on_sent: impl Fn(),
+) -> Result<(), ()> {
+    let mut closing = pin!(closed.cancelled());
+    let mut open = true;
+    let mut packet_id: u16 = rand::random();
+    loop {
+        let job = tokio::select! {
+            biased;
+            job = jobs.recv() => job,
+            () = &mut closing, if open => {
+                open = false;
+                jobs.close();
+                continue;
+            }
+        };
+        let Some((mut frame, dst)) = job else {
+            return Ok(());
+        };
+        let packet = packet_id;
+        wire::set_packet_id(relay.version, &mut frame, packet);
+        packet_id = packet_id.wrapping_add(1);
+        let mut write = pin!(write_packet(conn, assoc, relay, packet, frame.into(), &dst));
+        let wrote = loop {
+            tokio::select! {
+                biased;
+                wrote = &mut write => break wrote,
+                () = &mut closing, if open => {
+                    open = false;
+                    jobs.close();
+                }
+            }
+        };
+        if wrote? > 0 {
+            on_sent();
+        }
+    }
+}
+
+/// The bytes written, 0 for a packet that cannot be sent; an error once the connection is gone.
+async fn write_packet(
+    conn: &quinn::Connection,
+    assoc: u32,
+    relay: Relay,
+    packet: u16,
+    frame: Bytes,
+    dst: &Address,
+) -> Result<usize, ()> {
+    if relay.mode == UdpMode::Datagram {
+        return send_native(conn, assoc, relay, packet, frame, dst).await;
+    }
+    let mut stream = conn.open_uni().await.map_err(|_| ())?;
+    let len = frame.len();
+    match stream.write_chunk(frame).await {
+        Ok(()) => {
+            let _ = stream.finish();
+            Ok(len)
+        }
+        Err(quinn::WriteError::Stopped(_) | quinn::WriteError::ClosedStream) => Ok(0),
+        Err(quinn::WriteError::ConnectionLost(_) | quinn::WriteError::ZeroRttRejected) => Err(()),
+    }
+}
+
 async fn send_native(
     conn: &quinn::Connection,
     assoc: u32,
     relay: Relay,
     packet: u16,
-    data: &[u8],
+    frame: Bytes,
     dst: &Address,
 ) -> Result<usize, ()> {
-    let whole = |addr: Option<&Address>| {
-        wire::packet(
-            relay.version,
-            &Fragment {
-                assoc,
-                packet,
-                total: 1,
-                id: 0,
-                addr,
-                data,
-            },
-        )
-    };
+    let len = frame.len();
     if relay.version == Version::V4 {
-        let Ok(frame) = whole(Some(dst)) else {
-            return Ok(0);
-        };
-        let len = frame.len();
-        return match conn.send_datagram_wait(Bytes::from(frame)).await {
+        return match conn.send_datagram_wait(frame).await {
             Ok(()) => Ok(len),
             Err(quinn::SendDatagramError::TooLarge) => Ok(0),
             Err(_) => Err(()),
         };
     }
+    let overhead = wire::v5_first_overhead(dst);
+    let data = frame.get(overhead..).unwrap_or_default();
     if data.len() <= relay.max_packet {
-        let Ok(frame) = whole(Some(dst)) else {
-            return Ok(0);
-        };
-        let len = frame.len();
-        match conn.send_datagram_wait(Bytes::from(frame)).await {
+        match conn.send_datagram_wait(frame.clone()).await {
             Ok(()) => return Ok(len),
             Err(quinn::SendDatagramError::TooLarge) => {}
             Err(_) => return Err(()),
         }
     }
-    let overhead = wire::v5_first_overhead(dst);
     let room = conn
         .max_datagram_size()
         .map_or(relay.max_packet, |size| size.saturating_sub(overhead))
@@ -247,10 +265,8 @@ async fn send_native(
 
 /// One UDP association of the client.
 pub(super) struct TuicPackets {
-    id: u32,
-    version: Version,
     sender: Sender,
-    live: Arc<Live>,
+    _live: Arc<Live>,
     incoming: InboxSlot,
     _count: Counted,
 }
@@ -262,29 +278,11 @@ impl TuicPackets {
             .register(relay.version)
             .ok_or_else(|| io::Error::other("tuic: no free association id"))?;
         Ok(TuicPackets {
-            id,
-            version: relay.version,
             sender: Sender::new(id, relay, &live.quic.conn, &live.quic.tasks),
-            live,
+            _live: live,
             incoming: InboxSlot::new(incoming),
             _count: count,
         })
-    }
-
-    fn dissociate(&self) {
-        if !self.incoming.close() {
-            return;
-        }
-        self.sender.close();
-        let frame = wire::dissociate(self.version, self.id);
-        let conn = self.live.quic.conn.clone();
-        self.live.quic.tasks.spawn_detached(async move {
-            if let Ok(mut stream) = conn.open_uni().await
-                && stream.write_all(&frame).await.is_ok()
-            {
-                let _ = stream.finish();
-            }
-        });
     }
 }
 
@@ -296,33 +294,44 @@ impl PacketSession for TuicPackets {
         pkt: &mut PacketBuf,
         dst: &Address,
     ) -> Poll<io::Result<()>> {
+        self.poll_send_slice(cx, ticket, &mut None, pkt.as_slice(), dst)
+    }
+
+    fn poll_send_slice(
+        &self,
+        cx: &mut Context<'_>,
+        ticket: Option<&mut Ticket>,
+        _copy: &mut Option<PacketBuf>,
+        payload: &[u8],
+        dst: &Address,
+    ) -> Poll<io::Result<()>> {
         if self.incoming.is_closed() {
-            return Poll::Ready(Err(closed_pipe()));
+            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
-        self.sender.poll_send_with(cx, ticket, pkt.as_slice(), dst)
+        self.sender.poll_send_with(cx, ticket, payload, dst)
     }
 
     fn poll_recv(&self, cx: &mut Context<'_>, buf: &mut PacketBuf) -> Poll<io::Result<Address>> {
-        self.incoming.poll_recv(cx, buf)
+        poll_recv_lent(self, cx, buf)
+    }
+
+    fn poll_lend(&self, cx: &mut Context<'_>, take: &mut Take<'_>) -> Poll<io::Result<()>> {
+        self.incoming
+            .poll_lend(cx, concord_quic::Inbox::poll_recv, take)
     }
 
     fn close(&self) {
-        self.dissociate();
-    }
-}
-
-impl Drop for TuicPackets {
-    fn drop(&mut self) {
-        self.dissociate();
+        self.incoming.close();
+        self.sender.close();
     }
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::disallowed_methods, reason = "unit tests")]
 pub(crate) fn test_packets(quic: concord_quic::QuicConn, relay: Relay) -> Arc<dyn PacketSession> {
-    let slot = super::conn::Slot::new(true);
+    let count = super::conn::Pool::new(true, 1).pick();
     let live = Arc::new(Live::from_quic(quic));
-    Arc::new(TuicPackets::new(live, relay, slot.count()).unwrap())
+    Arc::new(TuicPackets::new(live, relay, count).unwrap())
 }
 
 #[cfg(test)]
@@ -444,12 +453,13 @@ mod tests {
     use std::task::Waker;
     use std::time::Duration;
 
+    use concord_test_support::Watched;
     use quinn::VarInt;
+    use tokio::sync::oneshot::error::TryRecvError;
     use tokio_util::sync::CancellationToken;
     use tokio_util::task::TaskTracker;
 
     use super::*;
-    use crate::tuic::wire::Command;
 
     impl Sender {
         fn send_boxed<'a>(
@@ -472,14 +482,53 @@ mod tests {
 
     fn on_queue(queue: mpsc::Sender<Outbound>) -> Sender {
         Sender {
+            assoc: 1,
             relay: Relay {
                 version: Version::V5,
                 mode: UdpMode::UniStream,
                 max_packet: 1200,
             },
             queue,
-            task: tokio::spawn(std::future::pending()),
+            closed: CancellationToken::new(),
         }
+    }
+
+    fn framed(data: &[u8]) -> Vec<u8> {
+        let whole = Fragment {
+            assoc: 1,
+            packet: 0,
+            total: 1,
+            id: 0,
+            addr: Some(&Address::new("1.1.1.1", 53)),
+            data,
+        };
+        wire::packet(Version::V5, &whole).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_datagram_is_lent_from_where_it_arrived() {
+        let (client, _server, client_ep, _server_ep) = test_quic_pair(|_| {}).await;
+        let quic = concord_quic::QuicConn::new(client, client_ep, crate::testing::test_tasks());
+        let sessions = concord_quic::Sessions::<Address>::default();
+        let (id, inbox) = sessions.register(|_| Some(1)).unwrap();
+        let (queue, _jobs) = mpsc::channel(1);
+        let packets = TuicPackets {
+            sender: on_queue(queue),
+            _live: Arc::new(Live::from_quic(quic)),
+            incoming: InboxSlot::new(inbox),
+            _count: super::super::conn::Pool::new(true, 1).pick(),
+        };
+        let part = concord_quic::Fragment {
+            packet: 0,
+            index: 0,
+            total: 1,
+            addr: Some(Address::new("1.1.1.1", 53)),
+            data: Bytes::from_static(b"reply"),
+        };
+        sessions.deliver(id, part, Some);
+        let (data, from) = crate::testing::recv_in_place(&packets).await;
+        assert_eq!(data, b"reply");
+        assert_eq!(from, Address::new("1.1.1.1", 53));
     }
 
     #[derive(Default)]
@@ -505,7 +554,7 @@ mod tests {
         assert!(first.as_mut().poll(waits).is_pending());
         assert!(second.as_mut().poll(waits).is_pending());
 
-        assert_eq!(jobs.try_recv().unwrap().0, b"fills");
+        assert_eq!(jobs.try_recv().unwrap().0, framed(b"fills"));
         assert!(
             second.as_mut().poll(waits).is_pending(),
             "the later sender took the place"
@@ -515,9 +564,9 @@ mod tests {
             "a single attempt took the place"
         );
         assert!(matches!(first.as_mut().poll(waits), Poll::Ready(Ok(()))));
-        assert_eq!(jobs.try_recv().unwrap().0, b"first");
+        assert_eq!(jobs.try_recv().unwrap().0, framed(b"first"));
         assert!(matches!(second.as_mut().poll(waits), Poll::Ready(Ok(()))));
-        assert_eq!(jobs.try_recv().unwrap().0, b"second");
+        assert_eq!(jobs.try_recv().unwrap().0, framed(b"second"));
     }
 
     #[tokio::test]
@@ -541,7 +590,7 @@ mod tests {
         );
         assert!(second.as_mut().poll(waits).is_pending());
 
-        assert_eq!(jobs.try_recv().unwrap().0, b"fills");
+        assert_eq!(jobs.try_recv().unwrap().0, framed(b"fills"));
         woken.0.store(false, std::sync::atomic::Ordering::Relaxed);
         drop(first);
         assert!(
@@ -549,7 +598,7 @@ mod tests {
             "the place stayed with the dropped sender"
         );
         assert!(matches!(second.as_mut().poll(waits), Poll::Ready(Ok(()))));
-        assert_eq!(jobs.try_recv().unwrap().0, b"second");
+        assert_eq!(jobs.try_recv().unwrap().0, framed(b"second"));
     }
 
     #[tokio::test]
@@ -722,14 +771,16 @@ mod tests {
             .unwrap();
 
         let mut pieces = Vec::new();
+        let mut first;
         loop {
             let dgram = tokio::time::timeout(Duration::from_secs(5), server_conn.read_datagram())
                 .await
                 .expect("a piece of the packet was not sent")
                 .unwrap();
-            let Command::Packet(relayed) = wire::parse_command(Version::V5, &dgram).unwrap() else {
+            let Some(relayed) = wire::parse_datagram(Version::V5, &dgram).unwrap() else {
                 panic!("unexpected command");
             };
+            first = relayed.part.packet;
             pieces.push((relayed.part.index, relayed.part.data.to_vec()));
             if pieces.len() == usize::from(relayed.part.total) {
                 break;
@@ -746,10 +797,149 @@ mod tests {
             .await
             .expect("the packet after a refused one was not sent")
             .unwrap();
-        let Command::Packet(relayed) = wire::parse_command(Version::V5, &dgram).unwrap() else {
+        let Some(relayed) = wire::parse_datagram(Version::V5, &dgram).unwrap() else {
             panic!("unexpected command");
         };
         assert_eq!(&relayed.part.data[..], b"next");
+        assert_eq!(
+            relayed.part.packet,
+            first.wrapping_add(2),
+            "not numbered by its turn"
+        );
+    }
+
+    /// The peer's window is smaller than the packet, so quinn takes it in parts.
+    #[tokio::test]
+    async fn a_packet_on_its_own_stream_is_sent_from_its_own_memory() {
+        let limit = Duration::from_secs(5);
+        for stopped in [false, true] {
+            let (client, server, _client_ep, _server_ep) = test_quic_pair(|t| {
+                t.stream_receive_window(1024u32.into());
+            })
+            .await;
+            let relay = Relay {
+                version: Version::V5,
+                mode: UdpMode::UniStream,
+                max_packet: 1200,
+            };
+            let payload: Vec<u8> = (0..4096).map(|n| (n % 251) as u8).collect();
+            let (frame, mut released) = Watched::new(payload.clone());
+            let dst = Address::new("127.0.0.1", 53);
+            let frame = Bytes::from_owner(frame);
+            let mut write = pin!(write_packet(&client, 1, relay, 0, frame, &dst));
+            let mut stream = tokio::select! {
+                biased;
+                wrote = &mut write => panic!("written past the peer's window: {wrote:?}"),
+                stream = server.accept_uni() => stream.unwrap(),
+            };
+            if stopped {
+                stream.stop(0u32.into()).unwrap();
+                assert_eq!(tokio::time::timeout(limit, write).await.unwrap(), Ok(0));
+            } else {
+                // Checked in the poll that ends the write, before any acknowledgement of it.
+                let write = async { (write.await, released.try_recv()) };
+                let both = async { tokio::join!(write, stream.read_to_end(8192)) };
+                let ((wrote, held), got) = tokio::time::timeout(limit, both).await.unwrap();
+                assert_eq!(wrote, Ok(payload.len()));
+                assert_eq!(held, Err(TryRecvError::Empty), "copied");
+                assert_eq!(got.unwrap(), payload);
+            }
+            tokio::time::timeout(limit, released)
+                .await
+                .expect("the packet outlived its stream")
+                .unwrap_err();
+        }
+    }
+
+    /// The payloads the server gets of one association, in order, up to its dissociate.
+    async fn until_dissociated(conn: &quinn::Connection, mode: UdpMode) -> Vec<Vec<u8>> {
+        let mut got = Vec::new();
+        let ended = async {
+            loop {
+                let mut stream = conn.accept_uni().await.unwrap();
+                let frame = Bytes::from(stream.read_to_end(4096).await.unwrap());
+                match wire::parse_datagram(Version::V5, &frame).unwrap() {
+                    Some(relayed) => got.push(relayed.part.data.to_vec()),
+                    None => break,
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), ended)
+            .await
+            .expect("no dissociate came");
+        while mode == UdpMode::Datagram
+            && let Ok(Ok(frame)) =
+                tokio::time::timeout(Duration::from_millis(200), conn.read_datagram()).await
+        {
+            let Some(relayed) = wire::parse_datagram(Version::V5, &frame).unwrap() else {
+                panic!("unexpected command");
+            };
+            got.push(relayed.part.data.to_vec());
+        }
+        got
+    }
+
+    #[tokio::test]
+    async fn an_association_closed_right_after_its_sends_delivers_them_then_dissociates() {
+        for mode in [UdpMode::Datagram, UdpMode::UniStream] {
+            for dropped in [false, true] {
+                let (client_conn, server_conn, _client_ep, _server_ep) =
+                    test_quic_pair(|_| {}).await;
+                let relay = Relay {
+                    version: Version::V5,
+                    mode,
+                    max_packet: 1200,
+                };
+                let sender = Sender::new(7, relay, &client_conn, &crate::testing::test_tasks());
+                let dst = Address::new("1.1.1.1", 53);
+                let sent: Vec<Vec<u8>> = (0..WRITER_QUEUE).map(|i| vec![i as u8; 100]).collect();
+                for data in &sent {
+                    sender.send(data, &dst).await.unwrap();
+                }
+                sender.close();
+                let _open = (!dropped).then_some(sender);
+                let mut got = until_dissociated(&server_conn, mode).await;
+                got.sort_unstable();
+                assert_eq!(got, sent);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_closed_association_that_cannot_write_wakes_its_senders_and_ends_with_the_connection()
+    {
+        let (client_conn, _server_conn, _client_ep, _server_ep) = test_quic_pair(|t| {
+            t.max_concurrent_uni_streams(VarInt::from_u32(0));
+        })
+        .await;
+        let tracker = TaskTracker::new();
+        let tasks = Tasks::current(tracker.clone(), CancellationToken::new());
+        let relay = Relay {
+            version: Version::V5,
+            mode: UdpMode::UniStream,
+            max_packet: 1200,
+        };
+        let sender = Arc::new(Sender::new(7, relay, &client_conn, &tasks));
+        let dst = Address::new("1.1.1.1", 53);
+        let parked = tokio::spawn({
+            let (sender, dst) = (sender.clone(), dst.clone());
+            async move { while sender.send(b"queued", &dst).await.is_ok() {} }
+        });
+        while sender.queue.capacity() > 0 {
+            tokio::task::yield_now().await;
+        }
+        tokio::task::yield_now().await;
+        sender.close();
+        tokio::time::timeout(Duration::from_secs(5), parked)
+            .await
+            .expect("the close left a sender parked")
+            .unwrap();
+        assert_eq!(tracker.len(), 1, "the writer gave its queue up");
+        client_conn.close(VarInt::from_u32(0), b"");
+        tracker.close();
+        tokio::time::timeout(Duration::from_secs(5), tracker.wait())
+            .await
+            .expect("the writer outlived its connection");
     }
 
     #[tokio::test]
@@ -795,7 +985,7 @@ mod tests {
                 .await
                 .expect("timed out waiting for TUIC native datagrams")
                 .unwrap();
-            let Command::Packet(relayed) = wire::parse_command(Version::V5, &dgram).unwrap() else {
+            let Some(relayed) = wire::parse_datagram(Version::V5, &dgram).unwrap() else {
                 panic!("unexpected command");
             };
             if relayed.part.total == 1 {

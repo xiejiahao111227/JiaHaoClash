@@ -1,30 +1,32 @@
 use std::future::poll_fn;
 use std::io;
-use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll, ready};
+use std::time::Duration;
 
-use bytes::{Buf, BytesMut};
+use bytes::Buf;
+use concord_common::plugin::SimpleObfsMode;
 use concord_common::serve::{InboundCx, Peer, ServeFuture, StreamService};
-use concord_common::{Address, BoxStream, FlowMeta, InboundKind, Network, Stream};
+use concord_common::{Address, BoxStream, FlowMeta, InboundKind, Network, Stream, layered};
 use concord_config::listener::SnellServer;
-use concord_transport::{ObfsMode, wrap_simple_obfs_server};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use concord_transport::wrap_simple_obfs_server;
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::sync::oneshot;
 
 use super::front::AuthFront;
 use super::salt::SaltFilter;
-use super::{ServerError, bounded, obfs_mode, packets, user};
+use super::{ServerError, bounded, packets, user};
 use crate::snell::{
-    CONNECT, CONNECT_V2, Chunk, Decode, Encode, MAX_CHUNK, Opener, PING, PONG, PROTOCOL,
+    CONNECT, CONNECT_V2, Decode, Encode, Filled, Frames, MAX_CHUNK, Opener, PING, PONG, PROTOCOL,
     READ_CHUNK, REPLY_ERROR, REPLY_TUNNEL, Scheme, Sealer, SnellPackets, UDP, V6Mode, V6Opener,
-    V6Sealer,
+    V6Sealer, poll_wire,
 };
 use crate::util::invalid_data;
 
 const ERR_REMOTE_EOF: u8 = 0x65;
+const REUSE_IDLE: Duration = Duration::from_secs(30);
 
 enum CodecSpec {
     Legacy(Scheme),
@@ -35,7 +37,7 @@ pub(super) struct Snell {
     psk: Vec<u8>,
     codec: CodecSpec,
     udp: bool,
-    simple_obfs: Option<ObfsMode>,
+    simple_obfs: Option<SimpleObfsMode>,
     front: Option<AuthFront>,
     salts: Arc<SaltFilter>,
 }
@@ -46,15 +48,13 @@ pub(super) fn build(
     front: Option<AuthFront>,
 ) -> Result<Arc<Snell>, ServerError> {
     let psk = server.psk.as_bytes().to_vec();
-    let codec = match server.version {
-        1 => CodecSpec::Legacy(Scheme::Chacha),
-        2 | 3 => CodecSpec::Legacy(Scheme::Aes),
-        4 | 5 => CodecSpec::Legacy(Scheme::V4),
-        6 => CodecSpec::V6(
+    let codec = match (server.version, Scheme::of(server.version.into())) {
+        (6, _) => CodecSpec::V6(
             V6Mode::new(&server.psk, &server.mode)
                 .map_err(|err| ServerError::Invalid(err.to_string()))?,
         ),
-        other => {
+        (_, Some(scheme)) => CodecSpec::Legacy(scheme),
+        (other, None) => {
             return Err(ServerError::Invalid(format!(
                 "snell inbound version {other} is not supported"
             )));
@@ -64,7 +64,7 @@ pub(super) fn build(
         psk,
         codec,
         udp: server.udp,
-        simple_obfs: server.simple_obfs.map(obfs_mode),
+        simple_obfs: server.simple_obfs,
         front,
         salts: salts.clone(),
     }))
@@ -333,19 +333,10 @@ enum Request {
     },
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Filled {
-    Data,
-    Zero,
-    Eof,
-}
-
 struct SnellConn<E, D> {
     io: BoxStream,
     sealer: E,
-    opener: D,
-    input: BytesMut,
-    plain: BytesMut,
+    frames: Frames<D>,
     salt_checked: bool,
     salts: Arc<SaltFilter>,
 }
@@ -355,23 +346,14 @@ impl<E: Encode, D: Decode> SnellConn<E, D> {
         SnellConn {
             io,
             sealer,
-            opener,
-            input: BytesMut::new(),
-            plain: BytesMut::new(),
+            frames: Frames::new(opener),
             salt_checked: false,
             salts,
         }
     }
 
     fn into_packets(self, tasks: &concord_common::Tasks) -> SnellPackets<E, D> {
-        SnellPackets::server(
-            self.io,
-            self.sealer,
-            self.opener,
-            self.input,
-            self.plain,
-            tasks,
-        )
+        SnellPackets::server(self.io, self.sealer, self.frames, tasks)
     }
 
     fn check_salt(&mut self) -> io::Result<()> {
@@ -379,7 +361,7 @@ impl<E: Encode, D: Decode> SnellConn<E, D> {
             return Ok(());
         }
         self.salt_checked = true;
-        if let Some(salt) = self.opener.salt()
+        if let Some(salt) = self.frames.opener.salt()
             && !self.salts.record(&salt)
         {
             return Err(invalid_data("replayed snell salt"));
@@ -388,42 +370,25 @@ impl<E: Encode, D: Decode> SnellConn<E, D> {
     }
 
     fn poll_fill(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<Filled>> {
-        loop {
-            if !self.plain.is_empty() {
-                return Poll::Ready(Ok(Filled::Data));
-            }
-            match self.opener.open(&mut self.input, &mut self.plain)? {
-                Some(Chunk::Data) => {
-                    self.check_salt()?;
-                    continue;
-                }
-                Some(Chunk::Zero) => {
-                    self.check_salt()?;
-                    return Poll::Ready(Ok(Filled::Zero));
-                }
-                None => {}
-            }
-            let cap = if self.salt_checked {
+        if !self.frames.plain.is_empty() {
+            return Poll::Ready(Ok(Filled::Data));
+        }
+        let checked = self.salt_checked;
+        let len = ready!(self.frames.poll_frame(cx, &mut self.io, |opener, held| {
+            if checked {
                 READ_CHUNK
             } else {
-                self.opener.wanted(self.input.len()).min(READ_CHUNK)
-            };
-            let mut chunk = [0u8; READ_CHUNK];
-            let slice = if cap < chunk.len() {
-                chunk.split_at_mut(cap).0
-            } else {
-                &mut chunk[..]
-            };
-            let mut read = ReadBuf::new(slice);
-            ready!(Pin::new(&mut self.io).poll_read(cx, &mut read))?;
-            if read.filled().is_empty() {
-                if self.input.is_empty() && self.opener.at_chunk_boundary() {
-                    return Poll::Ready(Ok(Filled::Eof));
-                }
-                return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
+                opener.wanted(held).min(READ_CHUNK)
             }
-            self.input.extend_from_slice(read.filled());
+        }))?;
+        let Some(len) = len else {
+            return Poll::Ready(Ok(Filled::Eof));
+        };
+        if len > 0 {
+            self.frames.open(len)?;
         }
+        self.check_salt()?;
+        Poll::Ready(Ok(if len > 0 { Filled::Data } else { Filled::Zero }))
     }
 
     /// Whether plain bytes are at hand; `false` at a zero chunk or a clean end.
@@ -435,9 +400,7 @@ impl<E: Encode, D: Decode> SnellConn<E, D> {
         if !self.fill_plain().await? {
             return Ok(None);
         }
-        let byte = self.plain.first().copied().unwrap_or(0);
-        self.plain.advance(1);
-        Ok(Some(byte))
+        Ok(Some(self.frames.plain.get_u8()))
     }
 
     async fn read_exact(&mut self, mut dst: &mut [u8]) -> io::Result<()> {
@@ -445,12 +408,10 @@ impl<E: Encode, D: Decode> SnellConn<E, D> {
             if !self.fill_plain().await? {
                 return Err(io::ErrorKind::UnexpectedEof.into());
             }
-            let take = self.plain.len().min(dst.len());
-            if let (Some(src), Some(out)) = (self.plain.get(..take), dst.get_mut(..take)) {
-                out.copy_from_slice(src);
-            }
-            self.plain.advance(take);
-            dst = dst.get_mut(take..).unwrap_or_default();
+            let take = self.frames.plain.len().min(dst.len());
+            let (now, later) = dst.split_at_mut(take);
+            self.frames.plain.copy_to_slice(now);
+            dst = later;
         }
         Ok(())
     }
@@ -469,22 +430,21 @@ impl<E: Encode, D: Decode> SnellConn<E, D> {
     }
 
     async fn wait_next_wire_byte(&mut self) -> io::Result<bool> {
-        if !self.plain.is_empty() || !self.input.is_empty() || !self.opener.at_chunk_boundary() {
+        let frames = &mut self.frames;
+        if !frames.plain.is_empty()
+            || !frames.input.is_empty()
+            || !frames.opener.at_chunk_boundary()
+        {
             return Ok(true);
         }
-        let mut buf = [0u8; READ_CHUNK];
-        let n = tokio::time::timeout(concord_transport::server::IDLE, self.io.read(&mut buf))
+        let read = poll_fn(|cx| poll_wire(&mut frames.input, cx, &mut self.io, READ_CHUNK));
+        let n = tokio::time::timeout(REUSE_IDLE, read)
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "snell reuse idle timeout"))??;
-        if n == 0 {
-            return Ok(false);
-        }
-        self.input
-            .extend_from_slice(buf.get(..n).unwrap_or_default());
-        Ok(true)
+        Ok(n > 0)
     }
 
-    /// Waits up to `IDLE` for the first wire bytes of the next reused request, then bounds
+    /// Waits up to [`REUSE_IDLE`] for the first wire bytes of the next reused request, then bounds
     /// decrypting and reading the full request header with [`HANDSHAKE_TIMEOUT`].
     async fn read_next_request(&mut self) -> io::Result<Option<Request>> {
         if !self.wait_next_wire_byte().await? {
@@ -523,12 +483,8 @@ impl<E: Encode, D: Decode> SnellConn<E, D> {
                 self.read_exact(&mut port_bytes).await?;
                 let port = u16::from_be_bytes(port_bytes);
                 let host = String::from_utf8_lossy(&host_bytes);
-                let dst = match host.parse::<IpAddr>() {
-                    Ok(ip) => Address::Socket(SocketAddr::new(ip.to_canonical(), port)),
-                    Err(_) => Address::new(host.as_ref(), port),
-                };
                 Ok(Request::Tcp {
-                    dst,
+                    dst: Address::new(&host, port),
                     client_id,
                     mode: if command == CONNECT_V2 {
                         RequestMode::Reuse
@@ -570,12 +526,21 @@ struct FlowDone<E, D> {
     peer_zero: bool,
 }
 
+/// A connection on loan to a flow, and where it goes back to.
+type Lent<E, D> = (SnellConn<E, D>, oneshot::Sender<FlowDone<E, D>>);
+
 struct SnellFlowStream<E, D> {
-    conn: Option<SnellConn<E, D>>,
+    /// `None` only while it is dropped.
+    lent: Option<Lent<E, D>>,
     mode: RequestMode,
     write: FlowWrite,
     peer_zero: bool,
-    return_tx: Option<oneshot::Sender<FlowDone<E, D>>>,
+}
+
+fn conn<E, D>(lent: &mut Option<Lent<E, D>>) -> io::Result<&mut SnellConn<E, D>> {
+    lent.as_mut()
+        .map(|(conn, _)| conn)
+        .ok_or_else(|| io::ErrorKind::BrokenPipe.into())
 }
 
 impl<E, D> SnellFlowStream<E, D> {
@@ -585,49 +550,35 @@ impl<E, D> SnellFlowStream<E, D> {
         return_tx: oneshot::Sender<FlowDone<E, D>>,
     ) -> Self {
         SnellFlowStream {
-            conn: Some(conn),
+            lent: Some((conn, return_tx)),
             mode,
             write: FlowWrite::Idle {
                 reply: ReplyState::None,
                 scratch: Vec::new(),
             },
             peer_zero: false,
-            return_tx: Some(return_tx),
         }
     }
 
     fn drain(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let Some(conn) = self.conn.as_mut() else {
-            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
-        };
+        let conn = conn(&mut self.lent)?;
         let FlowWrite::Pending { buf, sent, after } = &mut self.write else {
             return Poll::Ready(Ok(()));
         };
-        while let Some(rest) = buf.get(*sent..).filter(|rest| !rest.is_empty()) {
-            let n = match ready!(Pin::new(&mut conn.io).poll_write(cx, rest)) {
-                Ok(n) => n,
-                Err(err) => {
-                    self.write.mark_failed();
-                    return Poll::Ready(Err(err));
-                }
-            };
-            if n == 0 {
-                self.write.mark_failed();
-                return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
-            }
-            *sent += n;
+        let drained = ready!(layered::poll_drain(&mut conn.io, cx, buf, sent));
+        if drained.is_ok() {
+            let (reply, scratch) = (*after, std::mem::take(buf));
+            self.write = FlowWrite::Idle { reply, scratch };
+        } else {
+            self.write.mark_failed();
         }
-        let reply = *after;
-        let mut scratch = std::mem::take(buf);
-        scratch.clear();
-        self.write = FlowWrite::Idle { reply, scratch };
-        Poll::Ready(Ok(()))
+        Poll::Ready(drained)
     }
 }
 
 impl<E, D> Drop for SnellFlowStream<E, D> {
     fn drop(&mut self) {
-        if let (Some(conn), Some(tx)) = (self.conn.take(), self.return_tx.take()) {
+        if let Some((conn, tx)) = self.lent.take() {
             let reply = match self.write {
                 FlowWrite::Idle { reply, .. } => reply,
                 FlowWrite::Pending { .. } => ReplyState::Failed,
@@ -651,17 +602,9 @@ impl<E: Encode, D: Decode> AsyncRead for SnellFlowStream<E, D> {
         if this.peer_zero {
             return Poll::Ready(Ok(()));
         }
-        let Some(conn) = this.conn.as_mut() else {
-            return Poll::Ready(Ok(()));
-        };
-        match ready!(conn.poll_fill(cx)) {
-            Ok(Filled::Data) => {
-                let take = conn.plain.len().min(buf.remaining());
-                buf.put_slice(conn.plain.get(..take).unwrap_or_default());
-                conn.plain.advance(take);
-            }
-            Ok(Filled::Zero) => this.peer_zero = true,
-            Ok(Filled::Eof) => {}
+        let conn = conn(&mut this.lent)?;
+        match ready!(conn.frames.poll_read(cx, &mut conn.io, buf)) {
+            Ok(filled) => this.peer_zero = filled == Filled::Zero,
             Err(err) => {
                 this.write.mark_failed();
                 return Poll::Ready(Err(err));
@@ -684,9 +627,7 @@ impl<E: Encode, D: Decode> AsyncWrite for SnellFlowStream<E, D> {
         ready!(this.drain(cx))?;
         let take = data.len().min(4 * MAX_CHUNK);
         let slice = data.get(..take).unwrap_or_default();
-        let Some(conn) = this.conn.as_mut() else {
-            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
-        };
+        let conn = conn(&mut this.lent)?;
         match this.write.idle_reply() {
             Some(ReplyState::None) => {
                 this.write.seal(ReplyState::Streaming, |out| {
@@ -712,9 +653,7 @@ impl<E: Encode, D: Decode> AsyncWrite for SnellFlowStream<E, D> {
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         ready!(this.drain(cx))?;
-        let Some(conn) = this.conn.as_mut() else {
-            return Poll::Ready(Ok(()));
-        };
+        let conn = conn(&mut this.lent)?;
         Pin::new(&mut conn.io).poll_flush(cx)
     }
 
@@ -725,16 +664,12 @@ impl<E: Encode, D: Decode> AsyncWrite for SnellFlowStream<E, D> {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         };
         if let Finalize::Send(tail) = reply.finalize(this.mode) {
-            let Some(conn) = this.conn.as_mut() else {
-                return Poll::Ready(Ok(()));
-            };
+            let conn = conn(&mut this.lent)?;
             this.write
                 .seal(ReplyState::Sent, |out| tail.seal(&mut conn.sealer, out))?;
         }
         ready!(this.drain(cx))?;
-        let Some(conn) = this.conn.as_mut() else {
-            return Poll::Ready(Ok(()));
-        };
+        let conn = conn(&mut this.lent)?;
         if this.mode == RequestMode::Reuse {
             Pin::new(&mut conn.io).poll_flush(cx)
         } else {

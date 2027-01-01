@@ -1,3 +1,5 @@
+use concord_common::plugin::ShadowTlsVersion;
+use concord_common::xhttp::{DataPlacement, IdPlacement, PaddingPlacement};
 use serde_json::{Value, json};
 
 use super::*;
@@ -5,8 +7,11 @@ use crate::Map;
 use crate::report::LoadReport;
 
 mod jls;
+mod masque;
+mod naive;
 mod reality;
 mod shadowquic;
+mod trusttunnel;
 
 fn maps(items: Value) -> Vec<Map> {
     items
@@ -298,7 +303,7 @@ fn a_shadow_tls_block_is_read_as_mihomo_decodes_it() {
     else {
         panic!("shadow-tls security")
     };
-    assert_eq!(shadow.version, 3);
+    assert_eq!(shadow.version, ShadowTlsVersion::V3);
     assert_eq!(
         shadow.users,
         [
@@ -341,7 +346,7 @@ fn a_shadow_tls_block_is_read_as_mihomo_decodes_it() {
         json!({"enable": true, "version": "1", "handshake": {"dest": "a.test:443"},
         "handshake-for-server-name": {"b.test": {"dest": ""}}, "wildcard-sni": "any"}),
     );
-    assert_eq!(v1.version, 1);
+    assert_eq!(v1.version, ShadowTlsVersion::V1);
     assert!(v1.handshake_for_server_name.is_empty());
     assert_eq!(v1.wildcard_sni, WildcardSni::Off);
     for listener in [
@@ -675,8 +680,8 @@ fn a_tuic_listener_reads_tokens_users_and_its_own_certificate() {
     assert_eq!(server.users["b831381d-6324-4d53-ad4f-8cda48b30811"], "pw");
     assert!(server.tls.certificate.is_empty() && server.tls.private_key.is_empty());
     assert_eq!(
-        (server.congestion.as_str(), server.bbr_profile.as_str()),
-        ("bbr", "aggressive")
+        (server.congestion, server.bbr_profile),
+        (Congestion::Bbr, BbrProfile::Aggressive)
     );
     assert_eq!((server.max_idle_ms, server.auth_timeout_ms), (20000, 0));
     assert!(
@@ -830,7 +835,7 @@ fn tuic_server_becomes_a_default_listener_on_each_address() {
         panic!("tuic")
     };
     assert_eq!(server.tls.client_auth, ClientAuth::None);
-    assert!(server.bbr_profile.is_empty());
+    assert_eq!(server.bbr_profile, BbrProfile::Standard);
 
     let (defs, _) = general(json!({"enable": false, "listen": ":10443"}));
     assert!(defs.listeners.is_empty());
@@ -1134,7 +1139,7 @@ fn a_snell_listener_reads_versions_obfs_and_validates_v6_options() {
 
     assert!(error(json!([{"name": "s", "type": "snell"}])).contains("psk"));
     assert!(
-        skipped(json!({"name": "s", "type": "snell", "psk": "pw", "version": 7}))
+        error(json!([{"name": "s", "type": "snell", "psk": "pw", "version": 7}]))
             .contains("version 7")
     );
     assert!(
@@ -1276,55 +1281,62 @@ fn a_mieru_listener_parses_options_and_validates_fields() {
             .contains("users")
     );
     assert!(
-        skipped(json!({
+        error(json!([{
             "name": "m", "type": "mieru", "port": 2014,
             "transport": "QUIC", "users": {"a": "b"},
-        }))
+        }]))
         .contains("TCP or UDP")
     );
     assert!(
-        skipped(json!({
+        error(json!([{
             "name": "m", "type": "mieru",
             "transport": "TCP", "users": {"a": "b"},
-        }))
+        }]))
         .contains("port is not set")
     );
     assert!(
-        skipped(json!({
+        error(json!([{
             "name": "m", "type": "mieru", "port": 2014,
             "transport": "TCP", "users": {},
-        }))
+        }]))
         .contains("users is empty")
     );
     assert!(
-        skipped(json!({
+        error(json!([{
             "name": "m", "type": "mieru", "port": 2014,
             "transport": "TCP", "users": {"": "b"},
-        }))
+        }]))
         .contains("username is empty")
     );
     assert!(
-        skipped(json!({
+        error(json!([{
             "name": "m", "type": "mieru", "port": 2014,
             "transport": "TCP", "users": {"a": ""},
-        }))
+        }]))
         .contains("password is empty")
     );
     let long = "x".repeat(65);
     assert!(
-        skipped(json!({
+        error(json!([{
             "name": "m", "type": "mieru", "port": 2014,
             "transport": "TCP", "users": {long: "b"},
-        }))
+        }]))
         .contains("64 bytes")
     );
     assert!(
-        skipped(json!({
+        error(json!([{
             "name": "m", "type": "mieru", "port": 2014,
             "transport": "TCP", "users": {"a": "x".repeat(65)},
-        }))
+        }]))
         .contains("64 bytes")
     );
+    for pattern in ["%%%", "CA==", "GgIQZQ=="] {
+        let refused = error(json!([{
+            "name": "m", "type": "mieru", "port": 2014,
+            "transport": "TCP", "users": {"a": "b"}, "traffic-pattern": pattern,
+        }]));
+        assert!(refused.contains("traffic-pattern"), "{refused}");
+    }
     assert!(
         skipped(json!({
             "name": "m", "type": "mieru", "port": 2014,
@@ -1510,13 +1522,13 @@ fn vless_xhttp_config_reads_all_fields_and_validates_mode_and_ranges() {
     assert!(xh.x_padding_obfs_mode);
     assert_eq!(xh.x_padding_key, "pad");
     assert_eq!(xh.x_padding_header, "X-Pad");
-    assert_eq!(xh.x_padding_placement, "header");
+    assert_eq!(xh.x_padding_placement, PaddingPlacement::Header);
     assert_eq!(xh.x_padding_method, "tokenish");
-    assert_eq!(xh.session_placement, "header");
+    assert_eq!(xh.session_placement, IdPlacement::Header);
     assert_eq!(xh.session_key, "X-Sid");
-    assert_eq!(xh.seq_placement, "cookie");
+    assert_eq!(xh.seq_placement, IdPlacement::Cookie);
     assert_eq!(xh.seq_key, "seq_k");
-    assert_eq!(xh.uplink_data_placement, "cookie");
+    assert_eq!(xh.uplink_data_placement, DataPlacement::Cookie);
     assert_eq!(xh.uplink_data_key, "data");
     assert!(xh.no_sse_header);
     assert_eq!(xh.sc_stream_up_server_secs, Range::new(10, 30));
@@ -1548,6 +1560,10 @@ fn vless_xhttp_config_reads_all_fields_and_validates_mode_and_ranges() {
         ("sc-max-buffered-posts", "0"),
         ("sc-max-each-post-bytes", "0"),
         ("sc-stream-up-server-secs", "bad"),
+        ("x-padding-placement", "bad"),
+        ("session-placement", "bad"),
+        ("seq-placement", "bad"),
+        ("uplink-data-placement", "bad"),
     ] {
         assert!(
             skipped(json!({

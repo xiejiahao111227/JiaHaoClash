@@ -2,10 +2,11 @@
 //! profile takes them from the profile; one that a host drives takes them from the host's
 //! request and from nothing else.
 
+use std::net::SocketAddr;
+
 use concord_common::mesh::InboundPorts;
-use concord_config::general::General;
 use concord_config::{ConfigError, Profile};
-use concord_inbound::{HeldPort, held_ports};
+use concord_inbound::{HeldPort, NamedListener, held_ports};
 
 use crate::apply::{Applied, listen_spec};
 use crate::error::Failure;
@@ -15,7 +16,7 @@ use crate::views::WarningView;
 #[path = "peer_ports_tests.rs"]
 mod tests;
 
-/// What an apply's request says about peer ports.
+/// What an apply's request says about peer ports, and beside its profile.
 #[derive(Default)]
 pub struct PeerAdmission {
     /// The whole table of a host that drives the core. A core that owns its profile ignores it.
@@ -26,6 +27,10 @@ pub struct PeerAdmission {
     /// What a host's request changes of where its controller listens and the secret it opens
     /// with; saved with the apply but for the secret. A replay's opens with the secret it gives.
     pub host_controller: crate::accepted::ControllerPatch,
+    /// The number of the last pick its own reflect: a group picked or cleared later in a config
+    /// of the same label stays as it is.
+    pub selection_seq: Option<u64>,
+    pub label: Option<String>,
 }
 
 pub(super) enum Source<'a> {
@@ -63,18 +68,24 @@ impl Source<'_> {
 
 /// Refuses a table that lists a port this core's own listeners hold: peers would reach the
 /// core itself, as a client on loopback. Every commit asks it of what it puts in force: an
-/// apply of its candidate, a patch of `applied` with the settings it patched into `general`,
-/// and both of the controller address that stands once they commit.
+/// apply of its candidate, a patch of the config it makes, and both of the controller address
+/// that stands once they commit. A start asks it of the system proxy's address it brings.
 pub(super) fn refuse_own_ports(
     applied: &Applied,
-    general: &General,
     controller: &str,
+    system_proxy: Option<SocketAddr>,
 ) -> Result<(), Failure> {
     let listed = &applied.peer_ports;
     if listed.is_empty() || applied.mesh.is_none() {
         return Ok(());
     }
-    let mut held = held_ports(&listen_spec(general), &applied.inbounds.listeners);
+    let spec = listen_spec(&applied.general);
+    let mut listeners = applied.inbounds.listeners.clone();
+    listeners.extend(system_proxy.map(|address| NamedListener {
+        label: "system proxy".to_owned(),
+        ..NamedListener::system_proxy(address, spec.mixed_port.unwrap_or(0))
+    }));
+    let mut held = held_ports(&spec, &listeners);
     let named = |label: &str, address: &str, udp: bool| {
         let port = address.rsplit_once(':')?.1.parse::<u16>().ok()?;
         (port != 0).then(|| HeldPort {

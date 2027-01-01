@@ -9,6 +9,7 @@ use tokio::sync::mpsc;
 
 use super::super::transport::{Carrier, WireFactory};
 use super::*;
+use crate::stack::net::StackTunnel as _;
 use crate::testing::{Tracked, capture_errors, test_tasks};
 
 struct MemoryWire {
@@ -88,7 +89,6 @@ async fn memory_pair(
         &StackConfig {
             addrs: vec![SERVER_TUNNEL_IP.into()],
             mtu: 1408,
-            gso: false,
         },
         None,
         &test_tasks(),
@@ -105,6 +105,7 @@ async fn memory_pair(
             Default::default(),
             None,
             Default::default(),
+            1408,
         ))
         .with_ip_pair(wired.send, wired.recv)
         .with_private_key(server_secret)
@@ -129,7 +130,7 @@ async fn memory_pair(
 async fn retire_without_traffic(outbound: &WireGuard) {
     let old = outbound.shared.current().expect("the echo built a tunnel");
     assert_eq!(
-        old.stack.active(),
+        old.net().stack.active(),
         0,
         "the echo must have released its flow"
     );

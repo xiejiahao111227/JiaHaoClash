@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use concord_common::{Address, DialCx, Initiator, Outbound, Tasks};
 use concord_config::proxy::ProxyKind;
-use concord_config::{Capabilities, ProxyParse, parse_proxy};
+use concord_config::{Capabilities, parse_proxy};
 use concord_tls::TrustStore;
 use serde_json::json;
 use tokio::io::AsyncReadExt;
@@ -55,11 +55,7 @@ fn node_with_tasks(port: u16, tasks: Tasks) -> Arc<AnyTls> {
         "name": "a", "type": "anytls", "server": "localhost", "port": port, "password": "pw",
         "sni": "localhost", "skip-cert-verify": true,
     });
-    let ProxyParse::Ok(def) =
-        parse_proxy(proxy.as_object().unwrap(), &Capabilities::full()).unwrap()
-    else {
-        panic!("the proxy was quarantined");
-    };
+    let def = parse_proxy(proxy.as_object().unwrap(), &Capabilities::full()).unwrap();
     let ProxyKind::AnyTls(opts) = &def.kind else {
         unreachable!()
     };
@@ -93,8 +89,8 @@ async fn a_session_made_across_a_reset_is_not_kept() {
     drop(outbound.connect(&cx, &target).await.unwrap());
     assert_eq!(
         accepted.load(Ordering::SeqCst),
-        2,
-        "the next stream went over the session made before the reset"
+        1,
+        "the dial the reset ended still reached the server"
     );
     assert!(outcome.is_err());
 }

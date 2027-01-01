@@ -3,26 +3,31 @@ use std::sync::atomic::Ordering;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use concord_common::{
-    Change, ConnEnd, ConnFailure, ConnRecord, ConnStep, ConnTiming, DnsRecord, EndReason,
-    FailureKind, FindProcessMode as EngineLookup, LogLevel as EngineLevel, Origin, StateChange,
-    TunnelMode as EngineMode,
+    Change, ConnEnd, ConnFailure, ConnRecord, ConnStep, ConnTiming, Decryption, DnsRecord,
+    EndReason, Excerpt, FailureKind, FindProcessMode as EngineLookup, LogLevel as EngineLevel,
+    Network as EngineNetwork, Origin, StateChange, TunnelMode as EngineMode,
 };
 use concord_engine::{
-    DelayRecord as EngineDelay, Failure, GeneralView, GroupView, NodeStateView, NodeView,
-    ProviderView, QueryError, QueryView, RecordView, Service,
+    DelayRecord as EngineDelay, Failure, GeneralView, MatchedRule, Need, NodeStateView,
+    ProviderHolds, ProviderKind as EngineProviderKind, ProviderView, QueryError, QueryView,
+    RecordView, RouteMatch, Service,
 };
-use concord_proto::ApiError;
 use concord_proto::types::{
-    Capabilities, ChangeOrigin, ConnectionEnd, ConnectionEndReason, ConnectionFailure,
-    ConnectionFailureKind, ConnectionInfo, ConnectionTiming, CoreEvent, DelayRecord, DnsEntry,
-    DnsQueryResult, DnsQuestion, DnsRecord as WireRecord, FaultReason, FaultService, Features,
-    FindProcessMode, GeneralState, GroupInfo, LogLevel, Network, NodeInfo, ProviderInfo,
-    ProviderKind, ProxyState, ServiceFault, StateChangeKind, SubscriptionInfo, TunState,
-    TunnelMode, UrlHealth, UsageBatch, UsageEntry, Warning, WarningSubject,
+    Capabilities, ChangeOrigin, ConnectionDecryption, ConnectionEnd, ConnectionEndReason,
+    ConnectionFailure, ConnectionFailureKind, ConnectionInfo, ConnectionTiming, CoreEvent,
+    DecryptionOutcome, DelayRecord, DnsEntry, DnsQueryResult, DnsQuestion, DnsRecord as WireRecord,
+    FaultReason, FaultService, Features, FindProcessMode, GeneralState, ListParams, LogLevel,
+    Network, ProviderInfo, ProviderKind, ProxyState, RuleMatch, RuleNeed, ServiceFault,
+    StateChangeKind, TunState, TunnelMode, UnknownRule, UrlHealth, UsageBatch, UsageEntry, Warning,
+    WarningSubject,
 };
+use concord_proto::{ApiError, ErrorData};
 use serde_json::Value;
-use time::OffsetDateTime;
-use time::format_description::well_known::Rfc3339;
+
+pub fn excerpt(params: &ListParams) -> Excerpt {
+    let limit = params.limit.and_then(|limit| usize::try_from(limit).ok());
+    Excerpt::new(params.search.as_deref(), limit)
+}
 
 macro_rules! project_struct {
     ($vis:vis fn $name:ident($from:ident) -> $to:ident { $($field:ident $(: $value:expr)?),+ $(,)? }) => {
@@ -33,40 +38,21 @@ macro_rules! project_struct {
     };
 }
 
-macro_rules! project_enum {
-    ($vis:vis fn $name:ident($from:ident) -> $to:ident { $($variant:ident),+ $(,)? }) => {
-        $vis fn $name(input: $from) -> $to {
-            match input {
-                $($from::$variant => $to::$variant),+
-            }
-        }
-    };
-    (pub fn $name:ident($from:ident) -> $to:ident, fn $inverse:ident { $($variant:ident),+ $(,)? }) => {
-        project_enum!(pub fn $name($from) -> $to { $($variant),+ });
-        project_enum!(fn $inverse($to) -> $from { $($variant),+ });
-    };
-}
-
 mod capture;
 mod mesh;
 mod module;
 mod probe;
-mod profile;
 mod stats;
 
 pub use self::stats::core_stats;
 
 pub use self::capture::{
-    body, certificate as mitm_certificate, content_kind, exchange, exchange_list, query_answer,
-    status_class,
+    body, certificate as mitm_certificate, exchange, exchange_list, query_answer,
 };
-pub use self::mesh::{mesh_ping, mesh_status};
+pub use self::mesh::{mesh_login_by, mesh_ping, mesh_status};
 
 pub use self::module::{module_status, module_view};
 pub use self::probe::{outbound_ip, service_item};
-pub use self::profile::{
-    compose_rejected, compose_report, profile_inspect, profile_preview, rejected_at,
-};
 
 pub fn unix_millis(at: SystemTime) -> i64 {
     at.duration_since(UNIX_EPOCH).map_or(0, |elapsed| {
@@ -195,6 +181,56 @@ pub fn engine_mode(mode: TunnelMode) -> EngineMode {
     }
 }
 
+pub fn engine_network(network: Network) -> EngineNetwork {
+    match network {
+        Network::Tcp => EngineNetwork::Tcp,
+        Network::Udp => EngineNetwork::Udp,
+    }
+}
+
+pub fn engine_provider_kind(kind: ProviderKind) -> EngineProviderKind {
+    match kind {
+        ProviderKind::Proxy => EngineProviderKind::Proxy,
+        ProviderKind::Rule => EngineProviderKind::Rule,
+    }
+}
+
+fn rule_need(need: Need) -> RuleNeed {
+    match need {
+        Need::Process => RuleNeed::Process,
+        Need::Source => RuleNeed::Source,
+        Need::Inbound => RuleNeed::Inbound,
+        Need::Http => RuleNeed::Http,
+        Need::Script => RuleNeed::Script,
+    }
+}
+
+pub fn rule_match(found: RouteMatch) -> RuleMatch {
+    let named = |rule: &MatchedRule| (rule.type_name.to_string(), rule.payload.to_string());
+    let (rule, payload) = found.rule.as_ref().map(named).unwrap_or_default();
+    RuleMatch {
+        mode: tunnel_mode(found.mode),
+        rule,
+        payload,
+        index: found.rule.and_then(|rule| rule.index),
+        chains: found.chains.iter().map(ToString::to_string).collect(),
+        ip: found.ip.map(|ip| ip.to_string()),
+        unknown: found
+            .undecided
+            .into_iter()
+            .map(|(left, needs)| {
+                let (rule, payload) = named(&left);
+                UnknownRule {
+                    rule,
+                    payload,
+                    index: left.index,
+                    needs: needs.into_iter().map(rule_need).collect(),
+                }
+            })
+            .collect(),
+    }
+}
+
 fn tunnel_mode(mode: EngineMode) -> TunnelMode {
     match mode {
         EngineMode::Rule => TunnelMode::Rule,
@@ -230,6 +266,7 @@ pub fn dns_entry(record: &DnsRecord) -> DnsEntry {
         answers: record.answers.clone(),
         rcode: record.rcode.clone(),
         error: record.error.clone(),
+        timed_out: record.timed_out,
         delay: record.delay_ms,
         time: unix_millis(record.time),
     }
@@ -251,8 +288,8 @@ pub fn connection_info(record: &ConnRecord) -> ConnectionInfo {
         id: record.seq,
         start: unix_millis(record.start),
         network: match meta.network {
-            concord_common::Network::Tcp => Network::Tcp,
-            concord_common::Network::Udp => Network::Udp,
+            EngineNetwork::Tcp => Network::Tcp,
+            EngineNetwork::Udp => Network::Udp,
         },
         source_ip: meta.src.ip().to_string(),
         source_port: meta.src.port(),
@@ -277,8 +314,8 @@ pub fn connection_info(record: &ConnRecord) -> ConnectionInfo {
         rematch_name: some(&meta.rematch_name),
         special_rules: some(&meta.special_rules),
         special_proxy: some(&meta.special_proxy),
-        mitm: record.mitm.load(Ordering::Relaxed),
-        mitm_refused: record.mitm_refused.load(Ordering::Relaxed),
+        mitm: record.is_decrypted(),
+        decryption: record.decryption.get().map(connection_decryption),
         chains: record.chains.iter().map(ToString::to_string).collect(),
         provider_chains: record
             .provider_chains
@@ -326,6 +363,19 @@ pub fn connection_end(id: u64, end: &ConnEnd) -> ConnectionEnd {
         },
         ended_at: unix_millis(end.at),
         message: end.message.clone(),
+        no_request: end.no_request,
+    }
+}
+
+fn connection_decryption(decryption: &Decryption) -> ConnectionDecryption {
+    let (outcome, why) = match decryption {
+        Decryption::Decrypted => (DecryptionOutcome::Decrypted, None),
+        Decryption::Relayed(why) => (DecryptionOutcome::Relayed, Some(why)),
+        Decryption::Failed(why) => (DecryptionOutcome::Failed, Some(why)),
+    };
+    ConnectionDecryption {
+        outcome,
+        reason: why.map(|why| why.wire_name().to_string()),
     }
 }
 
@@ -343,57 +393,50 @@ fn connection_failure(failure: &ConnFailure) -> ConnectionFailure {
     }
 }
 
-pub fn node_info(view: &NodeView) -> NodeInfo {
-    NodeInfo {
-        name: view.name.to_string(),
-        kind: view.kind.to_string(),
-        provider: view.provider.as_ref().map(ToString::to_string),
-    }
-}
-
-pub fn group_info(view: &GroupView) -> GroupInfo {
-    GroupInfo {
-        name: view.name.to_string(),
-        kind: view.kind.to_string(),
-        now: view.now.clone(),
-        all: view
-            .all
-            .as_ref()
-            .map(|all| all.iter().map(ToString::to_string).collect()),
-        test_url: view.test_url.clone(),
-        expected_status: view.expected_status.clone(),
-        fixed: view.fixed.clone(),
-        hidden: view.hidden,
-        icon: view.icon.clone(),
-        empty_fallback: view.empty_fallback.to_string(),
-    }
-}
-
 pub fn provider_info(view: ProviderView) -> ProviderInfo {
-    ProviderInfo {
-        name: view.name,
-        kind: if view.kind == "Rule" {
-            ProviderKind::Rule
-        } else {
-            ProviderKind::Proxy
+    let count = view.count as u64;
+    let vehicle_type = view.vehicle.as_str().to_string();
+    let updated_at = view.updated_at.map(unix_millis).filter(|at| *at > 0);
+    match view.holds {
+        ProviderHolds::Rules {
+            behavior,
+            format,
+            load_error,
+            from_module,
+        } => ProviderInfo {
+            name: view.name,
+            kind: ProviderKind::Rule,
+            vehicle_type,
+            count,
+            path: view.path,
+            updated_at,
+            subscription_info: None,
+            test_url: None,
+            expected_status: None,
+            behavior: behavior.map(|behavior| behavior.name().to_string()),
+            format: format.map(|format| format.name().to_string()),
+            load_error,
+            from_module,
         },
-        vehicle_type: view.vehicle_type.to_string(),
-        count: view.count as u64,
-        path: view.path,
-        updated_at: OffsetDateTime::parse(&view.update_at, &Rfc3339)
-            .ok()
-            .map(|at| i64::try_from(at.unix_timestamp_nanos() / 1_000_000).unwrap_or(0))
-            .filter(|millis| *millis > 0),
-        subscription_info: view.subscription_info.map(|info| SubscriptionInfo {
-            upload: info.upload,
-            download: info.download,
-            total: info.total,
-            expire: info.expire,
-        }),
-        test_url: (view.kind != "Rule").then_some(view.test_url),
-        expected_status: (view.kind != "Rule").then_some(view.expected_status),
-        behavior: (!view.behavior.is_empty()).then(|| view.behavior.to_string()),
-        format: (!view.format.is_empty()).then(|| view.format.to_string()),
+        ProviderHolds::Proxies {
+            subscription,
+            test_url,
+            expected_status,
+        } => ProviderInfo {
+            name: view.name,
+            kind: ProviderKind::Proxy,
+            vehicle_type,
+            count,
+            path: view.path,
+            updated_at,
+            subscription_info: subscription.map(Into::into),
+            test_url: Some(test_url),
+            expected_status: Some(expected_status),
+            behavior: None,
+            format: None,
+            load_error: None,
+            from_module: false,
+        },
     }
 }
 
@@ -429,7 +472,15 @@ pub fn state_event(change: StateChange) -> CoreEvent {
             Origin::Core => ChangeOrigin::Core,
         },
         change: match change.change {
-            Change::Selected { group, proxy } => StateChangeKind::Selected { group, proxy },
+            Change::Selected {
+                group,
+                proxy,
+                picks: made,
+            } => StateChangeKind::Selected {
+                group,
+                proxy,
+                picks: made.map(|made| picks(*made)),
+            },
             Change::General(general) => StateChangeKind::General(Box::new(general_state(*general))),
             Change::Applied => StateChangeKind::Applied,
         },
@@ -480,6 +531,16 @@ pub fn general_state(view: GeneralView) -> GeneralState {
         },
         selections: view.selections.into_iter().collect(),
         fell_back: view.fell_back,
+        picks: view.picks.map(picks),
+    }
+}
+
+pub fn picks(picks: concord_common::Picks) -> concord_proto::types::Picks {
+    concord_proto::types::Picks {
+        label: picks.label,
+        seq: picks.seq,
+        selection: picks.selection,
+        changed: picks.changed,
     }
 }
 
@@ -518,6 +579,7 @@ fn wire_records(records: Vec<RecordView>) -> Vec<WireRecord> {
         .map(|record| WireRecord {
             name: record.name,
             rtype: record.rtype,
+            type_name: record.type_name,
             ttl: record.ttl,
             data: record.data,
         })
@@ -527,6 +589,7 @@ fn wire_records(records: Vec<RecordView>) -> Vec<WireRecord> {
 pub fn dns_query(view: QueryView) -> DnsQueryResult {
     DnsQueryResult {
         rcode: view.rcode,
+        rcode_name: view.rcode_name,
         questions: view
             .questions
             .into_iter()
@@ -571,11 +634,15 @@ pub fn capabilities(source: concord_engine::Capabilities) -> Capabilities {
         rule_types: strings(source.rule_types),
         ss_plugins: strings(source.ss_plugins),
         congestion_controllers: strings(source.congestion_controllers),
-        features: Features {
-            mitm: source.features.mitm,
-            ech: source.features.ech,
-            system_stack: source.features.system_stack,
-        },
+        features: features(source.features),
+    }
+}
+
+pub fn features(source: concord_engine::Features) -> Features {
+    Features {
+        mitm: source.mitm,
+        ech: source.ech,
+        system_stack: source.system_stack,
     }
 }
 
@@ -590,7 +657,7 @@ pub enum Blame {
 pub fn api_error(failure: Failure, blame: Blame) -> ApiError {
     let message = failure.to_string();
     match failure {
-        Failure::ConfigRejected { fell_back, at, .. } => rejected_at(message, fell_back, at),
+        Failure::ConfigRejected { fell_back, .. } => ApiError::rejected(message, fell_back),
         Failure::InvalidArguments(_) => ApiError::invalid_params(message),
         Failure::InvalidQuery(QueryError::Name) => ApiError::invalid_field("name", message),
         Failure::InvalidQuery(QueryError::Type) => ApiError::invalid_field("qtype", message),
@@ -604,14 +671,12 @@ pub fn api_error(failure: Failure, blame: Blame) -> ApiError {
         Failure::NoSavedApply { damaged: Some(_) } => {
             ApiError::conflict("accepted_damaged", message)
         }
+        Failure::ProfileChanged { .. } => ApiError::conflict("profile_changed", message),
         Failure::ProviderUpdate { .. } => ApiError::rejected(message, false),
         Failure::RuleSet(err) => ApiError::rejected_because(err.code(), message),
-        Failure::Compose(err) => compose_rejected(&err, false),
-        Failure::HostEffectsOff => ApiError::conflict("host_effects", message),
-        Failure::NoRecipe => ApiError::conflict("no_recipe", message),
         Failure::Request {
             timed_out: true, ..
-        } => ApiError::new(concord_proto::ErrorData::Timeout { after: None }, message),
+        } => ApiError::new(ErrorData::Timeout { after: None }, message),
         Failure::Request { provider, .. } => {
             ApiError::unavailable(provider.unwrap_or_default(), message)
         }
@@ -630,6 +695,16 @@ pub fn api_error(failure: Failure, blame: Blame) -> ApiError {
     }
 }
 
+/// [`api_error`] for a DNS query, whose timeout has a kind of its own.
+pub fn query_error(failure: Failure) -> ApiError {
+    match failure {
+        Failure::Io(err) if err.kind() == std::io::ErrorKind::TimedOut => {
+            ApiError::new(ErrorData::Timeout { after: None }, err.to_string())
+        }
+        other => api_error(other, Blame::Core),
+    }
+}
+
 pub fn value_to_object(value: Value) -> Option<serde_json::Map<String, Value>> {
     match value {
         Value::Object(map) => Some(map),
@@ -642,9 +717,8 @@ mod tests {
     use std::sync::Arc;
 
     use concord_common::{
-        ConnMeta, DnsMode, Host, InboundInfo, InboundKind, Network as CommonNetwork,
+        ConnMeta, DnsMode, Host, InboundInfo, InboundKind, Network as CommonNetwork, Undecrypted,
     };
-    use concord_proto::ErrorData;
     use serde_json::json;
 
     use super::*;
@@ -670,6 +744,7 @@ mod tests {
             rematch_name: String::new(),
             special_rules: String::new(),
             special_proxy: String::new(),
+            dscp: 0,
         };
         ConnRecord::new(
             meta,
@@ -723,6 +798,36 @@ mod tests {
     }
 
     #[test]
+    fn a_decryption_is_told_with_its_reason_and_beside_the_older_flag() {
+        for (decryption, told, mitm) in [
+            (None, json!(null), false),
+            (
+                Some(Decryption::Decrypted),
+                json!({"outcome": "decrypted"}),
+                true,
+            ),
+            (
+                Some(Decryption::Relayed(Undecrypted::ServerFirst)),
+                json!({"outcome": "relayed", "reason": "server_first"}),
+                false,
+            ),
+            (
+                Some(Decryption::Failed(Undecrypted::Refused)),
+                json!({"outcome": "failed", "reason": "refused"}),
+                false,
+            ),
+        ] {
+            let record = record("example.com", None);
+            if let Some(decryption) = decryption {
+                record.decryption.set(decryption).unwrap();
+            }
+            let value = serde_json::to_value(connection_info(&record)).unwrap();
+            assert_eq!(value["decryption"], told);
+            assert_eq!(value["mitm"] == json!(true), mitm, "{told}");
+        }
+    }
+
+    #[test]
     fn rematch_name_is_real_sparse_connection_metadata() {
         let mut record = record("example.com", None);
         record.meta.rematch_name = "Next".into();
@@ -744,6 +849,17 @@ mod tests {
     fn connection_ids_count_up() {
         let (first, second) = (record("a", None), record("b", None));
         assert!(second.seq > first.seq);
+    }
+
+    #[test]
+    fn a_query_that_ran_out_of_time_says_so_by_its_kind() {
+        let kind = |io| {
+            query_error(Failure::Io(std::io::Error::new(io, "x")))
+                .data
+                .kind()
+        };
+        assert_eq!(kind(std::io::ErrorKind::TimedOut), "timeout");
+        assert_eq!(kind(std::io::ErrorKind::Other), "internal");
     }
 
     #[test]
@@ -857,27 +973,25 @@ mod tests {
 
     #[test]
     fn provider_times_are_milliseconds_and_an_unset_time_is_absent() {
-        let view = |at: &str| ProviderView {
-            name: "p".into(),
-            kind: "Rule",
-            vehicle_type: "HTTP",
-            count: 3,
-            path: "x".into(),
-            update_at: at.into(),
-            subscription_info: None,
-            test_url: String::new(),
-            expected_status: String::new(),
-            behavior: "",
-            format: "",
+        let updated_at = |updated_at| {
+            let holds = ProviderHolds::Rules {
+                behavior: None,
+                format: None,
+                load_error: None,
+                from_module: false,
+            };
+            provider_info(ProviderView {
+                name: "p".into(),
+                vehicle: concord_engine::VehicleType::Http,
+                count: 3,
+                path: "x".into(),
+                updated_at,
+                holds,
+            })
+            .updated_at
         };
-        assert_eq!(provider_info(view("0001-01-01T00:00:00Z")).updated_at, None);
-        assert_eq!(
-            provider_info(view("2026-11-01T00:00:00Z")).updated_at,
-            Some(1_793_491_200_000)
-        );
-        assert_eq!(
-            provider_info(view("2026-11-01T00:00:00Z")).kind,
-            ProviderKind::Rule
-        );
+        assert_eq!(updated_at(None), None);
+        let at = UNIX_EPOCH + std::time::Duration::from_secs(1_793_491_200);
+        assert_eq!(updated_at(Some(at)), Some(1_793_491_200_000));
     }
 }

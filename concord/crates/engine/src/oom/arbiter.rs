@@ -1,38 +1,40 @@
 //! The process's memory pressure: the host's signals and the watchdog's reading, published as
 //! one value while the engine's lifetime is open.
 
-use std::num::NonZeroU8;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use concord_common::Tasks;
 use concord_common::pressure::{MemoryPressure, PressurePublisher};
 use concord_common::sync::lock;
+use concord_mitm::{PRESSURE_NO_SCRIPTS, PRESSURE_NONE, PRESSURE_RELAY};
+use tokio::sync::Notify;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use crate::engine::{Claim, Lifetime, MitmService};
+use crate::engine::{Claim, Lifecycle, MitmService};
 
 const PRESSURE_HOLD: Duration = Duration::from_secs(60);
 
-fn host_to_pool_pressure(level: u8) -> MemoryPressure {
+/// What a host reports as `core.setPressure` takes it.
+fn reported(level: i32) -> MemoryPressure {
     match level {
-        0 | 1 => MemoryPressure::None,
-        2 => MemoryPressure::Warning,
-        3..=u8::MAX => MemoryPressure::Critical,
+        ..=0 => MemoryPressure::None,
+        1 => MemoryPressure::Warning,
+        2.. => MemoryPressure::Critical,
     }
 }
 
-fn watchdog_to_mitm_level(level: MemoryPressure) -> u8 {
+fn to_mitm_level(level: MemoryPressure) -> u8 {
     match level {
-        MemoryPressure::None => 0,
-        MemoryPressure::Warning => 2,
-        MemoryPressure::Critical => 3,
+        MemoryPressure::None => PRESSURE_NONE,
+        MemoryPressure::Warning => PRESSURE_NO_SCRIPTS,
+        MemoryPressure::Critical => PRESSURE_RELAY,
     }
 }
 
 struct HostHold {
-    level: NonZeroU8,
+    level: MemoryPressure,
     timer: CancellationToken,
 }
 
@@ -49,14 +51,18 @@ pub(super) struct Levels {
 }
 
 impl Levels {
-    fn host_level(&self) -> u8 {
-        self.host.as_ref().map_or(0, |hold| hold.level.get())
+    fn host_level(&self) -> MemoryPressure {
+        self.host
+            .as_ref()
+            .map_or(MemoryPressure::None, |hold| hold.level)
     }
 
     /// Holds `level` until its timer, which the returned token stops, lets it go; a signal below
     /// the level held changes nothing.
-    fn hold_host(&mut self, level: u8) -> Option<CancellationToken> {
-        let level = NonZeroU8::new(level).filter(|level| level.get() >= self.host_level())?;
+    fn hold_host(&mut self, level: MemoryPressure) -> Option<CancellationToken> {
+        if level == MemoryPressure::None || level < self.host_level() {
+            return None;
+        }
         let timer = CancellationToken::new();
         self.host = Some(HostHold {
             level,
@@ -65,45 +71,71 @@ impl Levels {
         Some(timer)
     }
 
-    fn effective_pool(&self) -> MemoryPressure {
-        host_to_pool_pressure(self.host_level()).max(self.watchdog)
-    }
-
-    fn effective_mitm(&self) -> u8 {
-        self.host_level().max(watchdog_to_mitm_level(self.watchdog))
+    fn effective(&self) -> MemoryPressure {
+        self.host_level().max(self.watchdog)
     }
 }
 
 /// Every host or watchdog write checks the lifetime and lands in one hold of `levels`, which a
 /// shutdown claims the lifetime in too: nothing admitted by that check happens after the claim.
 pub(crate) struct PressureArbiter {
-    lifetime: Arc<Lifetime>,
+    life: Arc<Lifecycle>,
     levels: Mutex<Levels>,
     publisher: PressurePublisher,
+    /// Has the watchdog sample at once.
+    wake: Arc<Notify>,
     mitm: Arc<MitmService>,
     tasks: Tasks,
+    /// On a host with a memory budget MITM goes on until the watchdog triggers.
+    has_budget: bool,
 }
 
 impl PressureArbiter {
-    pub(crate) fn new(mitm: Arc<MitmService>, tasks: Tasks, lifetime: Arc<Lifetime>) -> Self {
+    pub(crate) fn new(
+        mitm: Arc<MitmService>,
+        tasks: Tasks,
+        life: Arc<Lifecycle>,
+        has_budget: bool,
+    ) -> Self {
         Self {
-            lifetime,
+            life,
             levels: Mutex::default(),
             publisher: PressurePublisher::new(),
+            wake: Arc::default(),
             mitm,
             tasks,
+            has_budget,
+        }
+    }
+
+    fn mitm_level(&self, levels: &Levels) -> u8 {
+        if self.has_budget && levels.watchdog < MemoryPressure::Critical {
+            return PRESSURE_NONE;
+        }
+        to_mitm_level(levels.effective())
+    }
+
+    pub(super) fn wake(&self) -> &Arc<Notify> {
+        &self.wake
+    }
+
+    /// Work that found the process where the watchdog arms. Between two samples of an unarmed
+    /// watchdog it can go far past that; an armed one keeps its own pace.
+    pub(crate) fn line_reached(&self) {
+        if lock(&self.levels).watchdog == MemoryPressure::None {
+            self.wake.notify_one();
         }
     }
 
     fn publish_locked(&self, levels: &Levels) {
-        self.publisher.set(levels.effective_pool());
-        self.mitm.apply_effective_pressure(levels.effective_mitm());
+        self.publisher.set(levels.effective());
+        self.mitm.apply_effective_pressure(self.mitm_level(levels));
     }
 
     /// Claims the lifetime and clears in one hold of `levels`, after any action under way.
     pub(crate) fn seal(&self) -> Option<Claim> {
         let mut levels = lock(&self.levels);
-        let claim = self.lifetime.claim()?;
+        let claim = self.life.claim()?;
         *levels = Levels::default();
         self.publish_locked(&levels);
         Some(claim)
@@ -117,8 +149,8 @@ impl PressureArbiter {
 
     pub(crate) fn install_mitm<T>(&self, swap: impl FnOnce(u8) -> T) -> T {
         let levels = lock(&self.levels);
-        self.publisher.set(levels.effective_pool());
-        swap(levels.effective_mitm())
+        self.publisher.set(levels.effective());
+        swap(self.mitm_level(&levels))
     }
 
     /// The token check and synchronous effects share the lock used by revocation and `clear`.
@@ -128,7 +160,7 @@ impl PressureArbiter {
         action: impl FnOnce(&mut Levels) -> T,
     ) -> Option<T> {
         let mut levels = lock(&self.levels);
-        if stop.is_cancelled() || !self.lifetime.is_open() {
+        if stop.is_cancelled() || !self.life.is_open() {
             return None;
         }
         Some(action(&mut levels))
@@ -145,15 +177,11 @@ impl PressureArbiter {
         self.write_watchdog_locked(&mut levels, MemoryPressure::None);
     }
 
-    pub(crate) fn set_host_with_actions(
-        self: &Arc<Self>,
-        level: i32,
-        on_high_pressure: impl FnOnce(),
-    ) {
-        let level = u8::try_from(level.clamp(0, 3)).unwrap_or(0);
+    pub(crate) fn set_host_with_actions(self: &Arc<Self>, level: i32, on_pressure: impl FnOnce()) {
+        let level = reported(level);
         let held = {
             let mut levels = lock(&self.levels);
-            if !self.lifetime.is_open() {
+            if !self.life.is_open() {
                 return;
             }
             let held = levels
@@ -166,8 +194,8 @@ impl PressureArbiter {
             self.tasks
                 .spawn_to_end(run_host_hold_timer(Arc::downgrade(self), deadline, stop));
         }
-        if level >= 2 {
-            on_high_pressure();
+        if level != MemoryPressure::None {
+            on_pressure();
         }
     }
 }

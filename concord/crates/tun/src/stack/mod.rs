@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use concord_common::{
     Address, BoxStream, FlowHandler, FlowKey, FlowMeta, IcmpAnswer, InboundInfo, InboundKind,
-    Network, Tasks, UdpFlow, UdpPayload, UdpReply,
+    Network, Tasks, UdpFlow, UdpPayload, UdpReply, UdpRound,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -25,18 +25,7 @@ use crate::dns::{DnsHijack, DnsMatcher};
 pub use concord_netstack::Congestion;
 pub use stats::{StackStats, StatsSnapshot};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Verdict {
-    Accept,
-    Reject,
-    Drop,
-}
-
 pub trait FlowSink: Send + Sync + 'static {
-    fn judge(&self, _flow: &FlowKey, _first: &[u8]) -> Verdict {
-        Verdict::Accept
-    }
-
     fn tcp(&self, flow: FlowKey, stream: BoxStream);
 
     fn redirected(&self, flow: FlowKey, stream: BoxStream) {
@@ -44,7 +33,7 @@ pub trait FlowSink: Send + Sync + 'static {
     }
 
     /// Called only inside [`udp_round`](Self::udp_round).
-    fn udp(&self, flow: FlowKey, payload: &[u8], reply: &Arc<dyn UdpReply>);
+    fn udp(&self, flow: FlowKey, payload: UdpPayload<'_>, reply: &Arc<dyn UdpReply>);
 
     /// An echo request, not called when ICMP forwarding is disabled. `true` means the sink
     /// calls `answer` once the destination has replied; otherwise the stack replies as if
@@ -55,8 +44,8 @@ pub trait FlowSink: Send + Sync + 'static {
 
     /// One receive round, so the sink can send that round's datagrams together; see
     /// [`FlowHandler::udp_round`].
-    fn udp_round(&self, round: &mut dyn FnMut()) {
-        round();
+    fn udp_round(&self, round: &mut dyn UdpRound) {
+        while round.read() {}
     }
 }
 
@@ -68,9 +57,9 @@ pub struct HandlerSink {
 
 impl HandlerSink {
     /// The handler runs in the runtime of `tasks`, whichever thread the stack calls from.
-    pub fn new(handler: Arc<dyn FlowHandler>, inbound_name: &str, tasks: Tasks) -> Self {
+    pub fn new(handler: Arc<dyn FlowHandler>, tasks: Tasks) -> Self {
         let mut inbound = InboundInfo::new(InboundKind::Tun);
-        inbound.name = Arc::from(inbound_name);
+        inbound.name = Arc::from("DEFAULT-TUN");
         HandlerSink {
             handler,
             inbound,
@@ -106,7 +95,7 @@ impl FlowSink for HandlerSink {
         self.handler.handle_tcp(meta, stream);
     }
 
-    fn udp(&self, flow: FlowKey, payload: &[u8], reply: &Arc<dyn UdpReply>) {
+    fn udp(&self, flow: FlowKey, payload: UdpPayload<'_>, reply: &Arc<dyn UdpReply>) {
         let flow = UdpFlow {
             inbound: &self.inbound,
             src: flow.src,
@@ -114,8 +103,7 @@ impl FlowSink for HandlerSink {
             dst: Address::Socket(flow.dst),
             dscp: 0,
         };
-        self.handler
-            .handle_udp(flow, UdpPayload::Borrowed(payload), reply);
+        self.handler.handle_udp(flow, payload, reply);
     }
 
     fn icmp(&self, dst: IpAddr, message: &[u8], answer: IcmpAnswer) -> bool {
@@ -123,7 +111,7 @@ impl FlowSink for HandlerSink {
         self.handler.handle_icmp(dst, message, answer)
     }
 
-    fn udp_round(&self, round: &mut dyn FnMut()) {
+    fn udp_round(&self, round: &mut dyn UdpRound) {
         let _owner = self.tasks.enter();
         self.handler.udp_round(round);
     }
@@ -141,6 +129,8 @@ pub struct StackOptions {
     pub broadcast: Option<IpAddr>,
     pub udp_timeout: Duration,
     pub disable_icmp_forwarding: bool,
+    /// Answers IPv6 as sing-tun answers what it rejects (`flow_reject.go:10-23`).
+    pub refuse_ipv6: bool,
     pub congestion: Congestion,
     pub dns: Option<Arc<DnsConfig>>,
     pub stats: Arc<StackStats>,
@@ -156,6 +146,7 @@ impl StackOptions {
             broadcast: None,
             udp_timeout: crate::options::UDP_TIMEOUT,
             disable_icmp_forwarding: false,
+            refuse_ipv6: false,
             congestion: Congestion::Cubic,
             dns: None,
             stats: Arc::default(),
@@ -164,56 +155,33 @@ impl StackOptions {
     }
 }
 
-pub trait IpStack: Send + 'static {
-    fn run<D: Device>(
-        self,
-        dev: D,
-        sink: Arc<dyn FlowSink>,
-        stop: CancellationToken,
-    ) -> impl Future<Output = io::Result<()>> + Send;
-}
-
-pub struct NetStack {
+/// The stack's work, and what completes once every queue of `dev` is being read.
+pub(crate) fn prepare<D: Device>(
     options: StackOptions,
+    dev: D,
+    sink: Arc<dyn FlowSink>,
+    stop: CancellationToken,
+) -> io::Result<(
+    impl Future<Output = io::Result<()>> + Send,
+    impl Future<Output = io::Result<()>> + Send,
+)> {
+    let (queues, ready) = driver::prepare(dev)?;
+    Ok((driver::run(options, queues, sink, stop), async move {
+        for queue in ready {
+            queue.await.map_err(io::Error::other)?;
+        }
+        Ok(())
+    }))
 }
 
-impl NetStack {
-    pub fn new(options: StackOptions) -> Self {
-        NetStack { options }
-    }
-
-    pub(crate) fn prepare<D: Device>(
-        self,
-        dev: D,
-        sink: Arc<dyn FlowSink>,
-        stop: CancellationToken,
-    ) -> io::Result<(
-        impl Future<Output = io::Result<()>> + Send,
-        impl Future<Output = io::Result<()>> + Send,
-    )> {
-        let mut queues = driver::prepare(dev)?;
-        let ready: Vec<_> = queues.iter_mut().map(driver::Prepared::ready).collect();
-        Ok((
-            driver::run_prepared(self.options, queues, sink, stop),
-            async move {
-                for queue in ready {
-                    queue.await.map_err(io::Error::other)?;
-                }
-                Ok(())
-            },
-        ))
-    }
-}
-
-impl IpStack for NetStack {
-    fn run<D: Device>(
-        self,
-        dev: D,
-        sink: Arc<dyn FlowSink>,
-        stop: CancellationToken,
-    ) -> impl Future<Output = io::Result<()>> + Send {
-        driver::run(self.options, dev, sink, stop)
-    }
+/// Runs a stack over a device that is no interface of the system, until `stop` or its end.
+pub fn serve_device<D: Device>(
+    options: StackOptions,
+    dev: D,
+    sink: Arc<dyn FlowSink>,
+    stop: CancellationToken,
+) -> io::Result<impl Future<Output = io::Result<()>> + Send> {
+    prepare(options, dev, sink, stop).map(|(run, _ready)| run)
 }
 
 pub(crate) fn flow_key(
@@ -269,14 +237,13 @@ mod tests {
         let seen = Arc::new(Seen(std::sync::Mutex::new(None)));
         let sink = HandlerSink::new(
             seen.clone(),
-            "tun",
             Tasks::current(Default::default(), Default::default()),
         );
         let (stream, _peer) = tokio::io::duplex(16);
         sink.redirected(key(Network::Tcp), Box::new(stream));
         let meta = concord_common::sync::lock(&seen.0).take().unwrap();
         assert_eq!(meta.inbound.kind, InboundKind::Redir);
-        assert_eq!(&*meta.inbound.name, "tun");
+        assert_eq!(&*meta.inbound.name, "DEFAULT-TUN");
         assert_eq!(meta.dst, Address::Socket("1.1.1.1:443".parse().unwrap()));
     }
 
@@ -284,7 +251,6 @@ mod tests {
     async fn tcp_reports_the_destination_as_the_inbound_address_and_udp_none() {
         let sink = HandlerSink::new(
             Arc::new(Idle),
-            "tun",
             Tasks::current(Default::default(), Default::default()),
         );
         let tcp = sink.meta(&key(Network::Tcp));
@@ -315,11 +281,7 @@ mod tests {
         }
         let (sent, received) = tokio::sync::oneshot::channel();
         let tasks = Tasks::current(Default::default(), Default::default());
-        let sink = HandlerSink::new(
-            Arc::new(Probe(std::sync::Mutex::new(Some(sent)))),
-            "tun",
-            tasks,
-        );
+        let sink = HandlerSink::new(Arc::new(Probe(std::sync::Mutex::new(Some(sent)))), tasks);
         std::thread::spawn(move || {
             tokio::runtime::Builder::new_current_thread()
                 .enable_all()

@@ -15,13 +15,14 @@ use std::net::SocketAddr;
 use std::task::Waker;
 
 use crate::attach::Gather;
+use crate::bbr::CaState;
 use crate::buffer::{ChunkPool, Reassembly};
 use crate::cc::{Congestion, Controller, Rtt};
 use crate::seq::Seq;
 use crate::stream::SharedState;
 use crate::wire::{
-    FLAG_ACK, FLAG_FIN, FLAG_RST, FLAG_SYN, IPV4_HEADER, IPV6_HEADER, L4Checksum, MAX_SACK_BLOCKS,
-    TCP_HEADER, TcpOptions, TcpSegment,
+    FLAG_ACK, FLAG_FIN, FLAG_RST, FLAG_SYN, L4Checksum, MAX_SACK_BLOCKS, TCP_HEADER, TcpOptions,
+    TcpSegment, ip_header_len,
 };
 use rate::{Delivery, Stamp};
 
@@ -85,7 +86,13 @@ pub trait Egress {
         self.send(build)
     }
 
-    /// Sends `head`, with checksums left to the device, followed by `payload` where it lies.
+    /// Whether `send_in_place` is worth summing a packet of `len` bytes for, which `checksum()`
+    /// calls for when it is `Full`.
+    fn sums_in_place(&self, _len: usize) -> bool {
+        false
+    }
+
+    /// Sends `head`, checksummed as `checksum()` says, followed by `payload` where it lies.
     /// False when the packet has to be built with `send` instead.
     fn send_in_place(&mut self, _segment: u16, _head: &[u8], _payload: &[IoSlice<'_>]) -> bool {
         false
@@ -111,13 +118,6 @@ pub(crate) enum State {
     LastAck,
     TimeWait,
     Closed,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Phase {
-    Open,
-    Recovery,
-    Loss,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -263,7 +263,7 @@ pub(crate) struct Tcb {
     rack: Rack,
     probe: Option<Probe>,
     cc: Controller,
-    phase: Phase,
+    phase: CaState,
     recover: Seq,
     prr_delivered: u32,
     prr_out: u32,
@@ -293,12 +293,7 @@ pub(crate) struct Tcb {
 }
 
 fn mss_for(mtu: usize, remote: SocketAddr) -> u32 {
-    let ip = if remote.is_ipv4() {
-        IPV4_HEADER
-    } else {
-        IPV6_HEADER
-    };
-    (mtu.saturating_sub(ip + TCP_HEADER) as u32).max(MIN_MSS)
+    (mtu.saturating_sub(ip_header_len(remote.ip()) + TCP_HEADER) as u32).max(MIN_MSS)
 }
 
 fn window_shift(max: usize) -> u8 {
@@ -307,33 +302,6 @@ fn window_shift(max: usize) -> u8 {
         shift += 1;
     }
     shift
-}
-
-#[derive(Clone, Copy)]
-pub(crate) struct RecvPayload<'a> {
-    pub pre_delivered: usize,
-    pub tail: &'a [u8],
-}
-
-impl<'a> RecvPayload<'a> {
-    pub const fn raw(data: &'a [u8]) -> Self {
-        Self {
-            pre_delivered: 0,
-            tail: data,
-        }
-    }
-
-    pub const fn total_len(&self) -> usize {
-        self.pre_delivered + self.tail.len()
-    }
-
-    pub const fn is_empty(&self) -> bool {
-        self.pre_delivered == 0 && self.tail.is_empty()
-    }
-
-    pub fn seq_len(&self, seg: &TcpSegment<'_>) -> u32 {
-        seg.seq_len() + self.pre_delivered as u32
-    }
 }
 
 impl Tcb {
@@ -396,7 +364,7 @@ impl Tcb {
             },
             probe: None,
             cc: Controller::new(config.congestion, mss, iss.0, now),
-            phase: Phase::Open,
+            phase: CaState::Open,
             recover: iss,
             prr_delivered: 0,
             prr_out: 0,
@@ -523,13 +491,9 @@ impl Tcb {
         self.state == State::SynReceived
     }
 
-    pub fn can_inline_receive(&self) -> bool {
-        self.state == State::Established && self.ooo.is_empty() && self.peer_fin.is_none()
-    }
-
     /// A timestamp older than the one last taken, which PAWS refuses (sing-tun
     /// `stack_go_tcp_input.go:291-293`).
-    pub fn stale_timestamp(&self, seg: &TcpSegment<'_>) -> bool {
+    fn stale_timestamp(&self, seg: &TcpSegment<'_>) -> bool {
         self.ts_ok
             && seg
                 .options
@@ -537,17 +501,9 @@ impl Tcb {
                 .is_some_and(|(value, _)| (value.wrapping_sub(self.ts_recent) as i32) < 0)
     }
 
-    pub fn rcv_nxt(&self) -> Seq {
-        self.rcv_nxt
-    }
-
     /// The published right edge bounds input independently of the last encoded window.
     pub(super) fn right_edge(&self) -> Seq {
         self.rcv_published.max(self.rcv_nxt)
-    }
-
-    pub fn receive_window_room(&self, seq: Seq) -> usize {
-        self.right_edge().since(seq) as usize
     }
 
     /// Whether `seg`, a SYN, starts a new incarnation of this connection: always once it is
@@ -617,15 +573,10 @@ impl Tcb {
             .map(|reset| (self.local, self.remote, reset))
     }
 
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "input's arguments plus receive payload fact"
-    )]
     /// True when `seg` completed the handshake.
     pub fn input<'a>(
         &mut self,
         seg: &TcpSegment<'a>,
-        payload: RecvPayload<'a>,
         now: u64,
         state: &mut SharedState,
         pool: &ChunkPool,
@@ -653,13 +604,13 @@ impl Tcb {
             _ => {}
         }
         if !seg.has(FLAG_RST) && !seg.has(FLAG_SYN) {
-            self.record_duplicate(Seq(seg.seq), payload.total_len() as u32);
+            self.record_duplicate(Seq(seg.seq), seg.payload.len() as u32);
         }
         if !seg.has(FLAG_RST) && self.stale_timestamp(seg) {
             self.ack_now = true;
             return false;
         }
-        if !self.acceptable(seg, payload) {
+        if !self.acceptable(seg) {
             if !seg.has(FLAG_RST) {
                 self.ack_now = true;
             }
@@ -710,11 +661,11 @@ impl Tcb {
             self.on_established(now, state);
             established = true;
         }
-        let outcome = self.process_ack(seg, payload, now, state, pool, wakes);
+        let outcome = self.process_ack(seg, now, state, pool, wakes);
         if outcome == AckOutcome::DropSegment || self.state == State::Closed {
             return established;
         }
-        self.process_data(seg, payload, now, state, pool, wakes, gather);
+        self.process_data(seg, now, state, pool, wakes, gather);
         established
     }
 
@@ -768,9 +719,9 @@ impl Tcb {
         true
     }
 
-    fn acceptable(&self, seg: &TcpSegment<'_>, payload: RecvPayload<'_>) -> bool {
+    fn acceptable(&self, seg: &TcpSegment<'_>) -> bool {
         let seq = Seq(seg.seq);
-        let len = payload.seq_len(seg);
+        let len = seg.seq_len();
         if len == 0 {
             // The right edge too, as sing-tun takes it: a peer that filled the window sends its
             // ACKs there, at its SND.NXT.

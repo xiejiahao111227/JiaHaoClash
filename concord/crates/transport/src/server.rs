@@ -7,16 +7,17 @@ use std::io::{self, IoSlice};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll, ready};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use aws_lc_rs::digest;
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use bytes::{Buf, Bytes};
+use concord_common::http_date::http_date;
 use concord_common::serve::HANDSHAKE_TIMEOUT;
 use concord_common::{BoxStream, PeekedStream, Tasks};
 use h2::server::SendResponse;
-use http::HeaderValue;
+use http::{HeaderMap, HeaderValue};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::watch;
 use tokio::time::{Instant, Sleep, timeout, timeout_at};
@@ -43,7 +44,7 @@ const MAX_SETTINGS: usize = 100;
 /// mihomo's `http.Server{IdleTimeout}` for these carriers (`listener/sing_vmess/server.go:96`,
 /// `listener/sing_vless/server.go:86`, `listener/trojan/server.go:82`), which Go's HTTP/2
 /// server runs from the last stream's close (`server.go:804-806`, `:1590-1595`).
-pub const IDLE: Duration = Duration::from_secs(30);
+pub(crate) const IDLE: Duration = Duration::from_secs(30);
 /// Go's `defaultMaxStreams` (`server.go:61`), the SETTINGS a Go server advertises.
 const MAX_STREAMS: u32 = 250;
 /// The HTTP/2 server receive buffers of metacubex/http `v0.1.8`, which mihomo's gun and ws
@@ -54,7 +55,8 @@ const CONN_WINDOW: u32 = 1 << 20;
 const STREAM_WINDOW: u32 = 1 << 20;
 /// metacubex/http `v0.1.8`'s `DefaultMaxHeaderBytes` and the 4096 bytes past it its
 /// `http.Server` reads before refusing a request head (`server.go:896`, `:905-906`).
-pub(crate) const MAX_REQUEST_HEAD: usize = (1 << 20) + 4096;
+pub const MAX_REQUEST_HEAD: usize = (1 << 20) + 4096;
+pub(crate) const PREFACE: Duration = Duration::from_secs(10);
 /// Go's `goAwayTimeout` (`server.go:1345`): how long a connection told to go away lingers.
 pub(crate) const GOAWAY_GRACE: Duration = Duration::from_secs(1);
 
@@ -92,7 +94,7 @@ impl HttpCarriers {
 }
 
 pub(crate) enum Version<'a> {
-    Http1,
+    Http1 { upgrade: Option<&'a [u8]> },
     Http2 { content_type: Option<&'a [u8]> },
 }
 
@@ -114,7 +116,7 @@ pub(crate) enum Carrier<'a> {
 impl HttpCarriers {
     /// The one decision of what answers a request. mihomo chains the handlers as xhttp,
     /// then gun, then the websocket path
-    /// (`listener/sing_vless/server.go:167-239`): xhttp takes the paths under its own
+    /// (`listener/sing_vless/server.go:167-243`): xhttp takes the paths under its own
     /// (`transport/xhttp/server.go:227-244`). Gun is served over HTTP/2 only.
     pub(crate) fn route(&self, target: Target<'_>) -> Carrier<'_> {
         if let Some(xhttp) = &self.xhttp
@@ -135,17 +137,15 @@ impl HttpCarriers {
             .ws_path
             .as_deref()
             .is_some_and(|pattern| path_matches(pattern, target.path.raw()));
-        let reply = match target.version {
-            _ if !websocket => SimpleResponse::not_found(),
-            Version::Http1 => return Carrier::Stream,
-            // `StreamUpgradedWebsocketConn` cannot hijack an HTTP/2 stream.
-            Version::Http2 { .. } => SimpleResponse::error(
-                500,
-                "Internal Server Error",
-                b"invalid connection, maybe HTTP/2\n",
-            ),
-        };
-        Carrier::Reply(reply)
+        if !websocket {
+            return Carrier::Reply(SimpleResponse::not_found());
+        }
+        match target.version {
+            Version::Http1 {
+                upgrade: Some(protocol),
+            } if protocol.eq_ignore_ascii_case(b"websocket") => Carrier::Stream,
+            _ => Carrier::Reply(SimpleResponse::error(400, "Bad Request", b"Bad Request\n")),
+        }
     }
 }
 
@@ -182,27 +182,10 @@ pub async fn accept(
     on_stream: OnStream,
 ) -> io::Result<()> {
     let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
-    let mut head = vec![0u8; H2_PREFACE.len()];
-    let mut have = 0;
-    timeout_at(deadline, async {
-        while have < head.len() {
-            let n = stream
-                .read(head.get_mut(have..).unwrap_or_default())
-                .await?;
-            if n == 0 {
-                return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
-            }
-            have += n;
-            if head.get(..have) != H2_PREFACE.get(..have) {
-                break;
-            }
-        }
-        Ok(())
-    })
-    .await
-    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "carrier handshake timed out"))??;
-    head.truncate(have);
-    if head.as_slice() == H2_PREFACE {
+    let (is_h2, head) = timeout_at(deadline, read_preface(&mut stream))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "carrier handshake timed out"))??;
+    if is_h2 {
         if !carriers.serves_h2() {
             return Err(invalid("HTTP/2 is not served"));
         }
@@ -241,6 +224,26 @@ pub async fn accept(
     serving.await
 }
 
+/// Whether the connection opens with HTTP/2's preface, and the bytes read to tell.
+pub(crate) async fn read_preface(stream: &mut BoxStream) -> io::Result<(bool, Vec<u8>)> {
+    let mut head = vec![0u8; H2_PREFACE.len()];
+    let mut have = 0;
+    while have < head.len() {
+        let n = stream
+            .read(head.get_mut(have..).unwrap_or_default())
+            .await?;
+        if n == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        have += n;
+        if head.get(..have) != H2_PREFACE.get(..have) {
+            break;
+        }
+    }
+    head.truncate(have);
+    Ok((head.as_slice() == H2_PREFACE, head))
+}
+
 /// Go's `ServeMux`: pattern and path are compared segment by segment, each unescaped on its
 /// own (`pattern.go:148`, `routing_tree.go:205`), and a pattern ending in `/` takes the paths
 /// under it.
@@ -271,7 +274,7 @@ pub(crate) async fn write_all_timed<W: AsyncWrite + Unpin>(
     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "http1 write timed out"))?
 }
 
-/// mihomo's `StreamUpgradedWebsocketConn`: any request at the path is upgraded; one
+/// mihomo's `StreamUpgradedWebsocketConn`, for the requests `route` takes: one
 /// asking for `websocket` without `Sec-WebSocket-Key` is v2ray's HTTP upgrade and carries
 /// raw bytes after, and `Sec-WebSocket-Protocol` may carry the first bytes as Xray's early
 /// data. The caller's deadline bounds the reply.
@@ -281,8 +284,8 @@ pub(crate) async fn upgrade_parsed(
     rest: Vec<u8>,
 ) -> io::Result<BoxStream> {
     let key = header_first(headers, "Sec-WebSocket-Key").unwrap_or_default();
-    // `IsV2rayHttpUpdate` (mihomo `transport/vmess/websocket.go:545-551`).
-    let raw = header_first(headers, "Upgrade") == Some(b"websocket") && key.is_empty();
+    // `IsV2rayHttpUpdate` (mihomo `transport/vmess/websocket.go:553-555`).
+    let raw = key.is_empty();
     let mut response = String::from(
         "HTTP/1.1 101 Switching Protocols\r\nConnection: upgrade\r\nUpgrade: websocket\r\n",
     );
@@ -338,6 +341,15 @@ fn decode_early_data(value: &[u8]) -> Option<Vec<u8>> {
     URL_SAFE_NO_PAD.decode(url_safe).ok()
 }
 
+/// As net/http and quic-go (`http3/response_writer.go:100-105`) date a response that has none.
+pub fn stamp_date(headers: &mut HeaderMap) {
+    if !headers.contains_key(http::header::DATE)
+        && let Ok(now) = HeaderValue::try_from(http_date(SystemTime::now()))
+    {
+        headers.insert(http::header::DATE, now);
+    }
+}
+
 pub(crate) fn server_builder() -> h2::server::Builder {
     let mut builder = h2::server::Builder::new();
     builder
@@ -348,11 +360,10 @@ pub(crate) fn server_builder() -> h2::server::Builder {
     builder
 }
 
-/// Resolves once no stream has been open for [`IDLE`].
-async fn idle(open: &mut watch::Receiver<usize>) {
+pub(crate) async fn idle(open: &mut watch::Receiver<usize>, limit: Duration) {
     loop {
         if *open.borrow_and_update() == 0 {
-            if timeout(IDLE, open.changed()).await.is_err() {
+            if timeout(limit, open.changed()).await.is_err() {
                 return;
             }
         } else {
@@ -553,7 +564,7 @@ impl AsyncWrite for WriteTimeoutStream {
 
 pub(crate) type OpenStreams = Arc<watch::Sender<usize>>;
 
-/// One open stream of an HTTP/2 connection, given back when dropped.
+/// One open stream of a connection, given back when dropped.
 pub(crate) struct Counted(OpenStreams);
 
 impl Drop for Counted {
@@ -567,12 +578,27 @@ pub(crate) fn count_stream(count: &OpenStreams) -> Counted {
     Counted(Arc::clone(count))
 }
 
+/// Answers a request and gives its stream. A client may send all of it and be gone before the
+/// answer, as Go's server lets it: the stream then still reads to its end, and writes fail.
+pub(crate) fn answer(
+    mut respond: SendResponse<Bytes>,
+    response: http::Response<()>,
+    body: h2::RecvStream,
+) -> Option<H2Body> {
+    if let Ok(send) = respond.send_response(response, false) {
+        return Some(H2Body::new(send, Incoming::Body(body)));
+    }
+    let send = respond.unanswerable()?;
+    Some(H2Body::new(send, Incoming::Body(body)).read_only())
+}
+
 /// Accepts the streams of an HTTP/2 server connection until it fails, a write stalls, or no
-/// stream has been open for [`IDLE`].
+/// stream has been open for `idle_limit`.
 pub(crate) async fn serve_h2_streams(
     builder: h2::server::Builder,
     stream: BoxStream,
     deadline: H2Deadline,
+    idle_limit: Duration,
     mut on_request: impl FnMut(http::Request<h2::RecvStream>, SendResponse<Bytes>, &OpenStreams),
 ) {
     // Gun and XHTTP already read the magic to distinguish HTTP/2 from HTTP/1.
@@ -589,7 +615,7 @@ pub(crate) async fn serve_h2_streams(
     loop {
         let accepted = tokio::select! {
             accepted = connection.accept() => accepted,
-            () = idle(&mut open) => break,
+            () = idle(&mut open, idle_limit) => break,
         };
         let Some(Ok((request, respond))) = accepted else {
             return;
@@ -648,16 +674,16 @@ async fn serve_h2(
             let grpc = HeaderValue::from_static("application/grpc");
             headers.insert(http::header::CONTENT_TYPE, grpc);
             headers.insert(http::header::TE, HeaderValue::from_static("trailers"));
-            let Ok(send) = respond.send_response(response, false) else {
-                return;
-            };
-            let body = H2Body::new(send, Incoming::Body(body)).holding(count_stream(count));
-            on_stream(gun_framed(body), AuthHandle::noop());
+            if let Some(body) = answer(respond, response, body) {
+                let body = body.holding(count_stream(count));
+                on_stream(gun_framed(body), AuthHandle::noop());
+            }
         };
     serve_h2_streams(
         server_builder(),
         stream,
         H2Deadline::Settings(handshake_deadline),
+        IDLE,
         on_request,
     )
     .await;
@@ -685,7 +711,9 @@ mod tests {
                 Some(content_type) => Version::Http2 {
                     content_type: Some(content_type.as_bytes()),
                 },
-                None => Version::Http1,
+                None => Version::Http1 {
+                    upgrade: Some(b"websocket"),
+                },
             },
             method,
             path: &path,
@@ -729,12 +757,8 @@ mod tests {
         assert_eq!(answer(&all, None, "GET", "/ws"), "stream");
         assert_eq!(answer(&all, GRPC, "POST", "/gun/Tun"), "stream");
         assert_eq!(answer(&all, None, "POST", "/gun/Tun"), NOT_FOUND);
-        // No hijack over HTTP/2.
         let ws_xhttp = carriers(Some("/ws"), None, true);
-        assert_eq!(
-            answer(&ws_xhttp, GRPC, "GET", "/ws"),
-            "500 invalid connection, maybe HTTP/2\n"
-        );
+        assert_eq!(answer(&ws_xhttp, GRPC, "GET", "/ws"), "400 Bad Request\n");
         let gun_xhttp = carriers(None, Some("gun"), true);
         assert_eq!(answer(&gun_xhttp, None, "GET", "/other"), NOT_FOUND);
     }
@@ -811,17 +835,22 @@ mod tests {
 
     #[tokio::test]
     async fn a_websocket_only_listener_matches_the_unescaped_path() {
-        let (served, reply) = ws_only(b"GET /a%20b HTTP/1.1\r\nHost: x\r\n\r\n").await;
+        let (served, reply) =
+            ws_only(b"GET /a%20b HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\n\r\n").await;
         assert!(served);
         assert!(
             reply.starts_with("HTTP/1.1 101 Switching Protocols\r\n"),
             "{reply}"
         );
-        let (served, reply) = ws_only(b"GET /other HTTP/1.1\r\nHost: x\r\n\r\n").await;
+        let (served, reply) =
+            ws_only(b"GET /other HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\n\r\n").await;
         assert!(!served);
         assert!(reply.starts_with("HTTP/1.1 404 Not Found\r\n"), "{reply}");
-        let (stream, reply, _client) =
-            ws_only_at("/a/b", b"GET /a%2Fb HTTP/1.1\r\nHost: x\r\n\r\n").await;
+        let (stream, reply, _client) = ws_only_at(
+            "/a/b",
+            b"GET /a%2Fb HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\n\r\n",
+        )
+        .await;
         assert!(stream.is_none());
         assert!(reply.starts_with("HTTP/1.1 404 Not Found\r\n"), "{reply}");
     }
@@ -856,9 +885,9 @@ mod tests {
             assert_eq!(reply, format!("HTTP/1.1 {status}{plain}{body}"));
         }
         for request in [
-            "CONNECT /a%20b HTTP/1.1\r\n\r\n",
-            "GET /a%20b HTTP/1.0\r\nTransfer-Encoding: gzip\r\n\r\n",
-            "GET http://y/a%20b HTTP/1.1\r\nHost: x\r\n\r\n",
+            "CONNECT /a%20b HTTP/1.1\r\nUpgrade: websocket\r\n\r\n",
+            "GET /a%20b HTTP/1.0\r\nUpgrade: websocket\r\nTransfer-Encoding: gzip\r\n\r\n",
+            "GET http://y/a%20b HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\n\r\n",
         ] {
             assert!(ws_only(request.as_bytes()).await.0, "{request}");
         }
@@ -874,7 +903,8 @@ mod tests {
     #[tokio::test]
     async fn a_websocket_only_listener_takes_header_bytes_past_ascii() {
         let (served, reply) =
-            ws_only(b"GET /a%20b HTTP/1.1\r\nHost: x\r\nX-Raw: \xff\r\n\r\n").await;
+            ws_only(b"GET /a%20b HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nX-Raw: \xff\r\n\r\n")
+                .await;
         assert!(served);
         assert!(
             reply.starts_with("HTTP/1.1 101 Switching Protocols\r\n"),
@@ -892,7 +922,7 @@ mod tests {
                 "Upgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n",
                 Some("s3pPLMBiTxaQ9kYGzzhZRbK+xOo="),
             ),
-            ("", Some("X7sdFi1aZDLMcFz+yURsFmFjwvU=")),
+            ("Upgrade: WebSocket\r\n", None),
         ] {
             let request = format!("GET /ws HTTP/1.1\r\nHost: x\r\n{headers}\r\n");
             let (stream, reply, mut client) = ws_only_at("/ws", request.as_bytes()).await;
@@ -905,6 +935,17 @@ mod tests {
             let mut got = vec![0; expected.len()];
             stream.unwrap().read_exact(&mut got).await.unwrap();
             assert_eq!(got, expected, "{headers}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_request_that_asks_for_no_websocket_is_refused() {
+        for headers in ["", "Upgrade: h2c\r\n", "Sec-WebSocket-Key: a2V5\r\n"] {
+            let request = format!("GET /ws HTTP/1.1\r\nHost: x\r\n{headers}\r\n");
+            let (stream, reply, _client) = ws_only_at("/ws", request.as_bytes()).await;
+            assert!(stream.is_none(), "{headers}");
+            assert!(reply.starts_with("HTTP/1.1 400 Bad Request\r\n"), "{reply}");
+            assert!(reply.ends_with("\r\n\r\nBad Request\n"), "{reply}");
         }
     }
 
@@ -1018,7 +1059,8 @@ mod tests {
         assert!(!served);
         assert!(reply.contains("\r\nContent-Length: 19\r\n"), "{reply}");
         assert_eq!(reply.find("\r\n\r\n"), Some(reply.len() - 4), "{reply}");
-        let (_, reply) = ws_only(b"GET /other HTTP/1.1\r\nHost: x\r\n\r\n").await;
+        let (_, reply) =
+            ws_only(b"GET /other HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\n\r\n").await;
         assert!(reply.ends_with("\r\n\r\n404 page not found\n"), "{reply}");
         assert!(reply.contains("\r\nContent-Length: 19\r\n"), "{reply}");
 
@@ -1188,7 +1230,7 @@ mod tests {
             }
         }
         impl concord_common::Stream for VectoredStallStream {
-            concord_common::stream_policy!(default: read_requirements, write_requirements, poll_read_buffer, poll_write_buffer, tcp, peer_addr, needs_handshake, direct, into_tcp, into_split);
+            concord_common::stream_policy!(default: read_requirements, write_requirements, poll_read_buffer, poll_write_buffer, tcp, peer_addr, needs_handshake, direct, into_tcp, into_split, write_closed);
         }
 
         let mut ok_stream = WriteTimeoutStream::new(
@@ -1267,7 +1309,7 @@ mod tests {
                 async move { accept(Box::new(server), &carriers, &tasks, on_stream).await },
             );
         client
-            .write_all(b"GET /ws HTTP/1.1\r\nHost: x\r\n\r\n")
+            .write_all(b"GET /ws HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\n\r\n")
             .await
             .unwrap();
         let start = tokio::time::Instant::now();
@@ -1363,5 +1405,109 @@ mod tests {
         assert_eq!(*count.borrow(), 1);
         drop(counted);
         assert_eq!(*count.borrow(), 0);
+    }
+
+    const SENT: &[u8] = &[7; 32 * 1024];
+
+    #[derive(Clone, Copy, Debug)]
+    enum Ends {
+        Closed,
+        ResetWhenDone,
+        ResetHalfway,
+    }
+
+    /// All a client writes for one request, which it does not wait to be answered.
+    async fn one_request(uri: &str, body: Bytes, ends: Ends) -> Vec<u8> {
+        let (near, mut far) = tokio::io::duplex(1 << 20);
+        let (mut requests, conn) = h2::client::handshake(near).await.unwrap();
+        let mut conn = Box::pin(conn);
+        let request = http::Request::post(uri)
+            .header(http::header::CONTENT_TYPE, "application/grpc")
+            .header("referer", "http://x/xh/?x_padding=XXXXXXXXXXXX")
+            .body(())
+            .unwrap();
+        let (_answer, mut up) = requests.send_request(request, false).unwrap();
+        up.send_data(body, !matches!(ends, Ends::ResetHalfway))
+            .unwrap();
+        assert!(futures_util::poll!(&mut conn).is_pending());
+        if !matches!(ends, Ends::Closed) {
+            up.send_reset(h2::Reason::CANCEL);
+            assert!(futures_util::poll!(&mut conn).is_pending());
+        }
+        drop(conn);
+        let mut sent = Vec::new();
+        far.read_to_end(&mut sent).await.unwrap();
+        sent
+    }
+
+    async fn read_of_a_gone_client(sent: &[u8]) -> Option<(usize, io::Result<usize>)> {
+        let mut xhttp = concord_common::xhttp::XhttpServerOptions {
+            path: "/xh".into(),
+            ..Default::default()
+        };
+        xhttp.x_padding_bytes = concord_common::xhttp::Range::new(10, 20);
+        let carriers = HttpCarriers {
+            ws_path: None,
+            grpc_service_name: Some("svc".to_owned()),
+            xhttp: Some(XhttpServer::new(xhttp)),
+        };
+        let (mut near, far) = tokio::io::duplex(1 << 20);
+        near.write_all(sent).await.unwrap();
+        near.shutdown().await.unwrap();
+        let tasks = Tasks::current(Default::default(), Default::default());
+        let (tx, mut streams) = tokio::sync::mpsc::unbounded_channel();
+        let on_stream: OnStream = Arc::new(move |stream, _| drop(tx.send(stream)));
+        accept(Box::new(far), &carriers, &tasks, on_stream)
+            .await
+            .unwrap();
+        let mut stream = timeout(Duration::from_secs(5), streams.recv())
+            .await
+            .expect("the connection was never let go")?;
+        let mut data = Vec::new();
+        let end = timeout(Duration::from_secs(5), stream.read_to_end(&mut data));
+        let end = end.await.expect("the stream never ended");
+        let answer = timeout(Duration::from_secs(5), async {
+            stream.write_all(b"late").await?;
+            stream.flush().await
+        });
+        assert!(answer.await.expect("the answer never ended").is_err());
+        Some((data.len(), end))
+    }
+
+    fn gun_frame(data: &[u8]) -> Bytes {
+        let mut message = vec![0x0a];
+        let mut len = data.len();
+        while len >= 0x80 {
+            message.push(len as u8 | 0x80);
+            len >>= 7;
+        }
+        message.push(len as u8);
+        message.extend_from_slice(data);
+        let mut frame = vec![0];
+        frame.extend_from_slice(&(message.len() as u32).to_be_bytes());
+        frame.extend_from_slice(&message);
+        frame.into()
+    }
+
+    async fn a_gone_client_is_still_heard(uri: &str, body: Bytes) {
+        for ends in [Ends::Closed, Ends::ResetWhenDone] {
+            let sent = one_request(uri, body.clone(), ends).await;
+            let heard = read_of_a_gone_client(&sent).await;
+            let (len, end) = heard.unwrap_or_else(|| panic!("{ends:?}: the stream was dropped"));
+            assert_eq!(len, SENT.len(), "{ends:?}");
+            assert_eq!(end.ok(), Some(SENT.len()), "{ends:?}");
+        }
+        let sent = one_request(uri, body, Ends::ResetHalfway).await;
+        assert!(read_of_a_gone_client(&sent).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_grpc_stream_outlives_its_connection() {
+        a_gone_client_is_still_heard("http://x/svc/Tun", gun_frame(SENT)).await;
+    }
+
+    #[tokio::test]
+    async fn an_xhttp_stream_one_outlives_its_connection() {
+        a_gone_client_is_still_heard("http://x/xh/", Bytes::from_static(SENT)).await;
     }
 }

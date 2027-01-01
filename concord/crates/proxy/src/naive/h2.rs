@@ -1,17 +1,17 @@
 use std::io;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, Weak};
-use std::task::{Context, Poll, Waker};
+use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
+use concord_common::linger::until_closed;
+use concord_common::resets::Ticket;
 use concord_common::{BoxStream, DialCx, Tasks};
 use concord_transport::h2io::{
-    Activity, H2Body, Incoming, ResponseCheck, checked_handshake, h2_io_error,
+    H2Body, H2Conn, Incoming, ResponseCheck, checked_handshake, h2_io_error,
 };
-use h2::client::{ResponseFuture, SendRequest};
+use h2::client::ResponseFuture;
 use http::Request;
 
-use super::conn::unprocessed;
+use super::conn::{Conn, unprocessed};
 use crate::node::Link;
 
 const HEADER_TABLE: u32 = 64 * 1024;
@@ -75,9 +75,7 @@ fn builder(windows: Windows) -> h2::client::Builder {
 }
 
 pub(super) struct Session {
-    sender: SendRequest<Bytes>,
-    activity: Arc<Activity>,
-    going_away: AtomicBool,
+    conn: H2Conn,
     tunnels: Arc<Mutex<Vec<u32>>>,
 }
 
@@ -85,8 +83,7 @@ pub(super) struct Session {
 pub(super) struct Opened {
     response: ResponseFuture,
     send: h2::SendStream<Bytes>,
-    session: Arc<Session>,
-    tunnel: Tunnel,
+    tunnel: (Tunnel, Arc<Conn>),
 }
 
 /// A tunnel stream new ones depend on until it is dropped.
@@ -99,6 +96,13 @@ impl Drop for Tunnel {
     fn drop(&mut self) {
         concord_common::sync::lock(&self.tunnels).retain(|&id| id != self.id);
     }
+}
+
+/// A stream the server never processed may go again.
+fn refused(err: h2::Error) -> io::Error {
+    let again = err.is_go_away() || err.reason() == Some(h2::Reason::REFUSED_STREAM);
+    let err = h2_io_error(err);
+    if again { unprocessed(err) } else { err }
 }
 
 impl Session {
@@ -118,84 +122,56 @@ impl Session {
         windows: Windows,
         tasks: &Tasks,
         cx: &DialCx<'_>,
-    ) -> io::Result<Arc<Session>> {
+        ticket: Option<Ticket>,
+    ) -> io::Result<Session> {
         let tls = Self::connect_tls(link, cx).await?;
-        let (sender, activity) = checked_handshake(&builder(windows), Box::new(tls), tasks).await?;
-        Ok(Arc::new(Session {
-            sender,
-            activity,
-            going_away: AtomicBool::new(false),
+        let io = until_closed(Box::new(tls), tasks, ticket);
+        Ok(Session {
+            conn: checked_handshake(&builder(windows), io, tasks).await?,
             tunnels: Arc::default(),
-        }))
+        })
     }
 
     /// A GOAWAY already read takes the connection out of use before a stream is asked of it, as
     /// Chromium's `MakeUnavailable` on receipt (`spdy_session.cc:2982`).
     pub(super) fn usable(&self) -> bool {
-        if self.activity.ended() || self.going_away.load(Ordering::Relaxed) {
-            return false;
-        }
-        let mut cx = Context::from_waker(Waker::noop());
-        if let Poll::Ready(Err(err)) = self.sender.clone().poll_ready(&mut cx)
-            && err.is_go_away()
-        {
-            self.going_away.store(true, Ordering::Relaxed);
-            return false;
-        }
-        true
-    }
-
-    /// A stream the server never processed may go again; only a GOAWAY also leaves this
-    /// connection to the streams it has, as Chromium's `MakeUnavailable` (`spdy_session.cc:2982`).
-    fn refused(&self, err: h2::Error) -> io::Error {
-        if err.is_go_away() {
-            self.going_away.store(true, Ordering::Relaxed);
-            return unprocessed(h2_io_error(err));
-        }
-        if err.reason() == Some(h2::Reason::REFUSED_STREAM) {
-            return unprocessed(h2_io_error(err));
-        }
-        h2_io_error(err)
-    }
-
-    pub(super) fn activity_weak(&self) -> Weak<Activity> {
-        Arc::downgrade(&self.activity)
+        self.conn.takes_streams()
     }
 
     pub(super) fn close(&self) {
-        self.activity.close();
+        self.conn.close();
     }
 
     /// The CONNECT depends exclusively on the newest tunnel still open, or on the root, as
     /// Chromium's `Http2PriorityDependencies` places a stream among those of its priority.
-    pub(super) async fn open(self: &Arc<Self>, mut request: Request<()>) -> io::Result<Opened> {
-        self.activity.before_stream();
-        let mut sender = self
-            .sender
-            .clone()
-            .ready()
-            .await
-            .map_err(|err| self.refused(err))?;
+    pub(super) async fn open(
+        &self,
+        mut request: Request<()>,
+        conn: Arc<Conn>,
+    ) -> io::Result<Opened> {
+        self.conn.activity().before_stream();
+        let requests = self.conn.requests()?;
+        let mut requests = requests.ready().await.map_err(refused)?;
         let mut tunnels = concord_common::sync::lock(&self.tunnels);
         request.extensions_mut().insert(h2::ext::StreamPriority {
             dependency: tunnels.last().copied().unwrap_or(0),
             weight: CONNECT_WEIGHT,
             exclusive: true,
         });
-        let (response, send) = sender
-            .send_request(request, false)
-            .map_err(|err| self.refused(err))?;
+        let (response, send) = requests.send_request(request, false).map_err(refused)?;
         let id = u32::from(send.stream_id());
         tunnels.push(id);
         drop(tunnels);
         Ok(Opened {
             response,
             send,
-            session: self.clone(),
-            tunnel: Tunnel {
-                id,
-                tunnels: self.tunnels.clone(),
-            },
+            tunnel: (
+                Tunnel {
+                    id,
+                    tunnels: self.tunnels.clone(),
+                },
+                conn,
+            ),
         })
     }
 }
@@ -215,8 +191,8 @@ impl Opened {
         self,
         check: impl FnOnce(&http::response::Parts) -> io::Result<()>,
     ) -> io::Result<BoxStream> {
-        let (session, tunnel) = (self.session, self.tunnel);
-        let answer = self.response.await.map_err(|err| session.refused(err))?;
+        let tunnel = self.tunnel;
+        let answer = self.response.await.map_err(refused)?;
         let (head, body) = answer.into_parts();
         check(&head)?;
         Ok(Box::new(

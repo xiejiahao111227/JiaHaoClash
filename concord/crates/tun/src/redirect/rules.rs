@@ -5,7 +5,8 @@ pub(crate) mod iptables;
 
 use std::net::{IpAddr, SocketAddr};
 
-use concord_common::cidr::IpCidrSet;
+use concord_common::cidr::{IpCidrSet, width};
+use concord_platform::is_global_unicast;
 
 use super::{AddressSets, Marks};
 use crate::options::{IdRange, TunOptions};
@@ -158,14 +159,6 @@ pub(crate) fn ranges_of(set: &IpCidrSet, family: Family) -> Vec<(u128, u128)> {
 
 const FAMILIES: [Family; 2] = [Family::V4, Family::V6];
 
-fn is_global_unicast(address: IpAddr) -> bool {
-    let link_local = match address {
-        IpAddr::V4(v4) => v4.is_link_local() || v4.is_broadcast(),
-        IpAddr::V6(v6) => v6.is_unicast_link_local(),
-    };
-    !(address.is_unspecified() || address.is_loopback() || address.is_multicast() || link_local)
-}
-
 /// The destinations that stay with the kernel's own routes: the networks of the host's
 /// interfaces, and what never leaves a link. The TUN's own networks are the TUN's traffic.
 pub(crate) fn local_addresses(
@@ -188,12 +181,13 @@ pub(crate) fn local_addresses(
     }
     for (index, address, bits) in addresses {
         if index == device_index {
-            set.add_prefix(address, if address.is_ipv4() { 32 } else { 128 });
+            set.add_prefix(address, width(address));
         } else if address.is_loopback() || is_global_unicast(address) {
             set.add_prefix(address, bits);
         }
     }
-    IpCidrSet::from_ranges(set.v4_ranges().to_vec(), set.v6_ranges().to_vec())
+    set.merge();
+    set
 }
 
 pub(crate) struct Inputs<'a> {
@@ -209,15 +203,8 @@ pub(crate) struct Inputs<'a> {
 }
 
 impl Inputs<'_> {
-    fn addresses(&self, family: Family) -> &[crate::Prefix] {
-        match family {
-            Family::V4 => &self.options.inet4_address,
-            Family::V6 => &self.options.inet6_address,
-        }
-    }
-
     fn carries(&self, family: Family) -> bool {
-        !self.addresses(family).is_empty()
+        !self.options.addresses(family).is_empty()
     }
 
     pub(crate) fn carried(&self) -> Vec<Family> {
@@ -227,22 +214,33 @@ impl Inputs<'_> {
             .collect()
     }
 
-    fn resolver(&self, family: Family) -> Option<IpAddr> {
-        self.addresses(family).first()?.next_host()
-    }
-
     /// The port 53 destinations `dns-hijack` names; `None` stands for every address. An entry on
     /// another port needs no rule: the TUN and the listener match it by its own destination.
-    fn hijacked(&self) -> Vec<Option<IpAddr>> {
+    fn hijacked(&self, family: Family) -> Vec<Option<IpAddr>> {
         if self.hijack.iter().any(|to| to.ip().is_unspecified()) {
             return vec![None];
         }
-        let named = self.hijack.iter().filter(|to| to.port() == DNS_PORT);
+        let named = self
+            .hijack
+            .iter()
+            .filter(|to| to.port() == DNS_PORT && to.is_ipv4() == (family == Family::V4));
         named.map(|to| Some(to.ip())).collect()
     }
 
     fn narrowed(&self) -> bool {
         !self.options.route_address.is_empty() || !self.options.route_exclude_address.is_empty()
+    }
+
+    /// What `route-address` and `route-exclude-address` leave to the TUN.
+    fn routed(&self) -> Option<IpCidrSet> {
+        self.narrowed().then(|| {
+            let mut routed = IpCidrSet::default();
+            for prefix in auto_route_ranges(self.options, Os::Linux) {
+                routed.add_prefix(prefix.addr, prefix.prefix);
+            }
+            routed.merge();
+            routed
+        })
     }
 
     fn sets(&self) -> Vec<Set> {
@@ -273,18 +271,11 @@ impl Inputs<'_> {
                 kind: SetKind::Addresses(family, ranges),
             });
         };
-        let mut routed = IpCidrSet::default();
-        if self.narrowed() {
-            for prefix in auto_route_ranges(self.options, Os::Linux) {
-                routed.add_prefix(prefix.addr(), prefix.len());
-            }
-            routed =
-                IpCidrSet::from_ranges(routed.v4_ranges().to_vec(), routed.v6_ranges().to_vec());
-        }
+        let routed = self.routed();
         for family in FAMILIES {
             addresses(local_set(family), family, ranges_of(self.local, family));
-            if self.narrowed() {
-                addresses(routed_set(family), family, ranges_of(&routed, family));
+            if let Some(routed) = &routed {
+                addresses(routed_set(family), family, ranges_of(routed, family));
             }
             if let Some(include) = &self.sets.include {
                 addresses(include_set(family), family, ranges_of(include, family));
@@ -373,9 +364,8 @@ impl Inputs<'_> {
     }
 
     fn dns(&self, rules: &mut Vec<Vec<Term>>, from: Hook, action: impl Fn(IpAddr) -> Term) {
-        let hijacked = self.hijacked();
         for family in FAMILIES {
-            let Some(resolver) = self.resolver(family) else {
+            let Some(resolver) = self.options.resolver(family) else {
                 continue;
             };
             let origin = if from == Hook::Output {
@@ -386,9 +376,7 @@ impl Inputs<'_> {
                     set: local_set(family),
                 }
             };
-            let of_family =
-                |to: &&Option<IpAddr>| to.is_none_or(|ip| ip.is_ipv4() == (family == Family::V4));
-            for to in hijacked.iter().filter(of_family) {
+            for to in self.hijacked(family) {
                 let mut rule = vec![Term::Nfproto(family), origin.clone()];
                 rule.extend(to.map(Term::DaddrIs));
                 rule.extend([
@@ -1105,7 +1093,7 @@ mod tests {
         );
         let holds = |text: &str| {
             let address = ip(text);
-            let value = crate::options::to_bits(address);
+            let value = concord_common::cidr::to_bits(address);
             let family = if address.is_ipv4() {
                 Family::V4
             } else {

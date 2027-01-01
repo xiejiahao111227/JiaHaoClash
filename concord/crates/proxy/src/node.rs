@@ -2,32 +2,16 @@ use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
+use concord_common::addr::join_host_port;
+use concord_common::dial::{POOL_DIALS, refuse_loop};
 use concord_common::{
     Address, BoxStream, ConnStep, DialCx, DialEnv, Initiator, IpVersion, OutboundInfo,
-    OutboundKind, PacketSession, SockOpts, Tasks,
+    PacketSession, SockOpts, Tasks,
 };
-use concord_config::proxy::{CommonOpts, IpVersionPref, ProxyDef};
+use concord_config::proxy::{CommonOpts, ProxyDef};
 use concord_net::{dial_each, dial_stream};
 use concord_tls::{TlsConn, TlsConnector};
 use concord_transport::{DialScope, TransportStack};
-
-pub(crate) fn join_host_port(host: &str, port: u16) -> String {
-    if host.contains(':') && !host.starts_with('[') {
-        format!("[{host}]:{port}")
-    } else {
-        format!("{host}:{port}")
-    }
-}
-
-pub(crate) fn ip_version(pref: IpVersionPref) -> IpVersion {
-    match pref {
-        IpVersionPref::Dual => IpVersion::Dual,
-        IpVersionPref::V4 => IpVersion::Ipv4,
-        IpVersionPref::V6 => IpVersion::Ipv6,
-        IpVersionPref::V4Prefer => IpVersion::Ipv4Prefer,
-        IpVersionPref::V6Prefer => IpVersion::Ipv6Prefer,
-    }
-}
 
 /// How a node reaches its own server: directly, or through another node by name.
 #[derive(Clone)]
@@ -48,7 +32,7 @@ impl Egress {
             via: Some(common.dialer_proxy.as_str())
                 .filter(|via| !via.is_empty())
                 .map(Arc::from),
-            version: ip_version(common.ip_version),
+            version: common.ip_version,
             interface: Some(common.interface_name.as_str())
                 .filter(|name| !name.is_empty())
                 .map(Arc::from),
@@ -62,16 +46,14 @@ impl Egress {
         &self.name
     }
 
-    pub(crate) fn info(
-        &self,
-        kind: OutboundKind,
-        server: &str,
-        port: u16,
-        udp: bool,
-    ) -> OutboundInfo {
+    pub(crate) fn info(&self, def: &ProxyDef, server: &str, port: u16) -> OutboundInfo {
         OutboundInfo {
+            name: self.name.clone(),
+            kind: def.kind.outbound_kind(),
+            addr: Arc::from(join_host_port(server.trim_matches(['[', ']']), port)),
+            udp: def.carries_udp_unmuxed(),
+            provider: None,
             ip_version: self.version,
-            ..info(self.name.clone(), kind, server, port, udp)
         }
     }
 
@@ -80,8 +62,8 @@ impl Egress {
     }
 
     pub(crate) fn underlay(&self) -> concord_common::Underlay<'_> {
-        match self.via {
-            Some(_) => concord_common::Underlay::Dialer,
+        match self.via() {
+            Some(via) => concord_common::Underlay::Dialer(via),
             None => concord_common::Underlay::Own,
         }
     }
@@ -195,23 +177,6 @@ pub(crate) async fn resolve_server(
     Ok(cx.env.sockets.ip4p(resolved))
 }
 
-pub(crate) fn info(
-    name: impl Into<Arc<str>>,
-    kind: OutboundKind,
-    server: &str,
-    port: u16,
-    udp: bool,
-) -> OutboundInfo {
-    OutboundInfo {
-        name: name.into(),
-        kind,
-        addr: Arc::from(join_host_port(server, port)),
-        udp,
-        provider: None,
-        ip_version: IpVersion::Dual,
-    }
-}
-
 /// The server connection of a node: dial, TLS, then the transport layers.
 pub(crate) struct Link {
     pub(crate) egress: Egress,
@@ -243,11 +208,8 @@ impl Link {
     pub(crate) async fn open(&self, cx: &DialCx<'_>) -> io::Result<BoxStream> {
         let scope = DialScope::from_cx(cx);
         if self.stack.owns_dial() {
-            if crate::link::pool_dialing(self.egress.name()) {
-                return Err(
-                    concord_common::CoreError::DialerLoop(self.egress.name().to_string()).into(),
-                );
-            }
+            // A pool may hold a lock across its dial, so a loop has to fail before it.
+            refuse_loop(&POOL_DIALS, self.egress.name())?;
             return self.stack.apply_owned(&self.transport_host, &scope).await;
         }
         let dial = || self.egress.dial(cx, &self.server);
@@ -314,7 +276,7 @@ mod tests {
 
     use concord_common::BoxStream;
     use concord_config::proxy::TlsOpts;
-    use concord_config::{Capabilities, ProxyParse, parse_proxy};
+    use concord_config::{Capabilities, parse_proxy};
     use concord_tls::{TlsConn, TrustStore};
     use serde_json::json;
     use tokio::net::TcpListener;
@@ -330,8 +292,7 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
 
         let node = json!({"name": "n", "type": "http", "server": "127.0.0.1", "port": port});
-        let Ok(ProxyParse::Ok(def)) = parse_proxy(node.as_object().unwrap(), &Capabilities::full())
-        else {
+        let Ok(def) = parse_proxy(node.as_object().unwrap(), &Capabilities::full()) else {
             panic!("the node does not parse");
         };
         let options = TlsOpts {
@@ -395,9 +356,7 @@ mod tests {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let port = listener.local_addr().unwrap().port();
             let node = json!({"name": "n", "type": "http", "server": "127.0.0.1", "port": port});
-            let Ok(ProxyParse::Ok(def)) =
-                parse_proxy(node.as_object().unwrap(), &Capabilities::full())
-            else {
+            let Ok(def) = parse_proxy(node.as_object().unwrap(), &Capabilities::full()) else {
                 panic!("the node does not parse");
             };
             let options = TlsOpts {
@@ -520,7 +479,7 @@ mod tests {
             node["server"] = json!("100.64.0.2");
             node["port"] = json!(4000);
             let parsed = parse_proxy(node.as_object().unwrap(), &Capabilities::full());
-            let Ok(ProxyParse::Ok(def)) = parsed else {
+            let Ok(def) = parsed else {
                 panic!("{kind} did not parse");
             };
             let ctx = BuildCtx::new(

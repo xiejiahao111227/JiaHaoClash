@@ -6,14 +6,12 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use concord_common::addr::unmap_socket;
-use concord_common::{
-    BoxStream, CoreError, RawSocket, SockOpts, SocketFactory, io_error, ip4p_target,
-};
+use concord_common::addr::{unmap, unmap_socket};
+use concord_common::{BoxStream, CoreError, SockOpts, SocketFactory, io_error, ip4p_target};
 use concord_platform::{
     IcmpSocket, KEEP_ALIVE_IDLE, KEEP_ALIVE_INTERVAL, Platform, Protection, UDP_BUFFER,
     bind_to_interface, enable_tfo, grow_udp_buffers, icmp_echo_socket, is_global_unicast,
-    mptcp_protocol, prepare_udp_socket, raw_socket_of, set_routing_mark, with_foreign_socket,
+    keep_alive_or, mptcp_protocol, prepare_udp_socket, raw_socket_of, set_routing_mark,
 };
 use socket2::{Domain, Protocol, Socket, TcpKeepalive, Type};
 use tokio::net::{TcpListener, TcpSocket, TcpStream, UdpSocket};
@@ -24,8 +22,6 @@ use crate::held::Held;
 /// Stand-ins for "any peer" when a socket is bound for many: what routes a global address.
 const ANY_GLOBAL_V4: IpAddr = IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1));
 const ANY_GLOBAL_V6: IpAddr = IpAddr::V6(Ipv6Addr::new(0x2606, 0x4700, 0, 0, 0, 0, 0, 0x1111));
-
-const LISTEN_BACKLOG: i32 = i32::MAX;
 
 /// A socket with no one peer is routed as for a global address of its family, unless the address
 /// it binds already says otherwise.
@@ -59,14 +55,6 @@ fn domain_of(ip: IpAddr) -> Domain {
     match ip {
         IpAddr::V4(_) => Domain::IPV4,
         IpAddr::V6(_) => Domain::IPV6,
-    }
-}
-
-fn keep_alive(secs: u32, default: Duration) -> Duration {
-    if secs == 0 {
-        default
-    } else {
-        Duration::from_secs(u64::from(secs))
     }
 }
 
@@ -139,7 +127,7 @@ impl Sockets {
         opts: &SockOpts,
         wait: Duration,
     ) -> io::Result<()> {
-        let echo = EchoRequest::parse(message, dst.is_ipv6())
+        let mut echo = EchoRequest::parse(message, dst.is_ipv6())
             .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
         self.check_pressure()?;
         let protocol = if dst.is_ipv6() {
@@ -160,7 +148,11 @@ impl Sockets {
         socket.connect(&SocketAddr::new(dst, 0).into())?;
         socket.set_nonblocking(true)?;
         let socket = UdpSocket::from_std(socket.into())?;
-        socket.send(message).await?;
+        let mut message = message.to_vec();
+        if keeps_identifier {
+            echo.invert_identifier(&mut message);
+        }
+        socket.send(&message).await?;
         let mut buf = [0u8; 2048];
         tokio::time::timeout(wait, async {
             loop {
@@ -210,11 +202,37 @@ impl Sockets {
         }
     }
 
-    fn route(&self, socket: &Socket, opts: &SockOpts, dest: IpAddr) -> io::Result<()> {
+    fn dial_interface(&self, opts: &SockOpts, peer: IpAddr) -> io::Result<Option<(Arc<str>, u32)>> {
+        if unmap(peer).is_loopback()
+            && let Some(info) = self.platform.loopback_interface(peer)
+        {
+            return Ok(Some((info.name, info.index)));
+        }
+        self.resolve_interface(opts, peer)
+    }
+
+    /// Routes a socket that dials `peer`.
+    fn route(&self, socket: &Socket, opts: &SockOpts, peer: IpAddr) -> io::Result<()> {
+        self.route_through(socket, opts, peer, || self.dial_interface(opts, peer))
+    }
+
+    /// Routes a socket that others reach at `local`.
+    fn route_bound(&self, socket: &Socket, opts: &SockOpts, local: SocketAddr) -> io::Result<()> {
+        let dest = route_as(local);
+        self.route_through(socket, opts, dest, || self.resolve_interface(opts, dest))
+    }
+
+    fn route_through(
+        &self,
+        socket: &Socket,
+        opts: &SockOpts,
+        dest: IpAddr,
+        interface: impl FnOnce() -> io::Result<Option<(Arc<str>, u32)>>,
+    ) -> io::Result<()> {
         if self.held.guard(&*self.platform, raw_socket_of(socket)) == Protection::Refused {
             return Err(io_error("the host did not keep the socket out of its VPN"));
         }
-        if let Some((name, index)) = self.resolve_interface(opts, dest)? {
+        if let Some((name, index)) = interface()? {
             bind_to_interface(socket, &name, index, dest.is_ipv6())?;
         }
         if let Some(mark) = self.mark_for(opts, dest) {
@@ -239,8 +257,8 @@ impl Sockets {
             socket.set_keepalive(false)?;
         } else {
             let params = TcpKeepalive::new()
-                .with_time(keep_alive(opts.keep_alive_idle_secs, KEEP_ALIVE_IDLE))
-                .with_interval(keep_alive(
+                .with_time(keep_alive_or(opts.keep_alive_idle_secs, KEEP_ALIVE_IDLE))
+                .with_interval(keep_alive_or(
                     opts.keep_alive_interval_secs,
                     KEEP_ALIVE_INTERVAL,
                 ));
@@ -282,6 +300,20 @@ impl EchoRequest {
         })
     }
 
+    /// The system hands a reply to every ICMP socket, the application's own included, which
+    /// knows its replies by the identifier; sing-tun inverts it for that too.
+    fn invert_identifier(&mut self, message: &mut [u8]) {
+        let [_, _, sum0, sum1, id0, id1, ..] = message else {
+            return;
+        };
+        self.identifier = !self.identifier;
+        [*id0, *id1] = self.identifier.to_be_bytes();
+        // RFC 1624: the old word's complement and the new word are the same number here.
+        let sum = u32::from(!u16::from_be_bytes([*sum0, *sum1])) + 2 * u32::from(self.identifier);
+        let [_, _, high, low] = (sum % 0xffff).to_be_bytes();
+        [*sum0, *sum1] = [!high, !low];
+    }
+
     /// An IPv4 reply may arrive with its IP header, as on macOS or from a raw socket.
     fn is_answered_by(&self, reply: &[u8], identifier_kept: bool) -> bool {
         let message = match reply.first() {
@@ -308,17 +340,6 @@ fn bind_within_family(socket: &Socket, local: SocketAddr) -> io::Result<()> {
 
 #[async_trait]
 impl SocketFactory for Sockets {
-    fn prepare_foreign(
-        &self,
-        socket: RawSocket,
-        ipv6: bool,
-        dest: Option<IpAddr>,
-        opts: &SockOpts,
-    ) -> io::Result<()> {
-        let dest = dest.unwrap_or(if ipv6 { ANY_GLOBAL_V6 } else { ANY_GLOBAL_V4 });
-        with_foreign_socket(socket, |socket| self.route(socket, opts, dest))?
-    }
-
     async fn connect_tcp(&self, target: SocketAddr, opts: &SockOpts) -> io::Result<TcpStream> {
         let endpoint = self.ip4p(target);
         let socket = self.open_tcp(endpoint, opts)?;
@@ -350,6 +371,7 @@ impl SocketFactory for Sockets {
     }
 
     fn bind_udp(&self, peer: IpAddr, opts: &SockOpts) -> io::Result<UdpSocket> {
+        let peer = unmap(peer);
         self.check_pressure()?;
         let socket = Socket::new(domain_of(peer), Type::DGRAM, Some(Protocol::UDP))?;
         self.route(&socket, opts, peer)?;
@@ -361,7 +383,7 @@ impl SocketFactory for Sockets {
             IpAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
             IpAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
         };
-        socket.bind(&any.into())?;
+        bind_within_family(&socket, any)?;
         socket.set_nonblocking(true)?;
         UdpSocket::from_std(socket.into())
     }
@@ -370,7 +392,7 @@ impl SocketFactory for Sockets {
         let local = unmap_socket(local);
         self.check_pressure()?;
         let socket = Socket::new(domain_of(local.ip()), Type::DGRAM, Some(Protocol::UDP))?;
-        self.route(&socket, opts, route_as(local))?;
+        self.route_bound(&socket, opts, local)?;
         prepare_udp_socket(&socket)?;
         if opts.tunnel_udp_buffers {
             grow_udp_buffers(&socket, self.udp_buffer);
@@ -389,7 +411,7 @@ impl SocketFactory for Sockets {
         let local = unmap_socket(local);
         self.check_pressure()?;
         let socket = Socket::new(domain_of(local.ip()), Type::STREAM, Some(Protocol::TCP))?;
-        self.route(&socket, opts, route_as(local))?;
+        self.route_bound(&socket, opts, local)?;
         // On Windows SO_REUSEADDR lets another socket take a port that is in use.
         #[cfg(unix)]
         {
@@ -403,7 +425,7 @@ impl SocketFactory for Sockets {
             socket.set_reuse_address(true)?;
         }
         bind_within_family(&socket, local)?;
-        socket.listen(LISTEN_BACKLOG)?;
+        socket.listen(concord_platform::LISTEN_BACKLOG)?;
         socket.set_nonblocking(true)?;
         TcpListener::from_std(socket.into())
     }
@@ -481,7 +503,7 @@ mod tests {
 
     use super::*;
 
-    use crate::test_support::{FakePlatform, loopback_listener, loopback_udp};
+    use crate::test_support::{FakePlatform, loopback_listener};
     use concord_common::sync::lock;
 
     fn sockets(platform: &Arc<FakePlatform>) -> Sockets {
@@ -635,11 +657,7 @@ mod tests {
     }
 
     #[cfg(any(unix, windows))]
-    fn echo_request(kind: u8, id: u16, seq: u16) -> Vec<u8> {
-        let mut message = vec![kind, 0, 0, 0];
-        message.extend_from_slice(&id.to_be_bytes());
-        message.extend_from_slice(&seq.to_be_bytes());
-        message.extend_from_slice(b"concord");
+    fn ones_complement_sum(message: &[u8]) -> u16 {
         let mut sum: u32 = message
             .chunks(2)
             .map(|pair| u32::from(u16::from_be_bytes([pair[0], *pair.get(1).unwrap_or(&0)])))
@@ -647,8 +665,17 @@ mod tests {
         while sum > 0xffff {
             sum = (sum & 0xffff) + (sum >> 16);
         }
-        let checksum = (!sum as u16).to_be_bytes();
+        sum as u16
+    }
+
+    #[cfg(any(unix, windows))]
+    fn echo_request(kind: u8, id: u16, seq: u16) -> Vec<u8> {
+        let mut message = vec![kind, 0, 0, 0];
+        message.extend_from_slice(&id.to_be_bytes());
+        message.extend_from_slice(&seq.to_be_bytes());
+        message.extend_from_slice(b"concord");
         if kind == 8 {
+            let checksum = (!ones_complement_sum(&message)).to_be_bytes();
             message[2..4].copy_from_slice(&checksum);
         }
         message
@@ -723,6 +750,66 @@ mod tests {
         assert!(EchoRequest::parse(&[8, 0, 0], false).is_none());
     }
 
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn an_inverted_identifier_keeps_the_checksum_valid() {
+        let id = 0x1234u16;
+        for (v6, kind, reply_kind) in [(false, 8, 0), (true, 128, 129)] {
+            let mut without_seq = echo_request(kind, !id, 0);
+            without_seq[2..4].fill(0);
+            // The words other than the checksum then add up to 0xffff.
+            let edge = !ones_complement_sum(&without_seq);
+            for seq in [7, edge] {
+                let mut message = echo_request(kind, id, seq);
+                message[2..4].fill(0);
+                let checksum = (!ones_complement_sum(&message)).to_be_bytes();
+                message[2..4].copy_from_slice(&checksum);
+                let mut echo = EchoRequest::parse(&message, v6).unwrap();
+                echo.invert_identifier(&mut message);
+                assert_eq!(message[4..6], (!id).to_be_bytes());
+                assert_eq!(ones_complement_sum(&message), 0xffff, "{kind} {seq}");
+                let reply = |id: u16| {
+                    let mut reply = echo_request(kind, id, seq);
+                    reply[0] = reply_kind;
+                    reply
+                };
+                assert!(echo.is_answered_by(&reply(!id), true));
+                assert!(!echo.is_answered_by(&reply(id), true));
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn the_application_does_not_know_the_reply_to_a_direct_ping_as_its_own() {
+        let (id, seq) = (0x1234u16, 0x3320u16);
+        let application = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::ICMPV4)).unwrap();
+        application
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let application = std::net::UdpSocket::from(application);
+        sockets(&Arc::new(FakePlatform::default()))
+            .ping(
+                "127.0.0.1".parse().unwrap(),
+                &echo_request(8, id, seq),
+                &SockOpts::default(),
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+        let mut buf = [0u8; 2048];
+        let seen = loop {
+            let len = application.recv(&mut buf).unwrap();
+            let header = usize::from(buf[0] & 0x0f) * 4;
+            if let [0, 0, _, _, id0, id1, seq0, seq1, ..] = buf[header..len]
+                && u16::from_be_bytes([seq0, seq1]) == seq
+            {
+                break u16::from_be_bytes([id0, id1]);
+            }
+        };
+        assert_eq!(seen, !id);
+    }
+
     #[tokio::test]
     async fn udp_sockets_are_protected_and_family_matched() {
         let platform = Arc::new(FakePlatform::default());
@@ -731,8 +818,15 @@ mod tests {
             .bind_udp("203.0.113.1".parse().unwrap(), &SockOpts::default())
             .unwrap();
         assert!(v4.local_addr().unwrap().is_ipv4());
+        let mapped = factory
+            .bind_udp("::ffff:203.0.113.1".parse().unwrap(), &SockOpts::default())
+            .unwrap();
+        assert!(mapped.local_addr().unwrap().is_ipv4());
         if let Ok(v6) = factory.bind_udp("2001:db8::1".parse().unwrap(), &SockOpts::default()) {
             assert!(v6.local_addr().unwrap().is_ipv6());
+            // Dual-stack, its port could be one an IPv4 client already sends from, and its
+            // datagrams to that client's name would come back here.
+            assert!(socket2::SockRef::from(&v6).only_v6().unwrap());
         }
         assert!(!lock(&platform.protected).is_empty());
     }
@@ -749,7 +843,6 @@ mod tests {
         };
         let (listener, addr) = loopback_listener().await;
         let local: SocketAddr = "127.0.0.1:0".parse().unwrap();
-        let foreign = loopback_udp().await;
         let answers = [
             ("tcp", factory.connect_tcp(addr, &opts).await.err()),
             ("stream", factory.connect_stream(addr, &opts).await.err()),
@@ -757,12 +850,6 @@ mod tests {
             ("udp", factory.bind_udp(addr.ip(), &opts).err()),
             ("udp port", factory.bind_udp_at(local, &opts).err()),
             ("listener", factory.listen_tcp(local, false, &opts).err()),
-            (
-                "foreign",
-                factory
-                    .prepare_foreign(raw_socket_of(&foreign), false, None, &opts)
-                    .err(),
-            ),
         ];
         for (entry, err) in answers {
             let err = err.unwrap_or_else(|| panic!("{entry}: the socket was used"));
@@ -892,6 +979,65 @@ mod tests {
                 .is_err()
         );
         tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+
+    #[tokio::test]
+    async fn a_host_that_names_a_loopback_interface_has_loopback_dials_bound_to_it() {
+        let platform = Arc::new(FakePlatform::default());
+        let factory = sockets(&platform);
+        let named = |interface: Option<&str>| SockOpts {
+            interface: interface.map(Into::into),
+            ..SockOpts::default()
+        };
+        let bound = |opts: &SockOpts, peer: &str| {
+            factory
+                .dial_interface(opts, peer.parse().unwrap())
+                .map(|found| found.map(|(name, _)| name.to_string()))
+        };
+        let loopback = ["127.0.0.1", "::1", "::ffff:127.0.0.1"];
+        for peer in &loopback[..2] {
+            assert_eq!(bound(&named(Some("no-such-if0")), peer).unwrap(), None);
+        }
+        *lock(&platform.loopback_if) = Some(concord_platform::InterfaceInfo {
+            name: "lo9".into(),
+            index: 9,
+            addrs: vec![],
+        });
+        for peer in loopback {
+            for opts in [named(None), named(Some("no-such-if0"))] {
+                assert_eq!(bound(&opts, peer).unwrap().as_deref(), Some("lo9"));
+            }
+        }
+        for peer in ["8.8.8.8", "192.168.1.2", "169.254.3.4", "0.0.0.0"] {
+            assert_eq!(bound(&named(None), peer).unwrap(), None, "{peer}");
+        }
+        assert!(bound(&named(Some("no-such-if0")), "8.8.8.8").is_err());
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    #[tokio::test]
+    async fn only_the_dialling_side_is_bound_to_the_loopback_interface() {
+        let platform = Arc::new(FakePlatform::default());
+        let lo0 = concord_platform::interface_by_name("lo0").unwrap();
+        let index = std::num::NonZeroU32::new(lo0.index);
+        *lock(&platform.loopback_if) = Some(lo0);
+        let factory = sockets(&platform);
+        let opts = SockOpts::default();
+        let local = "127.0.0.1:0".parse().unwrap();
+        let listener = factory.listen_tcp(local, false, &opts).unwrap();
+        let port = factory.bind_udp_at(local, &opts).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let tcp = factory.connect_tcp(addr, &opts).await.unwrap();
+        let udp = factory.bind_udp(addr.ip(), &opts).unwrap();
+        let bound_to = |socket: socket2::SockRef<'_>| socket.device_index_v4().unwrap();
+        assert_eq!(bound_to((&tcp).into()), index);
+        assert_eq!(bound_to((&udp).into()), index);
+        assert_eq!(bound_to((&listener).into()), None);
+        assert_eq!(bound_to((&port).into()), None);
+        udp.connect(port.local_addr().unwrap()).await.unwrap();
+        udp.send(b"ping").await.unwrap();
+        let mut buf = [0u8; 8];
+        assert_eq!(port.recv(&mut buf).await.unwrap(), 4);
     }
 
     #[tokio::test]

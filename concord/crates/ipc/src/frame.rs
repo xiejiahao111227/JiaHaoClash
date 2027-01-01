@@ -4,8 +4,8 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
+use concord_message::{Incoming, MessageChannel, MessageReader, MessageWriter, SendError};
 use concord_proto::{MAX_MESSAGE, MAX_REPLY};
-use concord_rpc::{Incoming, MessageChannel, MessageReader, MessageWriter, SendError};
 use tokio::io::{
     AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf, ReadHalf, WriteHalf, copy, sink,
 };
@@ -128,14 +128,6 @@ impl<T: Connection> FramedChannel<T> {
             io,
             max_read: MAX_REPLY,
             max_write: MAX_MESSAGE,
-        }
-    }
-
-    pub fn with_limit(io: T, max: u64) -> Self {
-        FramedChannel {
-            io,
-            max_read: max,
-            max_write: max,
         }
     }
 }

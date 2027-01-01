@@ -4,7 +4,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll, ready};
 
-use concord_common::layered::{HeadRead, ReadLayer};
+use concord_common::layered::HeadRead;
 use concord_common::{Address, BoxRead, BoxWrite, Stream};
 use concord_tls::{TlsConn, TlsRead, TlsWrite};
 use concord_transport::Outgoing;
@@ -14,6 +14,9 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use super::vision_io::{VisionRead, VisionWrite};
 use crate::addr_codec::VMESS;
 use crate::lazy::HeadFirst;
+#[cfg(feature = "server")]
+use crate::reply_head::no_reply;
+use crate::reply_head::{ReplyHead, skip_reply};
 
 pub(crate) const FLOW_VISION: &str = "xtls-rprx-vision";
 pub(crate) const CMD_TCP: u8 = 1;
@@ -44,94 +47,25 @@ pub(crate) fn request_header(
     Ok(out)
 }
 
-enum Response {
-    Head { buf: [u8; 2], have: usize },
-    Skip(usize),
-    Done,
-}
-
-/// Reads and drops the `[version][addons length][addons]` that a VLESS server
-/// sends before the first payload byte.
-pub(crate) struct ResponseHead {
-    state: Response,
-}
-
-impl ResponseHead {
-    /// A server's request header was read before the stream was wrapped.
-    #[cfg(feature = "server")]
-    fn passed() -> Self {
-        ResponseHead {
-            state: Response::Done,
-        }
-    }
-}
+/// The `[version][addons length][addons]` a VLESS server sends before the first payload byte.
+type ResponseHead = ReplyHead<2>;
 
 pub(crate) fn response_skip<S>(inner: S) -> HeadRead<S, ResponseHead> {
-    HeadRead::new(
-        inner,
-        ResponseHead {
-            state: Response::Head {
-                buf: [0; 2],
-                have: 0,
-            },
-        },
-    )
-}
-
-impl ReadLayer for ResponseHead {
-    fn poll_read<R: AsyncRead + Unpin + ?Sized>(
-        &mut self,
-        inner: &mut R,
-        cx: &mut Context<'_>,
-        out: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        loop {
-            match &mut self.state {
-                Response::Head { buf, have } => {
-                    let tail = buf.get_mut(*have..).unwrap_or_default();
-                    let mut read = ReadBuf::new(tail);
-                    ready!(Pin::new(&mut *inner).poll_read(cx, &mut read))?;
-                    let n = read.filled().len();
-                    if n == 0 {
-                        return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
-                    }
-                    *have += n;
-                    if *have == 2 {
-                        let [version, addons] = *buf;
-                        if version != 0 {
-                            return Poll::Ready(Err(io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                "unexpected response version",
-                            )));
-                        }
-                        self.state = if addons == 0 {
-                            Response::Done
-                        } else {
-                            Response::Skip(usize::from(addons))
-                        };
-                    }
-                }
-                Response::Skip(left) => {
-                    let mut scratch = [0u8; 256];
-                    let take = (*left).min(scratch.len());
-                    let mut read = ReadBuf::new(scratch.get_mut(..take).unwrap_or_default());
-                    ready!(Pin::new(&mut *inner).poll_read(cx, &mut read))?;
-                    let n = read.filled().len();
-                    if n == 0 || n >= *left {
-                        self.state = Response::Done;
-                    } else {
-                        *left -= n;
-                    }
-                }
-                Response::Done => return Pin::new(&mut *inner).poll_read(cx, out),
-            }
+    skip_reply(inner, |[version, addons]| {
+        if version != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unexpected response version",
+            ));
         }
-    }
+        Ok(usize::from(addons))
+    })
 }
 
 const TLS13_SUPPORTED_VERSIONS: [u8; 6] = [0x00, 0x2b, 0x00, 0x02, 0x03, 0x04];
 const SERVER_HANDSHAKE: [u8; 3] = [0x16, 0x03, 0x03];
 const CLIENT_HANDSHAKE: [u8; 2] = [0x16, 0x03];
+const TLS_ALERT: u8 = 0x15;
 const APPLICATION_DATA: [u8; 3] = [0x17, 0x03, 0x03];
 const PADDING_HEADER: usize = 16 + 1 + 2 + 2;
 const BUFFER_LIMIT: usize = 8192 - PADDING_HEADER;
@@ -260,6 +194,15 @@ fn apply_padding(
     out.resize(out.len() + padding, 0);
 }
 
+/// Go's `tls.Conn.Read` takes a raw 0x15 right after a record for an alert and fails.
+fn cut_inside_record(rest: &[u8]) -> usize {
+    let half = 8192 / 2;
+    (21..=half)
+        .rev()
+        .find(|&cut| rest.get(cut) != Some(&TLS_ALERT))
+        .unwrap_or(half)
+}
+
 fn reshape(data: &[u8]) -> Vec<Range<usize>> {
     let mut pieces = Vec::new();
     if data.len() < BUFFER_LIMIT {
@@ -271,7 +214,7 @@ fn reshape(data: &[u8]) -> Vec<Range<usize>> {
         let rest = data.get(offset..).unwrap_or_default();
         let cut = rfind(rest, &APPLICATION_DATA)
             .filter(|cut| (21..=BUFFER_LIMIT).contains(cut))
-            .unwrap_or(8192 / 2);
+            .unwrap_or_else(|| cut_inside_record(rest));
         pieces.push(offset..offset + cut);
         offset += cut;
     }
@@ -339,7 +282,7 @@ impl Vision {
     pub(crate) fn serve(tls: TlsConn, response: Vec<u8>, user: [u8; 16]) -> io::Result<Self> {
         let (read, write) = halves(tls)?;
         Ok(Self::over(
-            HeadRead::new(read, ResponseHead::passed()),
+            no_reply(read),
             HeadFirst::new(write, response),
             user,
         ))
@@ -352,11 +295,7 @@ impl Vision {
         user: [u8; 16],
     ) -> Vision<super::encryption::EncryptedRead, super::encryption::EncryptedWrite> {
         let (read, write) = encrypted.into_halves();
-        Vision::over(
-            HeadRead::new(read, ResponseHead::passed()),
-            HeadFirst::new(write, response),
-            user,
-        )
+        Vision::over(no_reply(read), HeadFirst::new(write, response), user)
     }
 }
 
@@ -511,7 +450,7 @@ impl<R: VisionRead> AsyncRead for VisionReader<R> {
                 out.put_slice(data.get(..take).unwrap_or_default());
                 this.plain_pos += take;
                 if this.plain_pos == this.plain.len() {
-                    this.plain.clear();
+                    this.plain = Vec::new();
                     this.plain_pos = 0;
                 }
                 return Poll::Ready(Ok(()));
@@ -627,7 +566,10 @@ impl<W: VisionWrite> AsyncWrite for VisionWriter<W> {
             this.stage_filtered(&[]);
             ready!(this.drain(cx))?;
         }
-        this.output().poll_flush(cx)
+        ready!(this.output().poll_flush(cx))?;
+        this.tls_out = Outgoing::new();
+        this.raw_out = Outgoing::new();
+        Poll::Ready(Ok(()))
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -667,7 +609,7 @@ impl<R: VisionRead, W: VisionWrite> AsyncWrite for Vision<R, W> {
 
 impl<R: VisionRead, W: VisionWrite> Stream for Vision<R, W> {
     concord_common::stream_policy!(own: into_split;
-        default: read_requirements, write_requirements, poll_read_buffer, poll_write_buffer, tcp, peer_addr, needs_handshake, direct, into_tcp);
+        default: read_requirements, write_requirements, poll_read_buffer, poll_write_buffer, tcp, peer_addr, needs_handshake, direct, into_tcp, write_closed);
 
     fn into_split(self: Box<Self>) -> (BoxRead, BoxWrite) {
         let Vision { reader, writer } = *self;
@@ -680,6 +622,9 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::*;
+    use crate::testing::{
+        Gate, assert_flush_frees, assert_shutdown_resumes, pattern, poll_flush, poll_write,
+    };
 
     #[derive(Default)]
     struct Sent {
@@ -828,6 +773,29 @@ mod tests {
         let pieces = reshape(&data);
         assert_eq!(pieces[0], 0..5000);
         assert_eq!(pieces.last().map(|r| r.end), Some(9000));
+    }
+
+    #[test]
+    fn a_direct_cut_inside_a_record_leaves_no_alert_byte_first() {
+        let record = |alerts: Range<usize>| {
+            let mut data = vec![0x14; 9000];
+            data[..3].copy_from_slice(&APPLICATION_DATA);
+            data[alerts].fill(TLS_ALERT);
+            data
+        };
+        for (alerts, cut) in [(0..0, 4096), (4090..4097, 4089), (5..9000, 4096)] {
+            let data = record(alerts);
+            let mut writer = filtered_writer(false, true, true);
+            let mut cx = Context::from_waker(std::task::Waker::noop());
+            assert!(matches!(
+                Pin::new(&mut writer).poll_write(&mut cx, &data),
+                Poll::Ready(Ok(9000))
+            ));
+            let wire = writer.io.get_mut();
+            assert_eq!(wire.tls[16], COMMAND_DIRECT);
+            assert_eq!(wire.tls[21..21 + cut], data[..cut]);
+            assert_eq!(wire.raw, data[cut..]);
+        }
     }
 
     #[test]
@@ -1053,5 +1021,125 @@ mod tests {
             }
         }
         assert_eq!(payloads, vec![b"AAAA".to_vec(), b"BBBB".to_vec()]);
+    }
+
+    impl VisionWrite for Gate {
+        fn raw_write(&mut self) -> &mut (dyn AsyncWrite + Send + Unpin) {
+            self
+        }
+    }
+
+    #[test]
+    fn an_idle_vision_writer_holds_no_padded_frame_and_loses_none() {
+        let gate = Gate::new();
+        let mut writer = Vision::over(
+            response_skip(tokio::io::empty()),
+            HeadFirst::new(gate.clone(), Vec::new()),
+            [1; 16],
+        )
+        .writer;
+        let data = pattern(3000);
+        for flushed in [true, false] {
+            gate.set(100, true);
+            let written = poll_write(&mut writer, &data);
+            assert!(matches!(written, Poll::Ready(Ok(3000))));
+            if flushed {
+                assert_flush_frees(&gate, &mut writer, data.len());
+            } else {
+                assert_shutdown_resumes(&gate, &mut writer, data.len());
+            }
+        }
+        let wire = gate.written();
+        let mut at = 16;
+        for _ in 0..2 {
+            assert_eq!(wire[at], COMMAND_CONTINUE);
+            assert_eq!(be16(&wire, at + 1), Some(3000));
+            assert!(wire[at + 5..at + 3005] == data);
+            at += 3005 + usize::from(be16(&wire, at + 3).unwrap());
+        }
+        assert_eq!(at, wire.len());
+    }
+
+    #[tokio::test]
+    async fn vision_plaintext_is_freed_once_all_of_it_is_read() {
+        let mut reader = opened(Vec::new(), tokio::io::duplex(64).0);
+        reader.plain = pattern(3000);
+        let mut got = vec![0; 3000];
+        let (first, rest) = got.split_at_mut(1000);
+        reader.read_exact(first).await.unwrap();
+        assert_eq!(reader.plain.len(), 3000);
+        reader.read_exact(rest).await.unwrap();
+        assert_eq!(reader.plain.capacity(), 0);
+        assert!(got == pattern(3000));
+    }
+
+    #[test]
+    fn a_flush_reports_the_error_a_vision_write_met() {
+        let gate = Gate::new();
+        let mut writer = Vision::over(
+            response_skip(tokio::io::empty()),
+            HeadFirst::new(gate.clone(), Vec::new()),
+            [1; 16],
+        )
+        .writer;
+        gate.set(100, true);
+        gate.fail();
+        let written = poll_write(&mut writer, &[7; 3000]);
+        assert!(matches!(written, Poll::Ready(Ok(3000))));
+        for kind in [io::ErrorKind::ConnectionReset, io::ErrorKind::BrokenPipe] {
+            let flushed = poll_flush(&mut writer);
+            assert!(matches!(flushed, Poll::Ready(Err(err)) if err.kind() == kind));
+        }
+    }
+
+    /// Records that have been opened up to `plain`, over a stream read directly after them.
+    struct Opened {
+        plain: Vec<u8>,
+        raw: tokio::io::DuplexStream,
+    }
+
+    impl AsyncRead for Opened {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            _: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Ready(Err(io::ErrorKind::Unsupported.into()))
+        }
+    }
+
+    impl VisionRead for Opened {
+        fn raw_read(&mut self) -> &mut (dyn AsyncRead + Send + Unpin) {
+            &mut self.raw
+        }
+        fn has_pending_plaintext(&mut self) -> bool {
+            !self.plain.is_empty()
+        }
+        fn drain_plaintext(&mut self, out: &mut Vec<u8>) {
+            out.append(&mut self.plain);
+        }
+        fn at_record_boundary(&self) -> bool {
+            true
+        }
+    }
+
+    fn opened(plain: Vec<u8>, raw: tokio::io::DuplexStream) -> VisionReader<Opened> {
+        let writer = HeadFirst::new(Gate::new(), Vec::new());
+        Vision::over(response_skip(Opened { plain, raw }), writer, [1; 16]).reader
+    }
+
+    #[tokio::test]
+    async fn plaintext_left_at_the_direct_switch_comes_before_the_raw_bytes() {
+        let (near, mut far) = tokio::io::duplex(64);
+        let mut reader = opened(b"-opened".to_vec(), near);
+        reader.plain = b"read-left".to_vec();
+        reader.plain_pos = 5;
+        reader.switch_to_direct_read().unwrap();
+        far.write_all(b"-raw").await.unwrap();
+        drop(far);
+        let mut got = [0; 15];
+        reader.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, b"left-opened-raw");
+        assert_eq!(reader.plain.capacity(), 0);
     }
 }

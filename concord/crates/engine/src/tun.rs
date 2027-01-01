@@ -5,7 +5,7 @@ use std::time::Duration;
 use concord_common::cidr::IpCidrSet;
 use concord_common::{
     BoxStream, FlowHandler, FlowMeta, IcmpAnswer, Origin, SockOpts, Tasks, UdpFlow, UdpPayload,
-    UdpReply,
+    UdpReply, UdpRound,
 };
 use concord_config::net::IpCidr;
 use concord_config::tun::TunConfig;
@@ -14,8 +14,8 @@ use concord_platform::Platform;
 #[cfg(unix)]
 use concord_tun::StartError;
 use concord_tun::{
-    AddressSets, Congestion, DeviceSource, HandlerSink, IdRange, Prefix, SelfExclusion, Starting,
-    TunDeps, TunOptions, TunRunner,
+    AddressSets, Congestion, DEFAULT_MTU, DeviceSource, HandlerSink, IdRange, Prefix,
+    SelfExclusion, Starting, TunDeps, TunOptions, TunRunner,
 };
 use concord_tunnel::Tunnel;
 
@@ -27,7 +27,6 @@ pub(crate) mod redirect;
 use crate::engine::{Engine, GeneralPatch, TunPatch};
 use crate::error::Failure;
 
-const DEFAULT_MTU: u32 = 9000;
 const DEFAULT_INET4: &str = "198.18.0.1/30";
 const DEFAULT_INET6: &str = "fdfe:dcba:9876::1/126";
 
@@ -86,7 +85,7 @@ struct TunFlows {
 fn device_set(prefixes: impl IntoIterator<Item = Prefix>) -> IpCidrSet {
     prefixes
         .into_iter()
-        .map(|prefix| (prefix.addr(), prefix.len()))
+        .map(|prefix| (prefix.addr, prefix.prefix))
         .collect()
 }
 
@@ -99,7 +98,7 @@ impl FlowHandler for TunFlows {
         self.tunnel.handle_udp(flow, payload, reply);
     }
 
-    fn udp_round(&self, round: &mut dyn FnMut()) {
+    fn udp_round(&self, round: &mut dyn UdpRound) {
         self.tunnel.udp_round(round);
     }
 
@@ -112,31 +111,31 @@ impl FlowHandler for TunFlows {
         if fake || self.device.contains(dst) {
             return false;
         }
-        let sockets = Arc::clone(&self.sockets);
-        let message = message.to_vec();
-        self.tasks.spawn(async move {
-            match sockets
-                .ping(dst, &message, &SockOpts::default(), PING_WAIT)
-                .await
-            {
-                Ok(()) => answer(),
-                Err(err) => tracing::debug!("[ICMP] {dst} did not answer: {err}"),
-            }
-        });
+        echo(&self.sockets, &self.tasks, dst, message, answer);
         true
-    }
-
-    #[cfg(not(any(unix, windows)))]
-    fn handle_icmp(&self, _dst: IpAddr, _message: &[u8], _answer: IcmpAnswer) -> bool {
-        false
     }
 }
 
-fn prefixes(cidrs: &[IpCidr]) -> Vec<Prefix> {
-    cidrs
-        .iter()
-        .filter_map(|cidr| Prefix::new(cidr.addr, cidr.prefix))
-        .collect()
+/// Sends an echo request on from this host, and calls `answer` once its reply is there.
+#[cfg(any(unix, windows))]
+pub(crate) fn echo(
+    sockets: &Arc<Sockets>,
+    tasks: &Tasks,
+    dst: IpAddr,
+    message: &[u8],
+    answer: IcmpAnswer,
+) {
+    let sockets = Arc::clone(sockets);
+    let message = message.to_vec();
+    tasks.spawn(async move {
+        match sockets
+            .ping(dst, &message, &SockOpts::default(), PING_WAIT)
+            .await
+        {
+            Ok(()) => answer(),
+            Err(err) => tracing::debug!("[ICMP] {dst} did not answer: {err}"),
+        }
+    });
 }
 
 fn ids<T: Copy + Into<u32>>(ids: &[T]) -> Vec<IdRange> {
@@ -181,8 +180,8 @@ pub(crate) fn options_of(
             .collect(),
         auto_route: config.auto_route,
         strict_route: config.strict_route,
-        route_address: prefixes(&config.route_address),
-        route_exclude_address: prefixes(&config.route_exclude_address),
+        route_address: config.route_address.clone(),
+        route_exclude_address: config.route_exclude_address.clone(),
         include_interface: config.include_interface.clone(),
         exclude_interface: config.exclude_interface.clone(),
         include_mac_address: config.include_mac_address.clone(),
@@ -201,6 +200,15 @@ pub(crate) fn options_of(
     }
 }
 
+/// A device address with or without its length, which unlike a config's may have a leading zero.
+#[cfg(unix)]
+fn device_address(text: &str) -> Option<Prefix> {
+    match text.split_once('/') {
+        Some((addr, len)) => Prefix::new(addr.parse().ok()?, len.parse().ok()?),
+        None => Some(Prefix::host(text.parse().ok()?)),
+    }
+}
+
 /// `tun.Start`: how to run the descriptor the Android service hands over.
 #[cfg(unix)]
 pub(crate) fn vpn_options(
@@ -212,15 +220,16 @@ pub(crate) fn vpn_options(
         device: Some(concord_common::PRODUCT_NAME.to_owned()),
         mtu: tun.mtu.filter(|mtu| *mtu != 0).unwrap_or(DEFAULT_MTU),
         auto_route: false,
+        refuse_ipv6: tun.refuse_ipv6,
         ..TunOptions::default()
     };
     for address in tun.address.iter().map(|address| address.trim()) {
         if address.is_empty() {
             continue;
         }
-        let prefix = Prefix::parse(address)
+        let prefix = device_address(address)
             .ok_or_else(|| InheritedTunError::Address(address.to_string()))?;
-        if prefix.addr().is_ipv4() {
+        if prefix.is_ipv4() {
             options.inet4_address.push(prefix);
         } else {
             options.inet6_address.push(prefix);
@@ -281,11 +290,7 @@ pub(crate) fn start_runner(
         options,
         source,
         TunDeps {
-            sink: Arc::new(HandlerSink::new(
-                handler,
-                &options.inbound_name,
-                tasks.clone(),
-            )),
+            sink: Arc::new(HandlerSink::new(handler, tasks.clone())),
             dns: Some(tunnel.live_dns()),
             congestion,
             exclusion: hooks.exclusion,
@@ -333,6 +338,7 @@ pub struct InheritedTun {
     pub mtu: Option<u32>,
     pub address: Vec<String>,
     pub dns: Vec<String>,
+    pub refuse_ipv6: bool,
     pub congestion_controller: Option<String>,
 }
 
@@ -340,7 +346,7 @@ impl Engine {
     /// A host that owns the TUN hands the core a descriptor; otherwise the core opens a device
     /// by name.
     pub fn named_tun_supported(&self) -> bool {
-        self.host().tun == crate::TunOwner::Core
+        !self.host().platform.host_owns_tun()
     }
 
     /// Turns TUN on with this device. The commit turns it off again if the device did not come
@@ -373,18 +379,18 @@ impl Engine {
 
     /// Turns off the TUN device the core opened by name.
     pub async fn disable_tun(self: &Arc<Self>) -> Result<(), Failure> {
-        self.update(
-            GeneralPatch {
-                tun: Some(TunPatch {
-                    enable: false,
-                    device: None,
-                    auto_route: None,
-                }),
-                ..GeneralPatch::default()
-            }
-            .into(),
-        )
-        .await
+        let ticket = self.life_ticket()?;
+        let request = GeneralPatch {
+            tun: Some(TunPatch {
+                enable: false,
+                device: None,
+                auto_route: None,
+            }),
+            ..GeneralPatch::default()
+        };
+        self.update_with(ticket, Origin::Host, request.into(), None)
+            .await
+            .map(drop)
     }
 }
 
@@ -411,6 +417,21 @@ mod tests {
             Prefix::parse("28.0.0.1/30")
         );
         assert_eq!(inet4_of(None), Prefix::parse("198.18.0.1/30"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_inherited_address_is_read_loosely() {
+        let host = Some(cidr("10.0.0.1/32"));
+        let net = Some(cidr("10.0.0.1/8"));
+        for (text, read) in [
+            ("10.0.0.1", host),
+            ("10.0.0.1/08", net),
+            ("10.0.0.1/+8", net),
+            ("10.0.0.1/33", None),
+        ] {
+            assert_eq!(device_address(text), read, "{text}");
+        }
     }
 
     #[test]
@@ -471,6 +492,7 @@ mod tests {
             mtu: Some(1480),
             address: vec!["172.19.0.1/30".into(), " fdfe:dcba:9876::1/126".into()],
             dns: vec!["172.19.0.2".into()],
+            refuse_ipv6: true,
             congestion_controller: Some("bbr".into()),
         };
         let (options, _) = vpn_options(&tun, &ResourceProfile::default()).unwrap();
@@ -484,6 +506,7 @@ mod tests {
         assert_eq!(options.inet6_address.len(), 1);
         assert_eq!(options.dns_hijack, vec!["172.19.0.2:53".to_string()]);
         assert!(!options.auto_route);
+        assert!(options.refuse_ipv6);
     }
 
     #[test]
@@ -513,6 +536,7 @@ mod tests {
                 mtu: None,
                 address: Vec::new(),
                 dns: Vec::new(),
+                refuse_ipv6: false,
                 congestion_controller: None,
             };
             let (handed, _) = vpn_options(&tun, &resources).unwrap();
@@ -528,6 +552,7 @@ mod tests {
                 mtu: None,
                 address: vec![address.into()],
                 dns: vec![dns.into()],
+                refuse_ipv6: false,
                 congestion_controller: None,
             };
             vpn_options(&tun, &ResourceProfile::default()).is_err()
@@ -545,6 +570,7 @@ mod tests {
                 mtu,
                 address: Vec::new(),
                 dns: Vec::new(),
+                refuse_ipv6: false,
                 congestion_controller: None,
             };
             assert_eq!(

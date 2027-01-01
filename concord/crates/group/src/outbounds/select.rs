@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use concord_common::{Address, Network};
 
-use super::{Found, Outbounds, dummy_flow};
+use super::{Outbounds, dummy_flow};
 use crate::group::{Group, Policy};
 use crate::health::History;
 use crate::node::Node;
@@ -62,23 +62,11 @@ impl Outbounds {
         self.refresh_picks();
     }
 
-    /// Whether routing moved.
-    pub async fn select(&self, group: &str, proxy: &str) -> Result<bool, SelectError> {
-        let staged = self.stage_selection(group, proxy)?;
-        self.probe_selection(&staged).await;
-        Ok(self.settle_selection(staged))
-    }
-
-    /// [`Self::prepare_selection`] and [`Self::publish_selection`] at once.
-    pub fn stage_selection(&self, group: &str, proxy: &str) -> Result<Staged, SelectError> {
-        Ok(self.publish_selection(self.prepare_selection(group, proxy)?))
-    }
-
     /// Checks that `proxy` may be picked in `group`, or cleared when empty, and changes
     /// nothing: the pick and the pending one stand until [`Self::publish_selection`].
     pub fn prepare_selection(&self, group: &str, proxy: &str) -> Result<Prepared, SelectError> {
-        let target = match self.lookup(group) {
-            Some(Found::Node(Node::Group(target))) => target,
+        let target = match self.node(group) {
+            Some(Node::Group(target)) => target,
             Some(_) => return Err(SelectError::NotSelectable),
             None => return Err(SelectError::NoGroup),
         };
@@ -97,8 +85,8 @@ impl Outbounds {
     /// Stores the pick, as mihomo's `Set` does before it tests a fallback
     /// member (`fallback.go:139-145`); `settle_selection` tells whether routing
     /// moved once `probe_selection` has run. A fallback member believed dead is
-    /// marked under test before it is stored, so routing in between cannot drop
-    /// the pick before the test decides.
+    /// stored as under test, so routing in between cannot drop the pick before
+    /// its test decides.
     pub fn publish_selection(&self, prepared: Prepared) -> Staged {
         let Prepared { target, proxy } = prepared;
         let group = target.name();
@@ -107,11 +95,7 @@ impl Outbounds {
         let mut probing = None;
         target.cancel_pending_pick();
         if proxy.is_empty() {
-            if matches!(target.policy(), Policy::Select { .. }) {
-                store.set(group, "");
-            } else {
-                store.remove(group);
-            }
+            store.remove(group);
         } else {
             if matches!(target.policy(), Policy::Fallback)
                 && target
@@ -119,9 +103,10 @@ impl Outbounds {
                     .find(&proxy)
                     .is_some_and(|node| !node.health().alive_for(target.url()))
             {
-                probing = Some(store.probing(group));
+                probing = Some(store.set_probing(group, &proxy));
+            } else {
+                store.set(group, &proxy);
             }
-            store.set(group, &proxy);
         }
         // A pin moves when a smart group next changes by itself. Woken here, the background refresher still
         // looks again when the caller drops the request before `settle_selection`.

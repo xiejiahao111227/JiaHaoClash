@@ -64,7 +64,7 @@ impl FetchFailure {
                 },
                 None,
             ),
-            ResourceError::Load(_) | ResourceError::Other(_) => (FailureReason::Other, None),
+            ResourceError::Load(_) => (FailureReason::Other, None),
         };
         let detail = err.to_string();
         FetchFailure {
@@ -117,6 +117,9 @@ pub(super) struct Entry {
     /// Bytes of `file`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) size: Option<u64>,
+    /// What the server named the content of `file` by.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) etag: Option<String>,
 }
 
 /// On-disk v2 index of content-addressed managed module resources (inline scripts live only in
@@ -171,7 +174,7 @@ pub(super) fn managed_rel(file: &str) -> String {
     format!("{MANAGED_SUBDIR}/{file}")
 }
 
-/// Where downloads spill; emptied when a store opens.
+/// Where downloads spill; emptied before a store's first apply.
 pub(super) fn staging_dir() -> String {
     format!("{RESOURCES_DIR}/.staging")
 }

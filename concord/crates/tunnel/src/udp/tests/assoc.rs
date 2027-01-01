@@ -5,7 +5,9 @@ use concord_common::{
 };
 
 use super::lifecycle::{GateOutbound, test_runtime};
+use super::nat::handle_scoped;
 use super::*;
+use crate::udp::assoc::AssocScope;
 
 type Hook = Box<dyn Fn(Site) + Send + Sync>;
 
@@ -108,6 +110,7 @@ impl UdpReply for ProbeReply {
     fn poll_write_back(
         &self,
         cx: &mut Context<'_>,
+        _ticket: Option<&mut concord_common::waiters::Ticket>,
         _payload: &[u8],
         _from: &Address,
     ) -> Poll<io::Result<()>> {
@@ -399,6 +402,137 @@ async fn a_close_drops_the_pending_dial() {
     assert_eq!(rig.probe.requests.load(Ordering::SeqCst), 0);
 }
 
+async fn flows_ready(rig: &Rig) {
+    eventually("the flow is ready", || {
+        rig.inner.nat.flows.iter().all(|flow| {
+            matches!(
+                *read(&flow.phase),
+                FlowPhase::Active(_, ActiveState::Ready(_))
+            )
+        })
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dropped_association_sends_what_waits_for_its_dial_and_then_ends() {
+    let rig = rig(true);
+    let assoc = rig.open();
+    rig.send(&assoc, &target(), b"first");
+    rig.send(&assoc, &target(), b"second");
+    eventually("the dial starts", || {
+        rig.gate.dials.load(Ordering::SeqCst) == 1
+    })
+    .await;
+
+    drop(assoc);
+    rig.gate.release.notify_waiters();
+    rig.torn_down().await;
+
+    assert_eq!(rig.probe.sent(), [b"first".to_vec(), b"second".to_vec()]);
+    assert!(rig.probe.wire_closed.load(Ordering::SeqCst));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dropped_association_sends_what_waits_for_its_socket_and_then_ends() {
+    let rig = rig(false);
+    let assoc = rig.open();
+    rig.send(&assoc, &target(), b"first");
+    eventually("the first packet leaves", || rig.probe.sent().len() == 1).await;
+    flows_ready(&rig).await;
+    rig.probe.send_blocked.store(true, Ordering::SeqCst);
+    let polled = rig.probe.send_polls.load(Ordering::SeqCst);
+    rig.send(&assoc, &target(), b"parked");
+    rig.send(&assoc, &target(), b"queued");
+    eventually("the drain task parks", || {
+        rig.probe.send_polls.load(Ordering::SeqCst) >= polled + 2
+    })
+    .await;
+
+    drop(assoc);
+    rig.probe.unblock();
+    rig.torn_down().await;
+
+    let want = [b"first".to_vec(), b"parked".to_vec(), b"queued".to_vec()];
+    assert_eq!(rig.probe.sent(), want);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_association_outside_a_round_leaves_nothing_staged_when_it_drops() {
+    let mut rig = rig(false);
+    let wire = Arc::new(Wire {
+        batches: true,
+        ..Wire::default()
+    });
+    let gate = GateOutbound::arc(false, [wire.clone() as Arc<dyn PacketSession>]);
+    rig._runtime = test_runtime(&rig.tunnel, &rig.inner, gate);
+    let assoc = rig.open();
+    rig.send(&assoc, &target(), b"first");
+    eventually("the first packet leaves", || lock(&wire.sent).len() == 1).await;
+    flows_ready(&rig).await;
+
+    rig.send(&assoc, &target(), b"second");
+    assert_eq!(lock(&wire.sent).len(), 2);
+    drop(assoc);
+    rig.tables_empty().await;
+    assert!(lock(&wire.batched).is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dial_that_fails_or_the_tunnel_closing_lets_go_of_a_dropped_association() {
+    for closing in [false, true] {
+        let rig = rig(true);
+        let scope = Arc::new(AssocScope::default());
+        let held = Arc::downgrade(&scope);
+        let inbound = InboundInfo::new(InboundKind::Socks5);
+        let flow = UdpFlow {
+            inbound: &inbound,
+            src: source(),
+            conn: 900,
+            dst: target(),
+            dscp: 0,
+        };
+        let payload = UdpPayload::Borrowed(b"first");
+        handle_scoped(&rig.inner, Some(&scope), flow, payload, &rig.reply);
+        eventually("the dial starts", || {
+            rig.gate.dials.load(Ordering::SeqCst) == 1
+        })
+        .await;
+        drop(scope);
+        assert_ne!(held.strong_count(), 0, "the flow being set up holds it");
+
+        if closing {
+            rig.inner.table.close_all();
+        } else {
+            lock(&rig.gate.wires).clear();
+            rig.gate.release.notify_waiters();
+        }
+        rig.tables_empty().await;
+        eventually("the association is let go", || held.strong_count() == 0).await;
+        assert!(rig.probe.sent().is_empty(), "closing: {closing}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_socket_that_never_takes_a_datagram_holds_a_dropped_association_until_it_idles() {
+    let rig = rig(false);
+    let assoc = rig.open();
+    rig.probe.send_blocked.store(true, Ordering::SeqCst);
+    rig.send(&assoc, &target(), b"stuck");
+    eventually("the drain task parks", || {
+        rig.probe.send_polls.load(Ordering::SeqCst) >= 2
+    })
+    .await;
+    drop(assoc);
+    let idle = idle_for(socket_of(&target()).port(), b"stuck");
+    tokio::time::sleep(idle / 2).await;
+    assert_eq!(rig.inner.nat.slots.len(), 1);
+
+    tokio::time::sleep(idle).await;
+    rig.torn_down().await;
+    assert!(rig.probe.sent().is_empty());
+}
+
 /// Closes its association in the same poll that hands out the session.
 struct ClosingDialer {
     info: OutboundInfo,
@@ -470,7 +604,7 @@ async fn a_close_before_the_establish_task_runs_dials_nothing() {
     assert_eq!(rig.gate.dials.load(Ordering::SeqCst), 0);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_full_table_drops_its_least_recently_active_flow_for_an_association_s_new_one() {
     // When each queued flow was last active, as (the second one's tick, the others', the one
     // that goes): the second one longest ago, then all of them in the new flow's own tick.
@@ -487,7 +621,7 @@ async fn a_full_table_drops_its_least_recently_active_flow_for_an_association_s_
             let active = if n == 1 { second } else { others };
             flow.last_active.store(active, Ordering::Relaxed);
         }
-        rig.inner.nat.clock.store(6, Ordering::Relaxed);
+        tokio::time::advance(Duration::from_secs(6)).await;
         let assoc = rig.open();
 
         rig.send(&assoc, &target(), b"one more");
@@ -572,6 +706,7 @@ impl UdpReply for ClosingReply {
     fn poll_write_back(
         &self,
         _cx: &mut Context<'_>,
+        _ticket: Option<&mut concord_common::waiters::Ticket>,
         payload: &[u8],
         _from: &Address,
     ) -> Poll<io::Result<()>> {

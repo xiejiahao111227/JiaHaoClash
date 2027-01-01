@@ -3,6 +3,7 @@
     reason = "the clients and origins here are the outside world, not the core's own sockets"
 )]
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -12,7 +13,8 @@ use std::time::Duration;
 use concord_common::sync::lock;
 use concord_common::{CoreEvent, CoreOptions, EventSink, ResourcePhase, ResourceUpdate};
 use concord_engine::{
-    Engine, EngineConfig, Failure, GeneralPatch, ProxyView, SetupRequest, UpdateRequest,
+    Engine, EngineConfig, Failure, GeneralPatch, ProviderHolds, ProxyView, SetupRequest,
+    UpdateRequest, VehicleType,
 };
 use concord_platform::{NativePlatform, Platform};
 use concord_test_support::{eventually, notified_until, port_to_bind_later, tcp_echo, udp_echo};
@@ -31,6 +33,12 @@ mod modules;
 
 #[path = "e2e/scripts.rs"]
 mod scripts;
+
+#[path = "e2e/on_ios.rs"]
+mod on_ios;
+
+#[path = "e2e/on_ohos.rs"]
+mod on_ohos;
 
 #[path = "e2e/download_peak.rs"]
 mod download_peak;
@@ -63,6 +71,12 @@ mod dns_upstream;
 
 #[path = "e2e/refuse_all.rs"]
 mod refuse_all;
+
+#[path = "e2e/own_names.rs"]
+mod own_names;
+
+#[path = "e2e/gone_client.rs"]
+mod gone_client;
 
 const PATIENCE: Duration = Duration::from_secs(10);
 
@@ -334,6 +348,11 @@ struct Rig {
     home: tempfile::TempDir,
 }
 
+/// The host the MITM, script and module tests run under; `on_ios` and `on_ohos` have their own.
+fn rig() -> Rig {
+    Rig::new()
+}
+
 impl Rig {
     fn proxy(&self, name: &str) -> ProxyView {
         self.engine
@@ -351,9 +370,9 @@ impl Rig {
         }
     }
 
-    fn kind(&self, name: &str) -> &'static str {
+    fn kind(&self, name: &str) -> Cow<'static, str> {
         match self.proxy(name) {
-            ProxyView::Group(group) => group.kind,
+            ProxyView::Group(group) => group.kind.display_name().into(),
             ProxyView::Node(node) => node.kind,
         }
     }
@@ -375,10 +394,19 @@ impl Rig {
         build: impl FnOnce(EngineConfig) -> Arc<Engine>,
         platform: Arc<dyn Platform>,
     ) -> Rig {
+        Rig::hosted(home, build, platform, concord_engine::HostProfile::native())
+    }
+
+    fn hosted(
+        home: tempfile::TempDir,
+        build: impl FnOnce(EngineConfig) -> Arc<Engine>,
+        platform: Arc<dyn Platform>,
+        host: concord_engine::HostProfile,
+    ) -> Rig {
         let events = Arc::new(Events::default());
         let engine = build(EngineConfig {
             sink: events.clone(),
-            host: concord_engine::HostProfile::native(),
+            host,
             platform,
         });
         let init = engine.init_async(home.path().to_str().unwrap(), 0);
@@ -412,7 +440,7 @@ impl Rig {
         let text = format!("mixed-port: {}\n{config}", self.mixed);
         std::fs::write(self.home.path().join("config.yaml"), text).unwrap();
         self.engine
-            .setup(SetupRequest {
+            .host_setup(SetupRequest {
                 source: concord_engine::ProfileSource::Working,
                 selected,
                 options,
@@ -610,19 +638,19 @@ async fn a_rejected_config_falls_back_to_the_built_in_default_and_says_so() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_node_that_cannot_be_built_is_set_aside_and_the_config_runs() {
+async fn a_node_that_cannot_be_built_is_unavailable_and_the_config_runs() {
     let rig = Rig::new();
     let uuid = "6a4f3bc1-2c44-4a43-a5a3-3f1a2b0e6a11";
     let key = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
     let config = format!(
         "proxies:\n  \
          - {{name: pin, type: vless, server: 127.0.0.1, port: 1, uuid: {uuid}, tls: true, fingerprint: chrome}}\n  \
-         - {{name: ws-reality, type: vless, server: 127.0.0.1, port: 1, uuid: {uuid}, tls: false, network: ws, \
-         client-fingerprint: chrome, reality-opts: {{public-key: {key}}}}}\n\
+         - {{name: reality, type: vless, server: 127.0.0.1, port: 1, uuid: {uuid}, tls: true, \
+         reality-opts: {{public-key: {key}}}}}\n\
          proxy-providers:\n  \
          inline:\n    type: inline\n    payload:\n      \
          - {{name: in-pin, type: trojan, server: 127.0.0.1, port: 1, password: p, fingerprint: zz}}\n\
-         proxy-groups:\n  - {{name: G, type: select, proxies: [pin, ws-reality, DIRECT], use: [inline]}}\n\
+         proxy-groups:\n  - {{name: G, type: select, proxies: [pin, reality, DIRECT], use: [inline]}}\n\
          rules:\n  - MATCH,G\n"
     );
     rig.apply(&config).await.unwrap();
@@ -635,9 +663,9 @@ async fn a_node_that_cannot_be_built_is_set_aside_and_the_config_runs() {
     assert_eq!(
         warned,
         [
-            ("proxy_quarantined", "proxies.pin".to_string()),
-            ("proxy_quarantined", "proxies.ws-reality".to_string()),
-            ("proxy_quarantined", "proxy-providers.inline[0]".to_string()),
+            ("proxy_unavailable", "proxies.pin".to_string()),
+            ("proxy_unavailable", "proxies.reality".to_string()),
+            ("proxy_unavailable", "proxy-providers.inline[0]".to_string()),
         ]
     );
     rig.engine.shutdown().await;
@@ -715,9 +743,9 @@ async fn providers_load_over_the_tunnel_and_update_on_request() {
         .map(|view| view.name)
         .collect();
     assert_eq!(names, ["local", "sub"]);
-    let rule = rig.engine.providers().get("local").unwrap();
-    assert_eq!(rule.kind, "Rule");
-    assert_eq!(rule.vehicle_type, "HTTP");
+    let rule = rig.engine.providers().get("local", None).unwrap();
+    assert!(matches!(rule.holds, ProviderHolds::Rules { .. }));
+    assert_eq!(rule.vehicle, VehicleType::Http);
     assert_eq!(rule.count, 1);
     assert!(rig.home.path().join("rules/r.txt").is_file());
     assert_eq!(rig.selected("G").as_deref(), Some("fetched"));
@@ -727,15 +755,69 @@ async fn providers_load_over_the_tunnel_and_update_on_request() {
     assert_eq!(lock(&seen).len(), 1);
 
     let before = hits.load(Ordering::SeqCst);
-    rig.engine.providers().update("local").await.unwrap();
-    rig.engine.providers().update("sub").await.unwrap();
+    rig.engine.providers().update("local", None).await.unwrap();
+    rig.engine.providers().update("sub", None).await.unwrap();
     assert_eq!(hits.load(Ordering::SeqCst), before + 2);
 
-    let missing = rig.engine.providers().update("nope").await.unwrap_err();
+    let missing = rig
+        .engine
+        .providers()
+        .update("nope", None)
+        .await
+        .unwrap_err();
     assert!(
         matches!(missing, Failure::ProviderNotFound { .. }),
         "{missing:?}"
     );
+    rig.engine.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_proxy_provider_is_found_past_an_inline_rule_set_of_its_name() {
+    let node = |name: &str| {
+        format!("proxies:\n  - {{name: {name}, type: socks5, server: 127.0.0.1, port: 1}}\n")
+    };
+    let (server, hits) = http_server(HashMap::from([
+        ("/p.yaml", node("fetched")),
+        ("/r.txt", "10.0.0.0/8\n".to_string()),
+    ]))
+    .await;
+    let rig = Rig::new();
+    let proxies = format!(
+        "proxy-providers:\n  same:\n    type: http\n    url: http://{server}/p.yaml\n    path: providers/p.yaml\n\
+         proxy-groups:\n  - {{name: G, type: select, use: [same]}}\n"
+    );
+    let inline = "rule-providers:\n  same: {type: inline, behavior: domain, payload: [a.test]}\n\
+                  rules:\n  - RULE-SET,same,REJECT\n  - MATCH,DIRECT\n";
+    rig.apply(&format!("{proxies}{inline}")).await.unwrap();
+    let fetched = || {
+        let found = rig.engine.providers().get("same", None);
+        found.is_some_and(|view| {
+            view.count == 1 && matches!(view.holds, ProviderHolds::Proxies { .. })
+        })
+    };
+    assert!(eventually(fetched).await);
+    let before = hits.load(Ordering::SeqCst);
+    rig.engine.providers().update("same", None).await.unwrap();
+    assert_eq!(hits.load(Ordering::SeqCst), before + 1);
+    let loaded = node("loaded");
+    rig.engine
+        .providers()
+        .side_load("same", None, loaded)
+        .await
+        .unwrap();
+    assert!(eventually(|| rig.selected("G").as_deref() == Some("loaded")).await);
+
+    rig.apply(inline).await.unwrap();
+    assert!(rig.engine.providers().get("same", None).is_none());
+
+    let listed = format!(
+        "rule-providers:\n  same:\n    type: http\n    behavior: ipcidr\n    format: text\n    url: http://{server}/r.txt\n    path: rules/r.txt\n\
+         rules:\n  - RULE-SET,same,REJECT\n  - MATCH,DIRECT\n"
+    );
+    rig.apply(&format!("{proxies}{listed}")).await.unwrap();
+    let found = rig.engine.providers().get("same", None).unwrap();
+    assert!(matches!(found.holds, ProviderHolds::Rules { .. }));
     rig.engine.shutdown().await;
 }
 
@@ -792,7 +874,7 @@ async fn a_rule_provider_that_failed_its_first_fetch_is_retried_before_the_inter
         "the provider was not retried"
     );
     assert_eq!(hits.load(Ordering::SeqCst), 2);
-    assert_eq!(rig.engine.providers().get("local").unwrap().count, 1);
+    assert_eq!(rig.engine.providers().get("local", None).unwrap().count, 1);
     rig.engine.shutdown().await;
 }
 
@@ -837,7 +919,7 @@ async fn a_side_load_replaces_a_rule_set_without_a_reapply() {
 
     rig.engine
         .providers()
-        .side_load("local", format!("{}/32\n", echo.ip()))
+        .side_load("local", None, format!("{}/32\n", echo.ip()))
         .await
         .unwrap();
     assert!(refused(rig.mixed, echo).await);
@@ -863,7 +945,7 @@ async fn an_empty_mrs_cache_is_not_taken_as_loaded() {
     rig.engine.start_listeners().await;
     assert!(wait_loaded(&rig, "local").await);
     assert_eq!(hits.load(Ordering::SeqCst), 1);
-    assert_eq!(rig.engine.providers().get("local").unwrap().count, 1);
+    assert_eq!(rig.engine.providers().get("local", None).unwrap().count, 1);
     assert_eq!(std::fs::read(&cache).unwrap(), mrs);
     rig.engine.shutdown().await;
 }
@@ -1365,7 +1447,12 @@ async fn a_probe_through_a_group_names_the_node_it_left_by() {
     let url = format!("http://{server}/ip");
     let answer = rig
         .engine
-        .probe_outbound_ip("G".to_string(), vec![url], 5000, None)
+        .probe_outbound_ip(
+            "G".to_string(),
+            vec![url],
+            Some(Duration::from_secs(5)),
+            None,
+        )
         .await;
     assert_eq!(answer.body, "203.0.113.7", "{answer:?}");
     assert_eq!(answer.chains, ["up", "G"], "{answer:?}");
@@ -1653,6 +1740,57 @@ async fn a_sniffed_name_is_what_rules_see() {
         server.to_string(),
         "without override-destination the node dials the original address"
     );
+    rig.engine.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_name_with_capitals_meets_the_rules_in_lower_case() {
+    let (port, seen) = upstream_socks_to(Some(tcp_echo().await.port())).await;
+    let rig = Rig::new();
+    rig.apply(&format!(
+        "proxies:\n  - {{name: up, type: socks5, server: 127.0.0.1, port: {port}}}\n\
+         sniffer:\n  enable: true\n  parse-pure-ip: true\n  sniff:\n    TLS:\n      ports: [443]\n      override-destination: false\n\
+         rule-providers:\n  set: {{type: inline, behavior: domain, payload: ['+.set.test']}}\n\
+         rules:\n  - DOMAIN,exact.test,up\n  - DOMAIN-SUFFIX,suffix.test,up\n  - DOMAIN-KEYWORD,keyword,up\n  - DOMAIN-WILDCARD,wild*.test,up\n  - DOMAIN-REGEX,^Regex\\.Test$,up\n  - RULE-SET,set,up\n  - MATCH,REJECT\n",
+    ))
+    .await
+    .unwrap();
+    rig.engine.start_listeners().await;
+
+    let names = [
+        "Exact.Test",
+        "a.SUFFIX.test",
+        "KeyWord.test",
+        "WildCard.test",
+        "REGEX.test",
+        "a.Set.test",
+    ];
+    let mut wanted: Vec<String> = names.iter().map(|name| format!("{name}:80")).collect();
+    let mut open = Vec::new();
+    for target in &wanted {
+        let mut stream = TcpStream::connect(("127.0.0.1", rig.mixed)).await.unwrap();
+        stream
+            .write_all(format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
+        open.push(stream);
+    }
+    // By its sniffed SNI alone.
+    let target: SocketAddr = "192.0.2.1:443".parse().unwrap();
+    let mut stream = socks_connect(rig.mixed, target).await.unwrap();
+    stream
+        .write_all(&inbounds::client_hello("Exact.Test"))
+        .await
+        .unwrap();
+    wanted.push(target.to_string());
+
+    let missed = || {
+        let seen = lock(&seen);
+        let missed = wanted.iter().filter(|target| !seen.contains(target));
+        missed.cloned().collect::<Vec<_>>()
+    };
+    eventually(|| missed().is_empty()).await;
+    assert_eq!(missed(), Vec::<String>::new());
     rig.engine.shutdown().await;
 }
 
@@ -2251,10 +2389,10 @@ async fn a_rule_provider_update_and_side_load_from_a_caller_are_reported() {
     .unwrap();
     assert!(eventually(|| rig.events.phases("local").len() == 2).await);
 
-    rig.engine.providers().update("local").await.unwrap();
+    rig.engine.providers().update("local", None).await.unwrap();
     rig.engine
         .providers()
-        .side_load("local", "192.168.0.0/16\n".to_string())
+        .side_load("local", None, "192.168.0.0/16\n".to_string())
         .await
         .unwrap();
     assert_eq!(
