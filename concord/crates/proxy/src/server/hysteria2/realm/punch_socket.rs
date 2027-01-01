@@ -1,0 +1,156 @@
+use std::collections::HashMap;
+use std::fmt;
+use std::io::{self, IoSliceMut};
+use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Weak};
+use std::task::{Context, Poll, ready};
+
+use quinn::udp::{RecvMeta, Transmit};
+use quinn::{AsyncUdpSocket, UdpPoller};
+use tokio::sync::mpsc;
+
+use super::{EVENT_BUFFER, MAX_PUNCH_ATTEMPTS};
+use crate::hysteria2::realm::{punch, stun};
+use crate::server::quic::{retain_segments, send_direct};
+use crate::util::lock;
+
+type PunchAttempt = (punch::Metadata, mpsc::Sender<(SocketAddr, punch::Kind)>);
+
+/// Shared demux state referenced by background realm tasks. Holds only a [`Weak`] reference
+/// to the raw UDP socket so an in-flight deregister or punch task cannot delay port release
+/// once [`PunchSocket`] is dropped on reload.
+pub(super) struct PunchShared {
+    raw: Weak<dyn AsyncUdpSocket>,
+    local_v6: bool,
+    attempts: Mutex<HashMap<u64, PunchAttempt>>,
+    stun_tx: mpsc::Sender<Vec<u8>>,
+    next_id: AtomicU64,
+}
+
+impl PunchShared {
+    pub(super) fn new(raw: &Arc<dyn AsyncUdpSocket>, stun_tx: mpsc::Sender<Vec<u8>>) -> Self {
+        let local_v6 = raw.local_addr().is_ok_and(|a| a.is_ipv6());
+        PunchShared {
+            raw: Arc::downgrade(raw),
+            local_v6,
+            attempts: Mutex::new(HashMap::new()),
+            stun_tx,
+            next_id: AtomicU64::new(1),
+        }
+    }
+
+    pub(super) async fn send_raw(&self, to: SocketAddr, contents: &[u8]) -> io::Result<()> {
+        send_direct(&self.raw, self.local_v6, to, None, contents).await
+    }
+
+    pub(super) fn add_attempt(
+        &self,
+        metadata: punch::Metadata,
+    ) -> Option<(u64, mpsc::Receiver<(SocketAddr, punch::Kind)>)> {
+        let mut map = lock(&self.attempts);
+        if map.len() >= MAX_PUNCH_ATTEMPTS {
+            return None;
+        }
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = mpsc::channel(EVENT_BUFFER);
+        map.insert(id, (metadata, tx));
+        Some((id, rx))
+    }
+
+    pub(super) fn remove_attempt(&self, id: u64) {
+        lock(&self.attempts).remove(&id);
+    }
+
+    fn intercept(&self, data: &[u8], from: SocketAddr) -> bool {
+        if stun::is_message(data) {
+            let _ = self.stun_tx.try_send(data.to_vec());
+            return true;
+        }
+        let map = lock(&self.attempts);
+        if map.is_empty() {
+            return false;
+        }
+        for (metadata, tx) in map.values() {
+            if let Some(kind) = punch::decode(data, metadata) {
+                let _ = tx.try_send((from, kind));
+                return true;
+            }
+        }
+        false
+    }
+}
+
+pub(super) struct AttemptGuard<'a> {
+    pub(super) shared: &'a PunchShared,
+    pub(super) id: u64,
+}
+
+impl Drop for AttemptGuard<'_> {
+    fn drop(&mut self) {
+        self.shared.remove_attempt(self.id);
+    }
+}
+
+pub(super) struct PunchSocket {
+    raw: Arc<dyn AsyncUdpSocket>,
+    shared: Arc<PunchShared>,
+}
+
+impl PunchSocket {
+    pub(super) fn new(raw: Arc<dyn AsyncUdpSocket>, shared: Arc<PunchShared>) -> Self {
+        PunchSocket { raw, shared }
+    }
+}
+
+impl fmt::Debug for PunchSocket {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PunchSocket").finish_non_exhaustive()
+    }
+}
+
+impl AsyncUdpSocket for PunchSocket {
+    fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
+        self.raw.clone().create_io_poller()
+    }
+
+    fn try_send(&self, transmit: &Transmit<'_>) -> io::Result<()> {
+        self.raw.try_send(transmit)
+    }
+
+    fn poll_recv(
+        &self,
+        cx: &mut Context<'_>,
+        bufs: &mut [IoSliceMut<'_>],
+        meta: &mut [RecvMeta],
+    ) -> Poll<io::Result<usize>> {
+        loop {
+            let count = ready!(self.raw.poll_recv(cx, bufs, meta))?;
+            let received = meta.get_mut(..count).unwrap_or_default();
+            let kept = retain_segments(bufs, received, |meta, segment| {
+                let from = SocketAddr::new(meta.addr.ip().to_canonical(), meta.addr.port());
+                !self.shared.intercept(segment, from)
+            });
+            if kept > 0 {
+                return Poll::Ready(Ok(count));
+            }
+        }
+    }
+
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.raw.local_addr()
+    }
+
+    fn max_transmit_segments(&self) -> usize {
+        self.raw.max_transmit_segments()
+    }
+
+    fn max_receive_segments(&self) -> usize {
+        self.raw.max_receive_segments()
+    }
+
+    fn may_fragment(&self) -> bool {
+        self.raw.may_fragment()
+    }
+}

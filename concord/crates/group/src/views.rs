@@ -1,0 +1,187 @@
+use std::collections::HashSet;
+use std::sync::Arc;
+
+use concord_common::{Address, Excerpt, Network, Underlay};
+
+use crate::group::Group;
+use crate::health::HealthSnapshot;
+use crate::node::{Leaf, Node};
+use crate::outbounds::{Outbounds, dummy_flow};
+
+pub use concord_config::listing::{GroupView, NodeView, ProxyView, ProxyViews};
+
+fn node_view(leaf: &Leaf) -> NodeView {
+    NodeView {
+        name: leaf.name().clone(),
+        kind: leaf.wire_name(),
+        provider: leaf.provider().cloned(),
+        dialer_proxy: match leaf.outbound().underlay() {
+            Underlay::Dialer(via) => Some(via.into()),
+            Underlay::Own | Underlay::Device | Underlay::Policy(_) => None,
+        },
+        unavailable: leaf.outbound().unavailable().map(|why| why.reason.clone()),
+    }
+}
+
+impl Outbounds {
+    fn group_view(&self, group: &Arc<Group>, of: &Excerpt) -> GroupView {
+        let flow = dummy_flow(Address::new("", 0), Network::Tcp);
+        let members = group.members();
+        let (listing, more) = group.listing(&members, of);
+        let view = GroupView {
+            name: group.name().clone(),
+            kind: group.kind(),
+            now: Some(group.now(&flow)),
+            all: Some(listing),
+            more,
+            test_url: group.url().to_string(),
+            expected_status: Some(group.expected_text().to_string()),
+            fixed: Some(group.fixed(&members)),
+            hidden: group.hidden(),
+            icon: group.icon().to_string(),
+            empty_fallback: group.empty_fallback().name().clone(),
+        };
+        view.of_its_kind(&self.shared.default_url)
+    }
+
+    fn own_leaves(&self) -> impl Iterator<Item = &Arc<Leaf>> {
+        let names = self.node_order().iter();
+        names.filter_map(|name| match self.table().get(name) {
+            Some(Node::Leaf(leaf)) => Some(leaf),
+            _ => None,
+        })
+    }
+
+    /// The profile's own nodes and groups.
+    pub fn profile_members(&self) -> Vec<(ProxyView, NodeStateView)> {
+        let leaves = self.own_leaves().map(|leaf| {
+            let state = self.state_of(&Node::Leaf(leaf.clone()));
+            (ProxyView::Node(node_view(leaf)), state)
+        });
+        let groups = self.groups().iter().map(|group| {
+            let state = self.state_of(&Node::Group(group.clone()));
+            (
+                ProxyView::Group(self.group_view(group, &Excerpt::default())),
+                state,
+            )
+        });
+        leaves.chain(groups).collect()
+    }
+
+    /// The profile's own node or group of the name, whatever a rule reaches by it.
+    pub fn profile_node(&self, name: &str) -> Option<Node> {
+        if let Some(group) = self.groups().iter().find(|g| g.name().as_ref() == name) {
+            return Some(Node::Group(group.clone()));
+        }
+        let leaf = self
+            .own_leaves()
+            .find(|leaf| leaf.name().as_ref() == name)?;
+        Some(Node::Leaf(leaf.clone()))
+    }
+
+    fn visit_routable(&self, mut visit: impl FnMut(Node)) {
+        self.own_leaves()
+            .for_each(|leaf| visit(Node::Leaf(leaf.clone())));
+        let mut taken: HashSet<_> = self.table().keys().cloned().collect();
+        for provider in self.providers() {
+            for node in provider.nodes().winners() {
+                if taken.insert(node.name().clone()) {
+                    visit(node.clone());
+                }
+            }
+        }
+        for group in self.groups() {
+            visit(Node::Group(group.clone()));
+        }
+    }
+
+    /// What `proxy.list` shows: group names in config order with the built-in
+    /// `GLOBAL` first, and every routable name, where a node or a group of
+    /// the profile wins a name it shares with a provider's node.
+    /// `of` picks from each group's members, `only` leaves out every other group, and a node
+    /// in none of what is left is left out.
+    pub fn views(&self, of: &Excerpt, only: Option<&str>) -> ProxyViews {
+        let groups = self.groups().iter().map(|group| group.name());
+        let all = ProxyViews::order(groups, self.builtin_global());
+
+        let (mut leaves, mut groups) = (Vec::new(), Vec::new());
+        self.visit_routable(|item| match item {
+            Node::Leaf(leaf) => leaves.push(leaf),
+            Node::Group(group) => {
+                if only.is_none_or(|only| only == group.name().as_ref()) {
+                    groups.push(self.group_view(&group, of));
+                }
+            }
+        });
+        if !of.is_whole() || only.is_some() {
+            let members = groups.iter().flat_map(|group| group.all.iter().flatten());
+            let members: HashSet<_> = members.collect();
+            leaves.retain(|leaf| members.contains(leaf.name()));
+        }
+        let leaves = leaves
+            .iter()
+            .map(|leaf| (leaf.name().clone(), ProxyView::Node(node_view(leaf))));
+        let groups = groups
+            .into_iter()
+            .map(|group| (group.name.clone(), ProxyView::Group(group)));
+        let proxies = leaves.chain(groups).collect();
+        ProxyViews { all, proxies }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NodeStateView {
+    pub name: Arc<str>,
+    pub udp: bool,
+    pub health: HealthSnapshot,
+}
+
+impl Outbounds {
+    /// Every routable name when `names` is `None`; unknown names are left out.
+    pub fn node_states(&self, names: Option<&[String]>) -> Vec<NodeStateView> {
+        if let Some(names) = names {
+            return names
+                .iter()
+                .filter_map(|name| self.node(name))
+                .map(|node| self.state_of(&node))
+                .collect();
+        }
+        let mut states = Vec::new();
+        self.visit_routable(|node| states.push(self.state_of(&node)));
+        states
+    }
+
+    fn state_of(&self, node: &Node) -> NodeStateView {
+        NodeStateView {
+            udp: self.udp_of(node),
+            health: node.health().snapshot(),
+            name: node.name().clone(),
+        }
+    }
+
+    pub(crate) fn provider_leaf(&self, provider: &str, name: &str) -> Option<Arc<Leaf>> {
+        self.provider(provider)?.nodes().get(name).cloned()
+    }
+
+    pub fn provider_member(&self, provider: &str, name: &str) -> Option<(NodeView, NodeStateView)> {
+        let leaf = self.provider_leaf(provider, name)?;
+        let state = self.state_of(&Node::Leaf(leaf.clone()));
+        Some((node_view(&leaf), state))
+    }
+
+    /// One provider's own nodes, including those whose name another node hides in `views`.
+    pub fn provider_members(&self, provider: &str) -> Vec<(NodeView, NodeStateView)> {
+        let Some(provider) = self.provider(provider) else {
+            return Vec::new();
+        };
+        let nodes = provider.nodes();
+        nodes
+            .nodes()
+            .iter()
+            .filter_map(|node| match node {
+                Node::Leaf(leaf) => Some((node_view(leaf), self.state_of(node))),
+                Node::Group(_) => None,
+            })
+            .collect()
+    }
+}

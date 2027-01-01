@@ -1,0 +1,281 @@
+//! Reads a module, as Surge, Loon, Quantumult X and Stash write one, into the typed definitions
+//! the `mitm` section and the rule table take. Nothing here touches a file or the network: the
+//! caller hands in the text, the values the user set for its arguments and the files attached
+//! to it, and downloads what [ModuleDef::resources] names.
+//!
+//! Every definition carries the line of the module it came from, counted from 1. A line that
+//! does not take effect is either kept in its list with its error, as the profile's own lines
+//! are, or listed in [ModuleDef::ignored] with the reason.
+
+/// A line that does not parse, and what in it does not.
+#[derive(Debug)]
+pub(super) struct Unreadable(pub(super) String);
+
+impl From<String> for Unreadable {
+    fn from(detail: String) -> Self {
+        Self(detail)
+    }
+}
+
+impl From<&str> for Unreadable {
+    fn from(detail: &str) -> Self {
+        Self(detail.to_string())
+    }
+}
+
+mod arguments;
+#[cfg(test)]
+mod limits_tests;
+mod loon;
+mod network;
+mod qx;
+#[cfg(test)]
+mod qx_stash_tests;
+mod requirement;
+mod resource;
+mod rule;
+mod source;
+mod stash;
+mod surge;
+#[cfg(test)]
+mod surge_tests;
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use concord_common::budget::{BudgetExceeded, ByteBudget, DEFAULT_RESOURCE_LIMIT};
+use serde::Serialize;
+
+use super::hosts::{HostEntryDef, SourceEntryDef};
+use super::rules::{BodyRewriteDef, HeaderRewriteDef, MapLocalDef, UrlRewriteDef};
+use super::script::ScriptDef;
+use super::text::shown_start;
+use super::{Items, MitmDef, MitmLine, Read};
+use crate::report::Platform;
+
+pub use arguments::{ArgumentDef, ArgumentKind};
+pub use concord_proto::types::{
+    MitmIgnoreReason as IgnoreReason, MitmModuleFormat as ModuleFormat,
+    MitmModuleMeta as ModuleMeta, MitmModuleOff as ModuleOff, MitmResourceKind as ResourceKind,
+};
+pub use network::{DomainEntry, ListEdit, NetworkDef};
+pub use requirement::Environment;
+pub(crate) use resource::is_url;
+pub use resource::{InlineFile, ResourceDef};
+pub use rule::{InlineRule, ModuleRule, Policy, ProviderKind, RuleSetDef, RuleSetSource};
+
+const MODULE_LIMIT: u64 = DEFAULT_RESOURCE_LIMIT;
+const IOS_MODULE_LIMIT: u64 = 8 << 20;
+
+/// Holds for the module's text, and again for what reading it adds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ModuleLimit(u64);
+
+impl Default for ModuleLimit {
+    fn default() -> Self {
+        ModuleLimit(MODULE_LIMIT)
+    }
+}
+
+impl ModuleLimit {
+    pub fn of(platform: Platform) -> Self {
+        match platform {
+            Platform::Ios => ModuleLimit(IOS_MODULE_LIMIT),
+            _ => ModuleLimit::default(),
+        }
+    }
+
+    pub fn bytes(self) -> u64 {
+        self.0
+    }
+
+    fn check(self, text: &str) -> Result<(), BudgetExceeded> {
+        self.budget().charge_usize(text.len())
+    }
+
+    fn budget(self) -> ByteBudget {
+        ByteBudget::new(self.0)
+    }
+}
+
+/// What [read_module] reads besides the text.
+#[derive(Clone, Copy, Debug)]
+pub struct ModuleInput<'a> {
+    /// By argument name, as the user set it; a declared argument missing here takes its default.
+    pub arguments: &'a BTreeMap<String, String>,
+    /// By the relative path the module names, the file in the resources directory the host
+    /// stored it as.
+    pub attachments: &'a BTreeMap<String, String>,
+    pub environment: &'a Environment,
+    pub limit: ModuleLimit,
+}
+
+/// A definition and the module line it came from. One line may give several, as a hostname line
+/// of many items does.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ModuleLine<T> {
+    pub line: u32,
+    pub def: T,
+}
+
+/// A `hostname` line: `%INSERT%` puts its items ahead of what every module appends.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostLine {
+    pub insert: bool,
+    pub items: Items<HostEntryDef>,
+}
+
+/// The module's part of each of the section's lists, in module order.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ModuleLists {
+    pub hostname: Vec<ModuleLine<HostLine>>,
+    pub hostname_disabled: Vec<ModuleLine<Items<HostEntryDef>>>,
+    /// Surge's `force-http-engine-hosts`: plain HTTP these hosts carry goes through the HTTP
+    /// engine, and their TLS is never decrypted.
+    pub force_http_hostname: Vec<ModuleLine<Items<HostEntryDef>>>,
+    /// The module's own hostnames, when it asks not to verify their servers.
+    pub skip_server_cert_verify: Option<ModuleLine<Vec<HostEntryDef>>>,
+    pub client_source_address: Vec<ModuleLine<Items<SourceEntryDef>>>,
+    /// The line that turns on HTTP/2 towards clients.
+    pub h2: Option<u32>,
+    pub url_rewrite: Vec<ModuleLine<Read<UrlRewriteDef>>>,
+    pub header_rewrite: Vec<ModuleLine<Read<HeaderRewriteDef>>>,
+    pub body_rewrite: Vec<ModuleLine<Read<BodyRewriteDef>>>,
+    pub map_local: Vec<ModuleLine<Read<MapLocalDef>>>,
+    pub request_body_mock: Vec<ModuleLine<Read<MapLocalDef>>>,
+    pub script: Vec<ModuleLine<Read<ScriptDef>>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct IgnoredLine {
+    pub line: u32,
+    pub reason: IgnoreReason,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ModuleDef {
+    pub format: ModuleFormat,
+    pub meta: ModuleMeta,
+    pub arguments: Vec<ArgumentDef>,
+    pub off: Option<ModuleOff>,
+    pub lists: ModuleLists,
+    /// In module order, ahead of the profile's own rules.
+    pub rules: Vec<ModuleLine<ModuleRule>>,
+    /// The rule sets the rules name, under names no profile uses.
+    pub rule_sets: Vec<RuleSetDef>,
+    pub resources: Vec<ResourceDef>,
+    pub inline_files: Vec<InlineFile>,
+    pub network: NetworkDef,
+    /// The lines that declare a script Concord runs, whatever the arguments turn off: what the
+    /// user consents to.
+    pub declared_scripts: Vec<u32>,
+    pub ignored: Vec<IgnoredLine>,
+}
+
+impl ModuleDef {
+    /// Whether turning it on changes what the user set for traffic it does not itself
+    /// rewrite, which they confirm first.
+    pub fn asks_consent(&self) -> bool {
+        !self.network.is_empty()
+            || self.lists.skip_server_cert_verify.is_some()
+            || !self.lists.client_source_address.is_empty()
+    }
+}
+
+impl ModuleDef {
+    /// The module's lists as a section in force, each line as the module wrote it, numbered
+    /// by its module line: what the engine compiles and views. `text` is the module read.
+    pub fn section(&self, text: &str) -> MitmDef {
+        let lines = &lines(text);
+        let lists = &self.lists;
+        let skip = lists.skip_server_cert_verify.as_ref().map(|line| {
+            let (index, text) = line_at(lines, line.line);
+            MitmLine {
+                index,
+                text: shown_start(text).into(),
+                read: Items {
+                    items: line.def.clone(),
+                    error: None,
+                    rejected: Vec::new(),
+                },
+                origin: None,
+            }
+        });
+        MitmDef {
+            enable: true,
+            h2: lists.h2.is_some(),
+            hostname: each_line(&lists.hostname, lines, |line| line.items.clone()),
+            hostname_disabled: each_line(&lists.hostname_disabled, lines, Clone::clone),
+            skip_server_cert_verify_hostname: skip.into_iter().collect(),
+            client_source_address: each_line(&lists.client_source_address, lines, Clone::clone),
+            url_rewrite: each_line(&lists.url_rewrite, lines, Clone::clone),
+            header_rewrite: each_line(&lists.header_rewrite, lines, Clone::clone),
+            body_rewrite: each_line(&lists.body_rewrite, lines, Clone::clone),
+            map_local: each_line(&lists.map_local, lines, Clone::clone),
+            request_body_mock: each_line(&lists.request_body_mock, lines, Clone::clone),
+            script: each_line(&lists.script, lines, Clone::clone),
+            ..MitmDef::default()
+        }
+    }
+
+    /// `force-http-engine-hosts` as a section's `hostname` list, for viewing.
+    pub fn force_http_section(&self, text: &str) -> MitmDef {
+        MitmDef {
+            enable: true,
+            hostname: each_line(&self.lists.force_http_hostname, &lines(text), Clone::clone),
+            ..MitmDef::default()
+        }
+    }
+}
+
+fn line_at<'a>(lines: &[&'a str], line: u32) -> (usize, &'a str) {
+    let index = line as usize;
+    let text = lines
+        .get(index.saturating_sub(1))
+        .copied()
+        .unwrap_or_default();
+    (index, text)
+}
+
+fn each_line<T, U>(
+    list: &[ModuleLine<T>],
+    lines: &[&str],
+    map: impl Fn(&T) -> U,
+) -> Vec<MitmLine<U>> {
+    let mut last: Option<(usize, Arc<str>)> = None;
+    list.iter()
+        .map(|line| {
+            let (index, text) = line_at(lines, line.line);
+            let text = match &last {
+                Some((at, shared)) if *at == index => shared.clone(),
+                _ => shown_start(text).into(),
+            };
+            last = Some((index, text.clone()));
+            MitmLine {
+                index,
+                text,
+                read: map(&line.def),
+                origin: None,
+            }
+        })
+        .collect()
+}
+
+/// The lines of `text` trimmed, the first at index 0 for line 1, as definitions count them.
+pub fn lines(text: &str) -> Vec<&str> {
+    source::numbered(text)
+        .map(|(_, line)| line.trim())
+        .collect()
+}
+
+pub fn read_module(text: &str, input: &ModuleInput<'_>) -> Result<ModuleDef, BudgetExceeded> {
+    input.limit.check(text)?;
+    let lines = lines(text);
+    Ok(if stash::is_override(text) {
+        stash::read(text, &lines, input)
+    } else {
+        surge::read_lines(&lines, input)
+    })
+}

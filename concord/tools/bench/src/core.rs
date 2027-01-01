@@ -1,0 +1,613 @@
+//! The cores under test: Concord as the shipped `concord` over its control
+//! connection, mihomo through `-d <home> -f <config>`. Each runs from a copy of
+//! the binary taken when the run began, so a rebuild halfway through changes nothing.
+
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::{Duration, Instant};
+
+use serde::Serialize;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use tokio::io::AsyncWriteExt;
+use tokio::process::{Child, Command};
+
+use crate::RunArgs;
+use crate::control::{self, Control, Endpoint};
+use crate::isolate::{self, Placement};
+use crate::singbox;
+use crate::socks::{self, Entry};
+
+const READY_TIMEOUT: Duration = Duration::from_secs(30);
+/// The end of a core's output kept in a startup error, enough for a panic or a config error.
+const OUTPUT_TAIL: usize = 4096;
+
+/// Appends the end of the core's output to a startup error, so the job's log shows why the core failed.
+fn with_output(err: String, log: &Path) -> String {
+    let Ok(bytes) = std::fs::read(log) else {
+        return err;
+    };
+    let tail = String::from_utf8_lossy(&bytes[bytes.len().saturating_sub(OUTPUT_TAIL)..]);
+    match tail.trim_end() {
+        "" => format!("{err}; the core wrote nothing"),
+        tail => format!("{err}; the core's last output:\n{tail}"),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Kind {
+    Concord,
+    Mihomo,
+    Singbox,
+    Ssrust,
+}
+
+/// A mihomo core takes the TUN entry only when asked for by name.
+pub fn check_tun_cores(cores: &[CoreSpec], tun: bool, mihomo_allowed: bool) -> Result<(), String> {
+    match cores.iter().find(|core| core.kind == Kind::Mihomo) {
+        Some(core) if tun && !mihomo_allowed => Err(format!(
+            "--tun is judged against sing-box's Go stack: give the Go arm as NAME=singbox:PATH, \
+             or pass --tun-mihomo to run `{}` as well",
+            core.name
+        )),
+        _ => Ok(()),
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct CoreSpec {
+    pub name: String,
+    pub kind: Kind,
+    pub source: String,
+    pub binary: PathBuf,
+    pub sha256: String,
+    pub size: u64,
+    pub version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub server: Option<Box<CoreSpec>>,
+}
+
+/// The arms of a run. One that names none, or asks for these too, has the release build and the Go cores it was given.
+pub(crate) fn specs(args: &RunArgs) -> Vec<String> {
+    let go = |arm: &str, path: Option<&PathBuf>| path.map(|p| format!("{arm}:{}", p.display()));
+    let mihomo = args.mihomo.as_ref();
+    let defaults = [
+        Some("concord=concord:target/release/concord".into()),
+        go("sing-box=singbox", args.sing_box.as_ref()),
+        go("go=mihomo", mihomo.filter(|_| !args.tun || args.tun_mihomo)),
+    ];
+    let mut specs = args.cores.clone();
+    if !args.attach.is_empty() {
+        specs.clear();
+    } else if specs.is_empty() || args.default_cores {
+        specs.splice(0..0, defaults.into_iter().flatten());
+    }
+    specs
+}
+
+impl CoreSpec {
+    /// `NAME=concord:PATH`, `NAME=mihomo:PATH`, `NAME=singbox:PATH`, `NAME=ssrust:PATH`, or
+    /// `NAME=rev:GITREV` for Concord built from that commit.
+    pub fn parse(text: &str, snapshot_dir: &Path) -> Result<CoreSpec, String> {
+        let (name, spec) = text
+            .split_once('=')
+            .ok_or(format!("--core {text}: expected NAME=KIND:PATH"))?;
+        let (kind, value) = spec
+            .split_once(':')
+            .ok_or(format!("--core {text}: expected KIND:PATH"))?;
+        let (kind, path) = match kind {
+            "concord" => (Kind::Concord, PathBuf::from(value)),
+            "mihomo" | "go" => (Kind::Mihomo, PathBuf::from(value)),
+            "singbox" | "sing-box" => (Kind::Singbox, PathBuf::from(value)),
+            "ssrust" => (Kind::Ssrust, PathBuf::from(value)),
+            "rev" => (Kind::Concord, crate::revs::build(value)?),
+            other => return Err(format!("--core {text}: unknown kind {other}")),
+        };
+        if name.is_empty()
+            || !name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
+        {
+            return Err(format!(
+                "--core {text}: names are letters, digits, '-', '_' or '.'"
+            ));
+        }
+        let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        std::fs::create_dir_all(snapshot_dir).map_err(|e| e.to_string())?;
+        let binary = snapshot_dir.join(name);
+        std::fs::write(&binary, &bytes).map_err(|e| e.to_string())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755))
+                .map_err(|e| e.to_string())?;
+        }
+        let version = match kind {
+            Kind::Mihomo | Kind::Singbox | Kind::Ssrust => std::process::Command::new(&binary)
+                .arg(match kind {
+                    Kind::Ssrust => "--version",
+                    Kind::Singbox => "version",
+                    Kind::Concord | Kind::Mihomo => "-v",
+                })
+                .output()
+                .ok()
+                .and_then(|o| String::from_utf8(o.stdout).ok())
+                .and_then(|s| s.lines().next().map(str::to_string)),
+            Kind::Concord => None,
+        };
+        Ok(CoreSpec {
+            name: name.to_string(),
+            kind,
+            source: spec.to_string(),
+            binary,
+            sha256: hex::encode(Sha256::digest(&bytes)),
+            size: bytes.len() as u64,
+            version,
+            server: None,
+        })
+    }
+}
+
+fn ssrust_profile(proxy: Option<&Value>, mixed: u16) -> Result<Value, String> {
+    let proxy = proxy
+        .filter(|node| node["type"].as_str() == Some("ss") && node.get("plugin").is_none())
+        .ok_or("ssrust requires a plain Shadowsocks case")?;
+    let method = proxy["cipher"]
+        .as_str()
+        .filter(|method| matches!(*method, "aes-128-gcm" | "chacha20-ietf-poly1305"))
+        .ok_or("ssrust supports ss-aes128 and ss-chacha")?;
+    let server = proxy["server"].as_str().ok_or("ssrust: missing server")?;
+    let port = proxy["port"]
+        .as_u64()
+        .filter(|port| (1..=65535).contains(port))
+        .ok_or("ssrust: invalid server port")?;
+    let password = proxy["password"]
+        .as_str()
+        .ok_or("ssrust: missing password")?;
+    Ok(json!({
+        "server": server,
+        "server_port": port,
+        "method": method,
+        "password": password,
+        "local_address": "127.0.0.1",
+        "local_port": mixed,
+        "protocol": "socks",
+        "mode": "tcp_and_udp",
+        "no_delay": true,
+    }))
+}
+
+pub struct Launch<'a> {
+    pub spec: &'a CoreSpec,
+    pub home: PathBuf,
+    pub profile: String,
+    pub proxy: Option<Value>,
+    /// Concord takes the TUN section as an overlay; mihomo reads it from the profile; sing-box gets its own.
+    pub tun: Option<Value>,
+    pub mitm: Option<Value>,
+    pub mesh: Option<Value>,
+    /// The bench server's certificate, for a client that cannot skip verification.
+    pub trust: Option<PathBuf>,
+    pub mixed: u16,
+    pub placement: Placement,
+    pub log: PathBuf,
+    pub probe: SocketAddr,
+    pub entry: Entry,
+    pub log_level: &'a str,
+}
+
+fn overlay(launch: &Launch<'_>) -> Value {
+    // The app's settings win over the profile's for these keys, as in the embedding app.
+    let mut overlay = json!({
+        "mixed-port": launch.mixed,
+        "allow-lan": false,
+        "log-level": launch.log_level,
+        "ipv6": false,
+        "find-process-mode": "off",
+    });
+    for (key, section) in [
+        ("tun", &launch.tun),
+        ("mitm", &launch.mitm),
+        ("mesh", &launch.mesh),
+    ] {
+        if let Some(section) = section {
+            overlay[key] = section.clone();
+        }
+    }
+    overlay
+}
+
+/// The profile, for Concord with the keys of the overlay in place of its own, each on one line.
+fn profile_of(launch: &Launch<'_>) -> String {
+    if !matches!(launch.spec.kind, Kind::Concord) {
+        return launch.profile.clone();
+    }
+    let overlay = overlay(launch);
+    let taken = |line: &&str| {
+        let key = line.split_once(':').map_or("", |(key, _)| key);
+        overlay.get(key).is_none()
+    };
+    let mut text: String = launch.profile.split_inclusive('\n').filter(taken).collect();
+    for (key, value) in overlay.as_object().into_iter().flatten() {
+        text.push_str(&format!("{key}: {value}\n"));
+    }
+    text
+}
+
+fn apply_params(launch: &Launch<'_>, profile: &Path) -> Value {
+    let path = profile.to_string_lossy();
+    // A baseline built before `source` reads `profile` and `overlay`; each core ignores the
+    // fields of the other.
+    json!({
+        "source": {"whole": {"path": path}},
+        "profile": {"path": path},
+        "overlay": overlay(launch),
+    })
+}
+
+pub struct Running {
+    pub name: String,
+    pub pid: u32,
+    pub entry: Entry,
+    pub ready: Duration,
+    pub server: Option<Child>,
+    child: Child,
+    control: Option<Control>,
+}
+
+impl Running {
+    pub async fn start(launch: Launch<'_>) -> Result<Running, String> {
+        std::fs::create_dir_all(&launch.home).map_err(|e| e.to_string())?;
+        // Concord writes its effective config to `<home>/config.yaml`.
+        let profile = launch.home.join("profile.yaml");
+        std::fs::write(&profile, profile_of(&launch)).map_err(|e| e.to_string())?;
+        let command = || isolate::command(&launch.spec.binary, &launch.placement);
+        let logged = |command: &mut Command| {
+            isolate::spawn_logged(command, &launch.log, &launch.placement)
+                .map(|child| (child, None))
+                .map_err(|e| format!("spawn {}: {e}", launch.spec.binary.display()))
+        };
+        let started = Instant::now();
+        let mut setup = None;
+        let (child, control) = match launch.spec.kind {
+            Kind::Ssrust => {
+                if launch.tun.is_some() {
+                    return Err("ssrust does not support the benchmark TUN entry".into());
+                }
+                let config = ssrust_profile(launch.proxy.as_ref(), launch.mixed)?;
+                let path = launch.home.join("sslocal.json");
+                std::fs::write(&path, config.to_string()).map_err(|e| e.to_string())?;
+                logged(command().arg("-c").arg(path))?
+            }
+            Kind::Singbox => {
+                let config = singbox::profile(&launch).map_err(|gap| gap.to_string())?;
+                let path = launch.home.join("sing-box.json");
+                std::fs::write(&path, config.to_string()).map_err(|e| e.to_string())?;
+                let mut command = command();
+                command.args(["run", "-c"]).arg(path);
+                logged(command.arg("-D").arg(&launch.home))?
+            }
+            Kind::Mihomo => {
+                let mut command = command();
+                command.arg("-d").arg(&launch.home).arg("-f").arg(&profile);
+                logged(command.env("DISABLE_LOOPBACK_DETECTOR", "true"))?
+            }
+            Kind::Concord => {
+                let endpoint = Endpoint::bind()?;
+                let text = control::token();
+                let log = std::fs::File::create(&launch.log).map_err(|e| e.to_string())?;
+                let mut command = command();
+                // Without it an embedded core keeps its error log, such as a listener that failed
+                // to bind, on the control connection, and a startup error has nothing to quote.
+                command
+                    .arg(&endpoint.address)
+                    .env("CONCORD_DEBUG", "1")
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::null())
+                    .stderr(log);
+                let mut child = isolate::spawn(&mut command, &launch.placement)
+                    .map_err(|e| format!("spawn concord: {e}"))?;
+                if let Some(mut stdin) = child.stdin.take() {
+                    stdin
+                        .write_all(format!("{text}\n").as_bytes())
+                        .await
+                        .map_err(|e| format!("token: {e}"))?;
+                }
+                let mut control = Control::open(endpoint.accept().await?, &text).await?;
+                let home = launch.home.to_string_lossy().into_owned();
+                control.call("core.init", json!({"home": home})).await?;
+                control
+                    .call("config.apply", apply_params(&launch, &profile))
+                    .await?;
+                control.call("engine.start", json!({})).await?;
+                setup = Some(started.elapsed());
+                (child, Some(control))
+            }
+        };
+        // `ip netns exec` execs in place, so this is the core's pid either way.
+        let pid = child.id().ok_or("the core exited at once")?;
+
+        let mut running = Running {
+            name: launch.spec.name.clone(),
+            pid,
+            entry: launch.entry,
+            ready: Duration::ZERO,
+            server: None,
+            child,
+            control,
+        };
+        if launch.tun.is_some() {
+            wait_for_device(&launch.tun)
+                .await
+                .map_err(|e| with_output(e, &launch.log))?;
+        }
+        running
+            .wait_ready(launch.probe, started, setup)
+            .await
+            .map_err(|e| with_output(e, &launch.log))?;
+        running.ready = started.elapsed();
+        Ok(running)
+    }
+
+    /// `setup` is how long a Concord core took to answer its config and start, which tells a
+    /// slow start from a port that never opened.
+    async fn wait_ready(
+        &mut self,
+        probe: SocketAddr,
+        started: Instant,
+        setup: Option<Duration>,
+    ) -> Result<(), String> {
+        let mut last = String::new();
+        while started.elapsed() < READY_TIMEOUT {
+            if let Ok(Some(status)) = self.child.try_wait() {
+                return Err(format!("{} exited during start: {status}", self.name));
+            }
+            match echo_once(self.entry, probe).await {
+                Ok(()) => return Ok(()),
+                Err(err) => last = err.to_string(),
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let setup = setup.map_or(String::new(), |took| {
+            format!(
+                " ({} ms of it before engine.start returned)",
+                took.as_millis()
+            )
+        });
+        Err(format!(
+            "{} not ready after {READY_TIMEOUT:?}{setup}: {last}",
+            self.name
+        ))
+    }
+
+    pub fn alive(&mut self) -> bool {
+        [Some(&mut self.child), self.server.as_mut()]
+            .into_iter()
+            .flatten()
+            .all(|child| matches!(child.try_wait(), Ok(None)))
+    }
+
+    /// Asks the core to exit and returns how long it took: Concord leaves when its
+    /// control connection closes, as it does when the app quits; the others on SIGTERM.
+    pub async fn stop(mut self) -> Duration {
+        let started = Instant::now();
+        let concord = self.control.take().is_some();
+        #[cfg(unix)]
+        if !concord && let Some(pid) = self.child.id() {
+            #[allow(
+                unsafe_code,
+                reason = "kill takes a pid this process spawned and still owns"
+            )]
+            unsafe {
+                libc::kill(pid as libc::pid_t, libc::SIGTERM);
+            }
+        }
+        #[cfg(not(unix))]
+        if !concord {
+            let _ = self.child.start_kill();
+        }
+        if tokio::time::timeout(Duration::from_secs(10), self.child.wait())
+            .await
+            .is_err()
+        {
+            let _ = self.child.kill().await;
+        }
+        let took = started.elapsed();
+        // The next arm's server binds the same port.
+        if let Some(mut server) = self.server.take() {
+            let _ = server.kill().await;
+        }
+        took
+    }
+}
+
+#[cfg(not(unix))]
+async fn wait_for_device(_: &Option<Value>) -> Result<(), String> {
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn wait_for_device(tun: &Option<Value>) -> Result<(), String> {
+    let Some(device) = tun.as_ref().and_then(|t| t["device"].as_str()) else {
+        return Ok(());
+    };
+    // Not /sys/class/net: sysfs shows the namespace it was mounted in, not the one
+    // the harness entered with --link.
+    let name = std::ffi::CString::new(device).map_err(|e| e.to_string())?;
+    for _ in 0..600 {
+        #[allow(
+            unsafe_code,
+            reason = "if_nametoindex reads the NUL-terminated name and keeps no pointer"
+        )]
+        if unsafe { libc::if_nametoindex(name.as_ptr()) } != 0 {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    Err(format!("TUN device {device} never appeared"))
+}
+
+pub async fn echo_once(entry: Entry, target: SocketAddr) -> std::io::Result<()> {
+    use tokio::io::AsyncReadExt;
+    let work = async {
+        let mut stream = socks::connect(entry, target).await?;
+        stream.write_all(b"r").await?;
+        let mut byte = [0u8; 1];
+        stream.read_exact(&mut byte).await?;
+        socks::abort(stream);
+        Ok(())
+    };
+    tokio::time::timeout(Duration::from_secs(3), work)
+        .await
+        .unwrap_or_else(|_| Err(std::io::Error::other("probe timed out")))
+}
+
+#[cfg(test)]
+mod tests {
+    use concord_proto::types::{ApplySource, ConfigApplyParams};
+
+    use super::*;
+
+    #[test]
+    fn the_tailscale_case_reaches_config_apply_as_an_enabled_mesh_overlay() {
+        let spec = CoreSpec {
+            name: "arm".into(),
+            kind: Kind::Concord,
+            source: String::new(),
+            binary: PathBuf::new(),
+            sha256: String::new(),
+            size: 0,
+            version: None,
+            server: None,
+        };
+        let selected = crate::cases::find("tailscale").unwrap();
+        let mut case = crate::cases::build(selected, "10.9.0.2", 21_000, 0, Path::new("certs"));
+        case.proxy.as_mut().unwrap()["auth-key"] = json!("issued");
+        let launch = Launch {
+            spec: &spec,
+            home: PathBuf::new(),
+            profile: crate::cases::client_profile(&case, 4321, None, true),
+            proxy: case.proxy.clone(),
+            tun: None,
+            mitm: None,
+            mesh: crate::cases::mesh_section(&case),
+            trust: None,
+            mixed: 4321,
+            placement: Placement {
+                cpus: None,
+                netns: None,
+            },
+            log: PathBuf::new(),
+            log_level: "warning",
+            probe: SocketAddr::from(([127, 0, 0, 1], 1)),
+            entry: Entry::Socks(SocketAddr::from(([127, 0, 0, 1], 4321))),
+        };
+        assert!(launch.profile.contains("rules:\n  - MATCH,TAILSCALE\n"));
+        assert!(!launch.profile.contains("mesh"));
+        assert!(!launch.profile.contains("proxies"));
+        let params = apply_params(&launch, Path::new("profile.yaml"));
+        let applied = serde_json::from_value::<ConfigApplyParams>(params.clone()).unwrap();
+        assert!(matches!(applied.source, ApplySource::Whole { .. }));
+        let text = profile_of(&launch);
+        let written = concord_config::parse_raw_str(&text).unwrap().to_json();
+        assert_eq!(written["log-level"], "warning");
+        assert_eq!(written["mesh"], params["overlay"]["mesh"]);
+        assert_eq!(written["rule"], json!(["MATCH,TAILSCALE"]));
+        assert_eq!(params["profile"], json!({"path": "profile.yaml"}));
+        assert_eq!(
+            params["overlay"]["mesh"],
+            json!({"tailscale": {
+                "enable": true, "control-url": "http://10.9.0.2:21000", "auth-key": "issued",
+                "ephemeral": true, "accept-routes": true,
+            }})
+        );
+
+        let direct = crate::cases::find("direct").unwrap();
+        let direct = crate::cases::build(direct, "10.9.0.2", 21_000, 0, Path::new("certs"));
+        let without = Launch {
+            mesh: crate::cases::mesh_section(&direct),
+            ..launch
+        };
+        assert!(overlay(&without).get("mesh").is_none());
+    }
+
+    #[test]
+    fn ssrust_uses_the_case_endpoint_and_cipher_in_its_own_config() {
+        for method in ["aes-128-gcm", "chacha20-ietf-poly1305"] {
+            let proxy = json!({"type":"ss", "server":"peer.test", "port":1234,
+                               "password":"secret", "cipher":method});
+            let config = ssrust_profile(Some(&proxy), 4321).unwrap();
+            assert_eq!(config["server"], "peer.test");
+            assert_eq!(config["server_port"], 1234);
+            assert_eq!(config["password"], "secret");
+            assert_eq!(config["method"], method);
+            assert_eq!(config["local_address"], "127.0.0.1");
+            assert_eq!(config["local_port"], 4321);
+            assert_eq!(config["protocol"], "socks");
+            assert_eq!(config["mode"], "tcp_and_udp");
+            assert_eq!(config["no_delay"], true);
+        }
+    }
+
+    #[test]
+    fn a_mihomo_core_on_the_tun_entry_is_refused_unless_named() {
+        let core = |kind| CoreSpec {
+            name: "arm".into(),
+            kind,
+            source: String::new(),
+            binary: PathBuf::new(),
+            sha256: String::new(),
+            size: 0,
+            version: None,
+            server: None,
+        };
+        let on_tun = [core(Kind::Concord), core(Kind::Mihomo)];
+        assert!(check_tun_cores(&on_tun, true, false).is_err());
+        assert!(check_tun_cores(&on_tun, true, true).is_ok());
+        assert!(check_tun_cores(&on_tun, false, false).is_ok());
+        let reference = [core(Kind::Concord), core(Kind::Singbox)];
+        assert!(check_tun_cores(&reference, true, false).is_ok());
+    }
+
+    #[test]
+    fn ssrust_rejects_profiles_it_cannot_represent() {
+        assert!(ssrust_profile(None, 4321).is_err());
+        let mut proxy = json!({"type":"trojan", "server":"peer.test", "port":1234,
+                               "password":"secret", "cipher":"aes-128-gcm"});
+        assert!(ssrust_profile(Some(&proxy), 4321).is_err());
+        proxy["type"] = json!("ss");
+        proxy["plugin"] = json!("obfs");
+        assert!(ssrust_profile(Some(&proxy), 4321).is_err());
+        proxy.as_object_mut().unwrap().remove("plugin");
+        proxy["port"] = json!(0);
+        assert!(ssrust_profile(Some(&proxy), 4321).is_err());
+        proxy["port"] = json!(1234);
+        proxy["cipher"] = json!("unsupported");
+        assert!(ssrust_profile(Some(&proxy), 4321).is_err());
+    }
+}
+
+#[cfg(test)]
+mod output_tests {
+    use super::with_output;
+
+    #[test]
+    fn a_startup_error_carries_the_end_of_the_core_output() {
+        let dir = std::env::temp_dir().join(format!("bench-output-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("core.log");
+        let long = format!("{}panic: bad config\n", "x".repeat(10_000));
+        std::fs::write(&log, long).unwrap();
+        let err = with_output("main not ready".into(), &log);
+        assert!(err.starts_with("main not ready; the core's last output:\n"));
+        assert!(err.ends_with("panic: bad config"));
+        assert!(err.len() < 4200);
+        std::fs::write(&log, "").unwrap();
+        assert_eq!(with_output("e".into(), &log), "e; the core wrote nothing");
+        assert_eq!(with_output("e".into(), &dir.join("missing")), "e");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

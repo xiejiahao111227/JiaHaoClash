@@ -1,0 +1,782 @@
+use std::collections::HashSet;
+use std::io;
+use std::net::IpAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use arc_swap::ArcSwap;
+use concord_common::mesh::MeshClaims;
+use concord_common::{ClockOffset, CoreOptions, EventSink, SockOpts};
+use concord_config::general::General;
+use concord_config::geox::GeoConfig;
+use concord_config::group::GroupKind;
+use concord_config::ntp::NtpConfig;
+use concord_config::sniffer::{SniffProtocol, SnifferConfig};
+use concord_config::tun::TunConfig;
+use concord_config::{Capabilities, ConfigError, Profile};
+use concord_dns::{
+    DnsError, DomainMatch, Resolver, ResolverDeps, RuleEnv, RuleError, domain_matchers, ip_matchers,
+};
+use concord_group::{
+    EnvFactory, GroupDeps, GroupError, Outbounds, ProxyFactory, SelectionStore, TestDefaults,
+};
+use concord_inbound::ListenSpec;
+use concord_net::{LoopbackGuard, Sockets};
+use concord_platform::{HomeDir, Platform};
+use concord_proxy::BuildCtx;
+use concord_rules::geo::{Country, GeoError, GeoFile, GeoStore};
+use concord_rules::{CompileEnv, CompileError, GeoFault, RouteProgram, RuleSetStore};
+use concord_tls::TrustStore;
+use concord_tun::Prefix;
+use concord_tunnel::sniff::{Dispatcher, DispatcherConfig, SnifferEntry, SnifferKind};
+use concord_tunnel::{DnsUpstreams, LiveOptions, Runtime, Tunnel};
+use tokio_util::sync::CancellationToken;
+
+use crate::engine::Resources;
+use crate::error::{Failure, GeoUpdateError, RuleLoadError};
+use crate::fake_ip_store::FakeIpStore;
+use crate::ops::on_parse_stack;
+use crate::resources::{Identity, RuleProviders, TunnelFetcher};
+use crate::route::RouteCounters;
+use crate::smart_store::SmartStore;
+use crate::trust::TrustCache;
+use crate::views::{ConfigWarnings, log_warnings};
+
+pub(crate) struct Options {
+    pub current: Arc<ArcSwap<CoreOptions>>,
+    unified_delay: AtomicBool,
+}
+
+impl Options {
+    pub(crate) fn new(current: Arc<ArcSwap<CoreOptions>>) -> Self {
+        Self {
+            current,
+            unified_delay: AtomicBool::new(false),
+        }
+    }
+
+    /// Under the config guard, as an apply or a patch that sets it goes in force.
+    pub(crate) fn set_unified_delay(&self, on: bool) {
+        self.unified_delay.store(on, Ordering::Relaxed);
+    }
+}
+
+impl TestDefaults for Options {
+    fn delay_timeout(&self) -> Option<std::time::Duration> {
+        let millis = self.current.load().delay_test_timeout;
+        u64::try_from(millis)
+            .ok()
+            .filter(|millis| *millis > 0)
+            .map(std::time::Duration::from_millis)
+    }
+
+    fn unified_delay(&self) -> bool {
+        self.unified_delay.load(Ordering::Relaxed)
+    }
+}
+
+/// What DNS matchers ask of geo data and rule sets. A geo error goes back as the
+/// `DnsError` source, so the apply can fetch a missing file and build again.
+struct DnsRules {
+    geo: Arc<GeoStore>,
+    rule_sets: Arc<RuleSetStore>,
+}
+
+fn dns_geo_fault(err: &DnsError) -> Option<GeoFault> {
+    let mut source = std::error::Error::source(err);
+    while let Some(err) = source {
+        match err.downcast_ref::<GeoError>() {
+            Some(geo) => return GeoFault::from_geo(geo),
+            None => source = err.source(),
+        }
+    }
+    None
+}
+
+struct SiteMatch(Arc<concord_rules::geo::SiteSlot>);
+
+impl DomainMatch for SiteMatch {
+    fn matches(&self, domain: &str) -> bool {
+        self.0.matches(domain)
+    }
+}
+
+struct RuleSetMatch(Arc<concord_rules::RuleSetHandle>, Arc<GeoStore>);
+
+impl DomainMatch for RuleSetMatch {
+    fn matches(&self, domain: &str) -> bool {
+        self.0.match_domain(domain, &self.1)
+    }
+}
+
+struct RuleSetIp(Arc<concord_rules::RuleSetHandle>, Arc<GeoStore>);
+
+impl concord_dns::IpMatch for RuleSetIp {
+    fn matches(&self, ip: IpAddr) -> bool {
+        self.0.match_ip(ip, &self.1)
+    }
+}
+
+struct CountryIp(Country, Arc<GeoStore>);
+
+impl concord_dns::IpMatch for CountryIp {
+    fn matches(&self, ip: IpAddr) -> bool {
+        self.0.matches(ip, &self.1, &mut None)
+    }
+}
+
+impl RuleEnv for DnsRules {
+    fn geosite(&self, name: &str) -> Result<Arc<dyn DomainMatch>, RuleError> {
+        match self.geo.site_slot(name) {
+            Ok(slot) => Ok(Arc::new(SiteMatch(slot))),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    fn domain_rule_set(&self, name: &str) -> Result<Arc<dyn DomainMatch>, RuleError> {
+        let handle = self
+            .rule_sets
+            .get(name)
+            .ok_or_else(|| format!("rule-set {name} not found"))?;
+        Ok(Arc::new(RuleSetMatch(handle, self.geo.clone())))
+    }
+
+    fn geoip(&self, code: &str) -> Result<Arc<dyn concord_dns::IpMatch>, RuleError> {
+        let country = self.geo.country(code)?;
+        Ok(Arc::new(CountryIp(country, self.geo.clone())))
+    }
+
+    fn ip_rule_set(&self, name: &str) -> Result<Arc<dyn concord_dns::IpMatch>, RuleError> {
+        let handle = self
+            .rule_sets
+            .get(name)
+            .ok_or_else(|| format!("not found rule-set: {name}"))?;
+        if handle.declared() == Some(concord_rules::Behavior::Domain) {
+            return Err(format!(
+                "rule provider type error, expect ipcidr,actual {}",
+                concord_rules::Behavior::Domain.name()
+            )
+            .into());
+        }
+        handle.use_for_ip();
+        Ok(Arc::new(RuleSetIp(handle, self.geo.clone())))
+    }
+}
+
+fn sniffer_of(config: &SnifferConfig, rules: &dyn RuleEnv) -> Result<Dispatcher, ApplyError> {
+    let domains = |entries: &[String], what: &str| {
+        domain_matchers(entries, what, rules).map_err(ApplyError::Dns)
+    };
+    let ips = |items: &concord_config::sniffer::SniffIps, what: &'static str| {
+        ip_matchers(items.cidrs.clone(), &items.geoip, &items.rule_sets, rules)
+            .map_err(|source| ApplyError::SnifferIps { what, source })
+    };
+    Ok(Dispatcher::new(DispatcherConfig {
+        enable: config.enable,
+        sniffers: config
+            .sniff
+            .iter()
+            .map(|entry| SnifferEntry {
+                kind: match entry.protocol {
+                    SniffProtocol::Tls => SnifferKind::Tls,
+                    SniffProtocol::Http => SnifferKind::Http,
+                    SniffProtocol::Quic => SnifferKind::Quic,
+                },
+                ports: entry
+                    .ports
+                    .iter()
+                    .map(|range| (range.start, range.end))
+                    .collect(),
+                override_dest: entry.override_destination,
+            })
+            .collect(),
+        force_domain: domains(&config.force_domain, "sniffer.force-domain")?,
+        skip_domain: domains(&config.skip_domain, "sniffer.skip-domain")?,
+        skip_src: ips(&config.skip_src_address, "sniffer.skip-src-address")?,
+        skip_dst: ips(&config.skip_dst_address, "sniffer.skip-dst-address")?,
+        force_dns_mapping: config.force_dns_mapping,
+        parse_pure_ip: config.parse_pure_ip,
+    }))
+}
+
+/// mihomo turns keep-alive off on Android for dialed and accepted sockets alike.
+fn keep_alive_disabled(general: &General) -> bool {
+    !concord_platform::KEEP_ALIVE || general.disable_keep_alive
+}
+
+pub(crate) fn sock_opts(general: &General) -> SockOpts {
+    SockOpts {
+        interface: (!general.interface_name.is_empty())
+            .then(|| Arc::from(general.interface_name.as_str())),
+        routing_mark: (general.routing_mark != 0).then_some(general.routing_mark),
+        tfo: false,
+        mptcp: false,
+        keep_alive_idle_secs: general.keep_alive_idle,
+        keep_alive_interval_secs: general.keep_alive_interval,
+        disable_keep_alive: keep_alive_disabled(general),
+        tunnel_udp_buffers: false,
+    }
+}
+
+pub(crate) fn listen_spec(general: &General) -> ListenSpec {
+    let port = |port: u16| (port != 0).then_some(port);
+    ListenSpec {
+        mixed_port: port(general.listen.mixed_port),
+        http_port: port(general.listen.port),
+        socks_port: port(general.listen.socks_port),
+        redir_port: port(general.listen.redir_port),
+        tproxy_port: port(general.listen.tproxy_port),
+        allow_lan: general.listen.allow_lan,
+        bind_address: general.listen.bind_address.clone(),
+        lan_allowed_ips: general.listen.lan_allowed_ips.clone(),
+        lan_disallowed_ips: general.listen.lan_disallowed_ips.clone(),
+        authentication: general
+            .authentication
+            .iter()
+            .map(|credential| (credential.user.clone(), credential.pass.clone()))
+            .collect(),
+        skip_auth: general.listen.skip_auth_prefixes.clone(),
+        tcp_keepalive: !keep_alive_disabled(general),
+        keepalive_idle_secs: general.keep_alive_idle,
+        keepalive_interval_secs: general.keep_alive_interval,
+        ..ListenSpec::default()
+    }
+}
+
+/// What one config needs for as long as it is in force.
+#[derive(Clone)]
+pub(crate) struct Applied {
+    pub general: General,
+    /// The directory the profile serves under `/ui/`; only a core that owns its profile has one.
+    pub external_ui: Option<concord_net::file_server::ServedDir>,
+    pub ntp: NtpConfig,
+    pub tun: TunConfig,
+    pub tun_inet4: Option<Prefix>,
+    pub dns_listen: String,
+    pub dns_listen_mark: u32,
+    pub store_fake_ip: bool,
+    pub sniffing: bool,
+    pub fell_back: bool,
+    pub inbounds: Arc<crate::inbounds::Inbounds>,
+    pub inbound_tls: Option<Arc<dyn concord_inbound::TlsDialer>>,
+    pub mesh: Option<concord_mesh::TailscaleSpec>,
+    /// The ports of the node's addresses that lead to the device's loopback.
+    pub peer_ports: concord_common::mesh::InboundPorts,
+    pub stop: CancellationToken,
+    /// What the listeners' servers keep across reloads; the next config builds from it.
+    pub carried: Arc<crate::inbounds::Carried>,
+}
+
+/// A built config, not yet in force.
+pub(crate) struct Built {
+    pub runtime: Arc<Runtime>,
+    pub applied: Applied,
+    pub outbounds: Arc<Outbounds>,
+    pub rule_providers: Arc<RuleProviders>,
+    pub deferred_geo: Vec<GeoFile>,
+    pub warnings: ConfigWarnings,
+    pub mitm: concord_config::MitmDef,
+    pub modules: Vec<concord_config::mitm::modules::AppliedModule>,
+    pub trust: Arc<TrustStore>,
+    pub globals: Globals,
+    /// Whether the install restores the selections the home has kept.
+    pub restore_selections: bool,
+}
+
+/// What a config sets on the engine outside its runtime. A build downloads with its own geo URLs
+/// and identity before they are in force, so a config that fails to build leaves them as they were.
+pub(crate) struct Globals {
+    home: Arc<HomeDir>,
+    geo_urls: Arc<GeoConfig>,
+    identity: Arc<Identity>,
+    skip_cert_verify: bool,
+    ip4p: bool,
+    unified_delay: bool,
+    pub(super) mesh: Option<Arc<dyn MeshClaims>>,
+}
+
+impl Globals {
+    fn of(
+        profile: &Profile,
+        home: Arc<HomeDir>,
+        options: &CoreOptions,
+        trust: &Arc<TrustStore>,
+        mesh: Option<Arc<dyn MeshClaims>>,
+    ) -> Self {
+        Globals {
+            home,
+            geo_urls: Arc::new(profile.geo.clone()),
+            identity: Arc::new(Identity {
+                user_agent: user_agent(&profile.general),
+                trust: trust.clone(),
+            }),
+            skip_cert_verify: options.skip_cert_verify,
+            ip4p: profile.dialer_ip4p_convert,
+            unified_delay: profile.general.unified_delay,
+            mesh,
+        }
+    }
+
+    pub(crate) fn put_in_force(self, env: &BuildEnv, resources: &Resources) {
+        resources.put_in_force(self.home, self.geo_urls, self.identity);
+        env.sockets.set_ip4p(self.ip4p);
+        env.options.set_unified_delay(self.unified_delay);
+    }
+}
+
+pub(crate) struct BuildEnv {
+    pub platform: Arc<dyn Platform>,
+    pub sockets: Arc<Sockets>,
+    pub loopback: Option<Arc<LoopbackGuard>>,
+    pub tunnel: Tunnel,
+    /// Takes what a node's peer ports admit. A mesh slot holds it weakly.
+    pub peer_handler: Arc<dyn concord_common::FlowHandler>,
+    pub route: Arc<RouteCounters>,
+    pub options: Arc<Options>,
+    pub trust: TrustCache,
+    pub clock: Arc<ClockOffset>,
+    pub events: Arc<dyn EventSink>,
+    pub dns_endpoint: crate::dns_server::Endpoint,
+    pub fake_ip_store: Arc<FakeIpStore>,
+    pub smart_store: Arc<SmartStore>,
+    pub host: crate::HostProfile,
+    pub proxy_tasks: Arc<crate::proxy_tasks::ProxyTasks>,
+    pub scripts: Arc<concord_common::scripts::ScriptSlot>,
+    pub mesh: Arc<concord_mesh::Mesh>,
+    pub test_mesh: Option<Arc<dyn MeshClaims>>,
+}
+
+/// Why a config could not be applied. Only the text reaches the host, as the failure message.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum ApplyError {
+    #[error("open {path}: {source}")]
+    Open { path: String, source: io::Error },
+    #[error(transparent)]
+    Config(#[from] ConfigError),
+    #[error(transparent)]
+    Save(io::Error),
+    #[error(transparent)]
+    Parse(Failure),
+    #[error(transparent)]
+    Providers(#[from] RuleLoadError),
+    #[error(transparent)]
+    RouteSets(#[from] crate::tun::redirect::UnknownProvider),
+    #[error(transparent)]
+    Redirect(#[from] concord_tun::Refusal),
+    #[error(transparent)]
+    Rules(#[from] CompileError),
+    #[error(transparent)]
+    GeoFetch(#[from] GeoUpdateError),
+    #[error(transparent)]
+    Dns(#[from] DnsError),
+    #[error("{what}: {source}")]
+    SnifferIps {
+        what: &'static str,
+        source: DnsError,
+    },
+    #[error(transparent)]
+    Outbounds(#[from] GroupError),
+    #[error(transparent)]
+    OutboundsTask(tokio::task::JoinError),
+}
+
+async fn compile_program(
+    resources: &Resources,
+    globals: &Globals,
+    profile: &mut Profile,
+    env: &Arc<CompileEnv>,
+) -> Result<RouteProgram, ApplyError> {
+    let rules = Arc::new(std::mem::take(&mut profile.rules));
+    let sub_rules = Arc::new(std::mem::take(&mut profile.sub_rules));
+    // As mihomo, each geo file is downloaded at most once while missing and once while invalid.
+    let mut fetched = HashSet::new();
+    loop {
+        let rules = rules.clone();
+        let sub_rules = sub_rules.clone();
+        let env_for_parse = env.clone();
+        let compiled =
+            on_parse_stack(move || RouteProgram::compile_lines(&rules, &sub_rules, &env_for_parse))
+                .await
+                .map_err(ApplyError::Parse)?;
+        match compiled {
+            Ok(program) => return Ok(program),
+            Err(err) => match GeoFault::of(&err) {
+                Some(fault) if fetched.insert(fault) => {
+                    fetch_geo(resources, globals, fault).await?;
+                }
+                _ => return Err(err.into()),
+            },
+        }
+    }
+}
+
+async fn fetch_geo(
+    resources: &Resources,
+    globals: &Globals,
+    fault: GeoFault,
+) -> Result<(), ApplyError> {
+    let fetcher = resources
+        .fetcher()
+        .fetch_as_with_skip(&globals.identity, globals.skip_cert_verify);
+    let geo = resources.geo();
+    geo.repair(fault, &globals.geo_urls, &fetcher).await?;
+    Ok(())
+}
+
+fn rule_providers_of(
+    env: &BuildEnv,
+    resources: &Resources,
+    home: &Arc<HomeDir>,
+    profile: &mut Profile,
+    store: &Arc<RuleSetStore>,
+) -> Result<Arc<RuleProviders>, ApplyError> {
+    let rule_providers = Arc::new(
+        RuleProviders::new(
+            std::mem::take(&mut profile.rule_providers),
+            store,
+            resources.geo(),
+            home.clone(),
+            resources.fetcher().clone(),
+            env.events.clone(),
+            env.route.clone(),
+        )?
+        .with_etag_support(profile.general.etag_support),
+    );
+    crate::tun::redirect::RouteSets::of(&profile.tun, Some(&rule_providers))?;
+    crate::tun::redirect::admit(&profile.tun, profile.general.routing_mark)?;
+    if let Some(previous) = resources.rule_providers().as_deref() {
+        rule_providers.carry_from(previous);
+    }
+    Ok(rule_providers)
+}
+
+/// Builds without touching anything in force, so a failure leaves the running
+/// config as it is until the caller decides what replaces it. The listeners carry on from
+/// `previous`, the config in force, only read.
+pub(crate) async fn build(
+    env: &BuildEnv,
+    resources: &Resources,
+    previous: Option<&Applied>,
+    home: &Arc<HomeDir>,
+    mut profile: Profile,
+    selections: &Arc<SelectionStore>,
+    options: &CoreOptions,
+) -> Result<Built, ApplyError> {
+    let trust = env
+        .trust
+        .for_custom(profile.tls.custom_certificates.clone());
+    let (staged_mesh, mesh_claims) = stage_mesh(env, home, &profile, &trust).await?;
+    let globals = Globals::of(&profile, home.clone(), options, &trust, mesh_claims);
+    let pinned = crate::references::pinned(&profile);
+
+    let store = Arc::new(RuleSetStore::new());
+    let rule_providers = rule_providers_of(env, resources, home, &mut profile, &store)?;
+    let compile_env = Arc::new(CompileEnv::new(
+        resources.geo().store.clone(),
+        store.clone(),
+    ));
+    let program = compile_program(resources, &globals, &mut profile, &compile_env).await?;
+
+    let rules = Arc::new(DnsRules {
+        geo: resources.geo().store.clone(),
+        rule_sets: store,
+    });
+    let opts = sock_opts(&profile.general);
+    let (dns, upstreams) =
+        build_dns(env, resources, &globals, home, &profile, &rules, &trust).await?;
+
+    let sniffer = Arc::new(sniffer_of(&profile.sniffer, rules.as_ref())?);
+    let env_factory = dial_env(env, &globals, &profile, &dns, &opts);
+    let mesh_outbound = staged_mesh.as_ref().map(|staged| staged.outbound.clone());
+    let (profile, outbounds) = build_outbounds(
+        env,
+        resources.fetcher().clone(),
+        home,
+        profile,
+        selections.clone(),
+        env_factory,
+        dns.outside_mesh(),
+        &trust,
+        mesh_outbound,
+        options.default_test_url(),
+    )
+    .await?;
+    let nodes = outbounds.env().nodes.clone();
+    let mesh_spec = tailscale_spec(env, home, &profile, staged_mesh, &dns, nodes, &trust)?;
+
+    let warnings = ConfigWarnings::new(&profile, &outbounds);
+    log_warnings(&warnings.read());
+    let deferred_geo = program.deferred_geo().to_vec();
+
+    let runtime = Runtime::new(concord_tunnel::RuntimeParts {
+        program,
+        outbounds: outbounds.clone(),
+        dns: dns.clone(),
+        sniffer,
+        geo: resources.geo().store.clone(),
+        platform: env.platform.clone(),
+        scripts: env.scripts.clone(),
+        upstreams,
+        live: LiveOptions {
+            mode: profile.general.mode,
+            find_process_mode: profile.general.find_process_mode,
+        },
+        refuse_all: profile.refuse_all,
+        pinned,
+    });
+    let (inbounds, carried) = build_inbounds(env, previous, home, &trust, dns, &profile.inbounds);
+    let applied = Applied {
+        inbounds,
+        inbound_tls: None,
+        tun_inet4: crate::tun::inet4_of(profile.dns.fake_ip_range),
+        dns_listen: if profile.dns.enable {
+            profile.dns.listen.clone()
+        } else {
+            String::new()
+        },
+        dns_listen_mark: profile.dns.listen_routing_mark,
+        store_fake_ip: profile.store_fake_ip,
+        sniffing: profile.sniffer.enable,
+        fell_back: profile.refuse_all,
+        tun: profile.tun,
+        ntp: profile.ntp,
+        general: profile.general,
+        mesh: mesh_spec,
+        external_ui: None,
+        peer_ports: Default::default(),
+        stop: CancellationToken::new(),
+        carried,
+    };
+    Ok(Built {
+        runtime,
+        applied,
+        outbounds,
+        rule_providers,
+        deferred_geo,
+        warnings,
+        mitm: profile.mitm,
+        modules: profile.modules,
+        trust,
+        globals,
+        restore_selections: profile.store_selected,
+    })
+}
+
+fn build_inbounds(
+    env: &BuildEnv,
+    previous: Option<&Applied>,
+    home: &Arc<HomeDir>,
+    trust: &Arc<TrustStore>,
+    dns: Arc<Resolver>,
+    inbounds: &concord_config::listener::InboundDefs,
+) -> (
+    Arc<crate::inbounds::Inbounds>,
+    Arc<crate::inbounds::Carried>,
+) {
+    let tunnels: Arc<dyn concord_proxy::server::TunnelStacks> = Arc::new(crate::tunnels::Stacks {
+        sockets: env.sockets.clone(),
+        dns: dns.clone(),
+        limits: env.host.resources.stack_limits(),
+    });
+    let resolver: Arc<dyn concord_common::HostResolver> = dns;
+    let proxy_tasks = env.proxy_tasks.tasks();
+    let none = crate::inbounds::Carried::default();
+    let mut carried = crate::inbounds::Carried::default();
+    let inbounds = crate::inbounds::build(
+        inbounds,
+        &mut crate::inbounds::InboundEnv {
+            home,
+            installed: previous.map_or(&none, |applied| &applied.carried),
+            carried: &mut carried,
+            clock: &env.clock,
+            tasks: &proxy_tasks,
+            resolver: &resolver,
+            trust,
+            tunnels: &tunnels,
+        },
+    );
+    (Arc::new(inbounds), Arc::new(carried))
+}
+
+async fn build_dns(
+    env: &BuildEnv,
+    resources: &Resources,
+    globals: &Globals,
+    home: &Arc<HomeDir>,
+    profile: &Profile,
+    rules: &Arc<DnsRules>,
+    trust: &Arc<TrustStore>,
+) -> Result<(Arc<Resolver>, DnsUpstreams), ApplyError> {
+    let upstreams = env.tunnel.dns_upstreams();
+    let weak = upstreams.general();
+    let own = match &globals.mesh {
+        Some(_) => upstreams.own(),
+        None => weak.clone(),
+    };
+    let previous = env.tunnel.runtime();
+    let previous = previous.as_ref().map(|runtime| &runtime.dns);
+    // A resolver of another home hands on copies: a pool shared with it would go on changing
+    // after the switch.
+    let shareable = previous.filter(|_| resources.runs_in(home));
+    let mut fetched = HashSet::new();
+    let dns = loop {
+        let deps = ResolverDeps {
+            sockets: env.sockets.clone(),
+            trust: trust.clone(),
+            events: env.events.clone(),
+            platform: env.platform.clone(),
+            rules: rules.clone(),
+            dialer: weak.clone(),
+            sock_opts: sock_opts(&profile.general),
+            ipv6: profile.general.ipv6,
+            store_fake_ip: profile.store_fake_ip,
+            cache_entries: env.host.resources.dns_cache_entries,
+            tasks: env.proxy_tasks.tasks(),
+            scripts: env.scripts.clone(),
+            mesh: globals.mesh.clone(),
+            own_dialer: own.clone(),
+        };
+        let old = shareable.map(|dns| &**dns);
+        let endpoint = env.dns_endpoint.clone();
+        let bound = Arc::new(move || endpoint.get());
+        match Resolver::replacing(&profile.dns, &profile.hosts, deps, old, Some(bound)) {
+            Ok(resolver) => break resolver,
+            Err(err) => match dns_geo_fault(&err) {
+                Some(fault) if fetched.insert(fault) => {
+                    fetch_geo(resources, globals, fault).await?;
+                }
+                _ => return Err(err.into()),
+            },
+        }
+    };
+    let cold = match previous {
+        Some(previous) => dns.patch_from(previous),
+        None => dns.fake_ip_pools().collect(),
+    };
+    if profile.store_fake_ip {
+        env.fake_ip_store.restore(home, cold);
+    }
+    Ok((dns, upstreams))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "inputs for building an isolated outbound snapshot"
+)]
+async fn build_outbounds(
+    env: &BuildEnv,
+    fetcher: Arc<TunnelFetcher>,
+    home: &Arc<HomeDir>,
+    mut profile: Profile,
+    selections: Arc<SelectionStore>,
+    env_factory: EnvFactory,
+    outside_mesh: Arc<dyn concord_common::HostResolver>,
+    trust: &Arc<TrustStore>,
+    mesh_outbound: Option<Arc<dyn concord_common::Outbound>>,
+    default_url: concord_common::TestUrl,
+) -> Result<(Profile, Arc<Outbounds>), ApplyError> {
+    let clock = env.clock.clone();
+    let mut ctx = BuildCtx::new(trust.clone(), env.proxy_tasks.tasks())
+        .with_home(home.clone())
+        .with_outside_mesh(outside_mesh)
+        .with_clock(Arc::new(move || clock.now()));
+    ctx.loopback = env.loopback.clone();
+    ctx.quic_windows = env.host.resources.quic_windows;
+    ctx.h2_windows = env.host.resources.h2_windows;
+    ctx.tcp_buffers = env.host.resources.tcp_buffers;
+    let extra_builtins: Vec<_> = mesh_outbound.into_iter().collect();
+    let has_smart = profile
+        .groups
+        .iter()
+        .any(|group| group.kind == GroupKind::Smart);
+    let memory = if has_smart {
+        let (smart_store, of) = (env.smart_store.clone(), home.clone());
+        tokio::task::spawn_blocking(move || smart_store.open(&of))
+            .await
+            .map_err(ApplyError::OutboundsTask)?
+    } else {
+        Arc::default()
+    };
+    let deps = GroupDeps {
+        selections,
+        memory,
+        env: env_factory,
+        fetcher,
+        events: env.events.clone(),
+        route: env.route.clone(),
+        options: env.options.clone(),
+        default_url,
+        home: home.clone(),
+        trust: trust.clone(),
+        tasks: ctx.tasks.clone(),
+        factory: Arc::new(ProxyFactory::new(
+            ctx,
+            Capabilities::of_build(env.host.platform),
+        )),
+        extra_builtins,
+        etag_support: profile.general.etag_support,
+    };
+    tokio::task::spawn_blocking(move || {
+        let outbounds = Outbounds::build(&mut profile, deps)?;
+        Ok((profile, outbounds))
+    })
+    .await
+    .map_err(ApplyError::OutboundsTask)?
+}
+
+fn user_agent(general: &General) -> String {
+    if general.global_ua.is_empty() {
+        "clash.meta".to_string()
+    } else {
+        general.global_ua.clone()
+    }
+}
+
+mod env;
+pub(crate) mod external_ui;
+mod profile;
+use env::{dial_env, stage_mesh, tailscale_spec};
+pub(crate) use profile::{Read, Source, ToSave, load, profile_digest, read_profile, save_profile};
+
+#[cfg(test)]
+mod tests {
+    use concord_config::net::IpCidr;
+
+    use super::*;
+
+    #[test]
+    fn keep_alive_settings_reach_dialed_and_accepted_sockets() {
+        let mut general = General {
+            keep_alive_idle: 120,
+            keep_alive_interval: 30,
+            ..General::default()
+        };
+        let enabled = !cfg!(target_os = "android");
+        let spec = listen_spec(&general);
+        assert_eq!(spec.tcp_keepalive, enabled);
+        assert_eq!(
+            (spec.keepalive_idle_secs, spec.keepalive_interval_secs),
+            (120, 30)
+        );
+        assert_eq!(sock_opts(&general).disable_keep_alive, !enabled);
+
+        general.disable_keep_alive = true;
+        assert!(!listen_spec(&general).tcp_keepalive);
+        assert!(sock_opts(&general).disable_keep_alive);
+    }
+
+    #[test]
+    fn the_lan_keys_reach_the_listen_spec() {
+        let mut general = General::default();
+        general.listen.allow_lan = true;
+        general.listen.bind_address = "192.168.1.2".into();
+        general.listen.lan_disallowed_ips = vec![IpCidr::parse("192.168.1.1/32").unwrap()];
+        let spec = listen_spec(&general);
+        assert!(spec.allow_lan);
+        assert_eq!(spec.bind_address, "192.168.1.2");
+        assert_eq!(spec.lan_allowed_ips.len(), 2);
+        assert_eq!(spec.lan_disallowed_ips.len(), 1);
+        general.listen.lan_allowed_ips.clear();
+        assert!(listen_spec(&general).lan_allowed_ips.is_empty());
+    }
+}
