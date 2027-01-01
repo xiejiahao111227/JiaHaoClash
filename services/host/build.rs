@@ -60,11 +60,16 @@ fn name_program() {
     let manifest = format!("{RUNNER}/runner.exe.manifest");
     println!("cargo::rerun-if-changed={icon}");
     println!("cargo::rerun-if-changed={manifest}");
-    let mut resource = winresource::WindowsResource::new();
-    resource.set("FileDescription", "FlClash");
-    resource.set("ProductName", "FlClash");
-    resource.set_icon(&icon).set_manifest_file(&manifest);
-    let named = resource.compile_for("FlClashHost");
+  let mut resource = winresource::WindowsResource::new();
+  resource.set("FileDescription", "FlClash");
+  resource.set("ProductName", "FlClash");
+  resource.set_icon(&icon).set_manifest_file(&manifest);
+  // An environment without a Windows SDK points this at a directory holding
+  // an rc-compatible compiler, e.g. LLVM's; a normal SDK keeps the default.
+  if let Ok(dir) = env::var("RC_TOOLKIT_PATH") {
+    resource.set_toolkit_path(&dir);
+  }
+  let named = resource.compile_for("FlClashHost");
     named.expect("the resource compiler of the Windows SDK");
 }
 
