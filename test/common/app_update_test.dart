@@ -27,11 +27,11 @@ void main() {
     test('names the Windows installer only for an installed build', () {
       expect(
         nameOn(Abi.windowsX64, replaceable: true),
-        'FlClash-0.9.4-windows-amd64-setup.exe',
+        'JiaHaoClash-0.9.4-windows-amd64-setup.exe',
       );
       expect(
         nameOn(Abi.windowsArm64, replaceable: true),
-        'FlClash-0.9.4-windows-arm64-setup.exe',
+        'JiaHaoClash-0.9.4-windows-arm64-setup.exe',
       );
       expect(nameOn(Abi.windowsX64, replaceable: false), isNull);
     });
@@ -127,6 +127,14 @@ void main() {
     test('reads the JiaHaoClash checksum file entry', () {
       const name = 'JiaHaoClash-1.0.0-pre.1-arm64-release.apk';
       expect(releaseChecksum('$digest  $name\r\n', name), digest);
+    });
+
+    test('reads the Windows installer entry from the shared checksum file', () {
+      const name = 'JiaHaoClash-1.0.10-windows-amd64-setup.exe';
+      const sums =
+          '$digest  JiaHaoClash-1.0.10-arm64-release.apk\r\n'
+          '$digest  JiaHaoClash-1.0.10-windows-amd64-setup.exe\r\n';
+      expect(releaseChecksum(sums, name), digest);
     });
   });
 

@@ -102,6 +102,17 @@ String updateAssetName(String tag, SelfUpdateAsset asset) {
   if (asset.os == ReleaseOs.android) {
     return '$updateFilePrefix-$version-arm64-release.apk';
   }
+  if (asset.os == ReleaseOs.windows) {
+    final form = asset.form;
+    final parts = [
+      updateFilePrefix,
+      version,
+      asset.os.name,
+      asset.arch.name,
+      ?form?.name,
+    ];
+    return '${parts.join('-')}.${asset.extension}';
+  }
   return releaseAssetName(
     version: version,
     os: asset.os,

@@ -1,14 +1,14 @@
 # 嘉豪Clash（JiaHaoClash）
 
-一款面向 Android 手机的、基于 Concord 内核的网络代理客户端。
+一款面向 Android 手机与 Windows 电脑的、基于 Concord 内核的网络代理客户端。
 
 **本项目是基于开源项目 [FlClash](https://github.com/concord-net/FlClash)（GPL-3.0，原作者及贡献者）修改而来的非官方衍生版本。** 本仓库与 FlClash、Concord、prism_ui 原作者无从属、背书或支持关系；本项目自身不提供任何代理服务器、节点或订阅服务。
 
 **下载 1.0.10 正式版（v1.0.10）：**
 
-- [JiaHaoClash-1.0.10-arm64-release.apk](JiaHaoClash-1.0.10-arm64-release.apk)（仓库根目录，54,029,239 字节）
-- [直接下载 APK（GitHub Release）](https://github.com/xiejiahao111227/JiaHaoClash/releases/download/v1.0.10/JiaHaoClash-1.0.10-arm64-release.apk)
-- [SHA-256 校验文件](JiaHaoClash-1.0.10-SHA256SUMS.txt) · [Release 页面](https://github.com/xiejiahao111227/JiaHaoClash/releases/tag/v1.0.10)
+- Android：[JiaHaoClash-1.0.10-arm64-release.apk](JiaHaoClash-1.0.10-arm64-release.apk)（仓库根目录，54,029,239 字节）· [直接下载 APK（GitHub Release）](https://github.com/xiejiahao111227/JiaHaoClash/releases/download/v1.0.10/JiaHaoClash-1.0.10-arm64-release.apk)
+- Windows（安装程序）：[JiaHaoClash-1.0.10-windows-amd64-setup.exe](https://github.com/xiejiahao111227/JiaHaoClash/releases/download/v1.0.10/JiaHaoClash-1.0.10-windows-amd64-setup.exe)（GitHub Release 附件，60,641,792 字节，约 57.8 MB）
+- [SHA-256 校验文件](JiaHaoClash-1.0.10-SHA256SUMS.txt)（同时包含 APK 与 Windows 安装程序两条）· [Release 页面](https://github.com/xiejiahao111227/JiaHaoClash/releases/tag/v1.0.10)
 - 上一稳定版 `v1.0.9` 在 [Release v1.0.9](https://github.com/xiejiahao111227/JiaHaoClash/releases/tag/v1.0.9)，更早的 `v1.0.8`、`v1.0.7`、`v1.0.6`、`v1.0.1`、`v1.0.1-pre.1`、`v1.0.0`、`v1.0.0-pre.2`、`v1.0.0-pre.1` 也保留在各自 Release
 
 ## 与上游的差异
@@ -64,7 +64,7 @@
 - **界面与主题**：`prism_ui` 组件、动态取色、浅色 / 深色 / 纯黑、字体、背景模糊；本 fork 新增皮肤选择并默认启用 Apple Liquid Glass
 - **备份与恢复**：WebDAV 与本地文件
 - **Android 专属**：VPN 前台服务、快捷设置磁贴、分应用代理、Android TV、通知栏停止按钮；本 fork 新增 Android 16 实时活动通知
-- **平台范围**：上游代码同时支持 Android、Windows、macOS 和 Linux；**本 fork 只针对 Android 手机打包和验证**，桌面端没有构建，也没有做真机或桌面端的完整回归
+- **平台范围**：上游代码同时支持 Android、Windows、macOS 和 Linux；本 fork 打包并验证 Android 手机端与 Windows x64 桌面端（安装程序）。Windows 端采用与手机版相同的 Flutter / prism_ui 界面，并支持应用内检测更新、下载校验安装与静默升级；macOS / Linux 没有构建和验证
 
 ## 下载与安装
 
@@ -98,6 +98,20 @@ APK 的 SHA-256：
 
 仓库内 APK 为 54,029,239 字节，上传到 GitHub 时会被提示超过其建议的 50 MB 单文件大小（GitHub 的硬限制为 100 MB），但已成功入库；Release 附件与仓库内文件的 SHA-256 一致。
 
+### Windows 电脑版（安装程序）
+
+- 文件：`JiaHaoClash-1.0.10-windows-amd64-setup.exe`（60,641,792 字节，约 57.8 MB），从 [Release v1.0.10](https://github.com/xiejiahao111227/JiaHaoClash/releases/download/v1.0.10/JiaHaoClash-1.0.10-windows-amd64-setup.exe) 下载；SHA-256：
+
+  ```text
+  59fa8acb1e18f44c124a6573f9ab974d19a319b16bc963e4a04afacc79e5be11
+  ```
+
+- 系统要求：Windows 10 / 11 x64。双击运行安装程序：欢迎页 → 安装中 → 完成。安装向导采用与手机版一致的 Prism 风格（深/浅色跟随系统、圆角卡片、嘉豪Clash 配色与字体），支持修改安装位置、选择是否创建桌面快捷方式。
+- 默认安装到当前用户目录 `%LOCALAPPDATA%\Programs\JiaHaoClash`，无需管理员权限；创建开始菜单与桌面快捷方式，并注册卸载项（设置 → 应用 → 已安装的应用，或安装目录里的 `unins000.exe`）。卸载时可选择同时删除配置。
+- 安装后运行 `%LOCALAPPDATA%\Programs\JiaHaoClash\JiaHaoClash.exe`；用户配置与数据仍保存在 `%APPDATA%\JiaHaoClash\JiaHaoClash`，升级不会删除配置。
+- 应用内更新与安卓版共用同一套更新弹窗与「有新版本」药丸：检查到新版本后下载 `JiaHaoClash-<版本>-windows-amd64-setup.exe`，用同一份 `JiaHaoClash-<版本>-SHA256SUMS.txt` 里的该条目做 SHA-256 校验，再以静默模式运行安装程序覆盖安装并自动重启应用。直接运行便携目录（旁边没有 `unins000.exe`）不会走自更新，只会在检查到新版本时打开 Release 页面。
+- 当前安装程序未做代码签名，Windows SmartScreen 可能提示；选择「更多信息 → 仍要运行」即可。Windows 与 Android 共用 `pubspec.yaml` 的版本号（当前 `1.0.10`）和同一个 GitHub Release。
+
 ## 网络请求与依赖上游服务器的功能
 
 本 fork 自身没有服务器；除 GitHub Release 与第三方 IP 查询接口外，其余外部地址由用户配置。使用前应知悉：
@@ -109,6 +123,8 @@ APK 的 SHA-256：
 - **出口 IP 探测**：`lib/providers/outbound_ip.dart` 复用上游的 `OutboundIpProbe`，经 Core 通过当前路由访问 `lib/core/service_probe.dart` 里的 8 个第三方接口：`www.cloudflare.com/cdn-cgi/trace`、`api.ip.sb/geoip`、`ipinfo.io/json`、`ipwho.is`、`get.geojs.io/v1/ip/geo.json`、`api.country.is`、`api.ipquery.io/?format=json`、`ident.me/json`。本 fork 在 Android 上把该探测接入了实时活动通知：`liveUpdates`（默认开启）为 true 且 VPN 正在运行时，`AndroidManager` 会 watch 并 refresh 当前路由出口；停止 VPN 或关闭开关会取消 watch。这个开关条件不以 Android 版本或通知是否成功提升为前提，且实际探测仍受上游 `RoutedProbe` 的路由就绪、应用可见等条件约束；接口列表与结果取决于 Core 的探测实现，不保证每个接口都会访问。1.0.8 起，`parseOutboundIp()` 还会把探测结果 `chains` 的首项（Core 实际命中的出口节点名）保留到 `IpInfo.node`，随地区与 IP 一起经 `SharedState.exitNodeName` 送给原生通知；使用 `DIRECT` 出站时该值为 `DIRECT`。这些请求直接发往第三方，本 fork 没有自建代理或 IP 查询服务器。关闭「实时活动通知」可以停止本 fork 新增的这段监听，但不会删除上游原有的 IP 质量、仪表盘等探测入口。
 - **订阅、WebDAV 与其他外部地址**：订阅链接、WebDAV 备份地址、外部控制端口等均由用户自行填写，沿用上游实现；本 fork 维护者不运营任何这类服务端。
 - **统计与上报**：本修改版没有新增数据统计或崩溃上报 SDK；免责声明的相关表述沿用上游，网络行为以实际代码路径为准。
+
+- **Windows 安装版更新**：Windows 安装版使用同一 GitHub Release 与同一份校验文件。Release 除 APK 与校验文件外，还需上传 `JiaHaoClash-<version>-windows-amd64-setup.exe`，并在 `JiaHaoClash-<version>-SHA256SUMS.txt` 里追加一行 `<sha256>  JiaHaoClash-<version>-windows-amd64-setup.exe`。安装后的应用（可执行文件旁有 `unins000.exe`）在检查到新版本后按该名称下载、校验，再静默启动安装程序（`/SILENT /SUPPRESSMSGBOXES /NORESTART /SP- /updatefrom=<pid>`）；安装程序等待当前应用退出后覆盖安装并重新启动应用。便携目录没有 `unins000.exe`，不会自动更新，只会打开 Release 页面。Windows 安装程序由 `windows/packaging/jiahao/` 的源码构建，与 APK 共用 `pubspec.yaml` 的版本号。
 
 ## 构建
 
@@ -126,7 +142,7 @@ flutter build apk --release --target-platform android-arm64
 
 产物输出到 `build/app/outputs/flutter-apk/app-release.apk`。当前仓库根目录的 APK 是用这条命令构建后复制为 `JiaHaoClash-1.0.10-arm64-release.apk` 的；实测产物包含 `arm64-v8a`、`armeabi-v7a`、`x86_64` 三套 native 库，文件名里的 `arm64` 不代表单 ABI。
 
-本 fork 只维护 Android 手机端。桌面端（Windows / macOS / Linux）虽然保留上游代码，本次没有构建和验证；上游的完整命令说明在 `.agents/commands.md`。
+本 fork 维护 Android 手机端与 Windows x64 桌面端（安装程序）。Windows 端沿用上游桌面代码，安装程序相关源码在 `windows/packaging/jiahao/`：`installer_main.dart` 是基于 Flutter / prism_ui 的可见安装向导（与手机版同一套组件与配色），`inno_setup.iss` 是负责实际文件安装、快捷方式和卸载注册的静默 Inno Setup 核心，`launcher/` 是把它打包成单文件 `JiaHaoClash-<version>-windows-amd64-setup.exe` 的 Go 自解压启动器。本次用 Flutter 3.50.3、Inno Setup 6.7.4、Go 1.27.3 构建；在拥有完整 Visual Studio 的环境也可以直接按上游 `.agents/commands.md` 构建桌面 bundle。macOS / Linux 仍未构建和验证。
 
 ## 版本号与上游基线（单一来源）
 
@@ -142,6 +158,7 @@ flutter build apk --release --target-platform android-arm64
 - 改版本时只需要改 `pubspec.yaml` 的 `version`，再重新构建；APK 内的 `versionName` / `versionCode` 跟着变。当前 `versionCode` 采用上游脚本的 `YYYYMMDDNN` 格式（`20261229` + 当日第 `03` 次构建）。
 - **发版流程（应用内更新依赖以下约定，缺一项更新就会失败或找不到包）**：改 `pubspec.yaml` 的 `version` 并构建 → 把 `build/app/outputs/flutter-apk/app-release.apk` 复制为仓库根目录 `JiaHaoClash-<version>-arm64-release.apk` → 生成同名 `JiaHaoClash-<version>-SHA256SUMS.txt`（`<sha256>  <APK 文件名>`）→ 创建并推送 tag `v<version>` → 在 GitHub 创建同名 Release，上传 APK 和校验文件；正式版不勾 Pre-release 并设为 Latest，预览测试版勾 Pre-release（并放到 `pre` 分支）→ 在 Release 说明的「本次更新」编号列表外包一层 `<!-- flclash:changelog:begin -->` / `<!-- flclash:changelog:end -->`，这样新版本弹窗会显示这些条目 → 最后同步更新 README 的下载表、版本号与 SHA。
 - 仓库根目录的 APK 文件名、README 的下载表、`SHA256SUMS.txt` 和 GitHub Release 说明不会自动跟着改，发版时需要一起更新并重新上传 APK。当前 `v1.0.10` 正式版已按上述流程发布为 Latest，并已把 `pre` 分支同步到同一提交；`v1.0.9`、`v1.0.8`、`v1.0.7`、`v1.0.6`、`v1.0.1`、`v1.0.1-pre.1`、`v1.0.0` 以及旧 `v1.0.0-pre.2`、`v1.0.0-pre.1` 的安装包保留在各自 Release。
+- Windows 安装程序随同一 Release 发布：资产名 `JiaHaoClash-<version>-windows-amd64-setup.exe`，校验文件里追加该文件的 SHA-256；安装后的应用会用上述 Windows 更新流程。`v1.0.10` 的 Windows 安装程序（60,641,792 字节，SHA-256 `59fa8acb1e18f44c124a6573f9ab974d19a319b16bc963e4a04afacc79e5be11`）已上传到现有 `v1.0.10` Release；后续版本发布时也要同步上传并写入校验文件，否则 Windows 安装版检查到新版本后只能前往 Release 页面手动下载。
 - 本 fork 的远端 `main` 在上游基线之上叠加：`4bc26bca`（`feat: 嘉豪Clash 1.0.0-pre.1`，63 个文件）以及后续的主题、更新、文档 / README 提交；上游后续的新提交不会自动合并进来。
 - 上游同步不是自动的：以后合并上游新版时，需要重新对照 `ThemeProps`、皮肤、通知和免责声明的改动，避免新上游字段覆盖这里的默认值。
 
@@ -159,16 +176,20 @@ flutter build apk --release --target-platform android-arm64
 - 用更新代码实际请求 GitHub API：`latestRelease()` 以及稳定 / 预发布通道用已安装版本 `1.0.9`、`1.0.8`、`1.0.7`、`1.0.6`、`1.0.1`、`1.0.0` 调用 `checkForUpdate()` 均返回 `v1.0.10`，返回的资产名与 `JiaHaoClash-1.0.10-arm64-release.apk`、`JiaHaoClash-1.0.10-SHA256SUMS.txt` 一致；`parseReleaseBody` 从实际 Release 说明中解析出 7 条本次更新；已安装 `1.0.10` 时返回空（视为最新）；历史版本仍保留在 Release 列表
 - 1.0.8 已验证的 199 项出口探测 / 状态测试与 Android Kotlin 测试（`service` 43 项；`app` 相关 170 项中 1 项既有 `UsageSpool` 环境失败）以及 1.0.7 的 75 项布局测试本轮未重跑（本次未改灵动岛原生代码；旧布局测试已随药丸移至顶部而替换）
 
+- Windows 1.0.10 实机（Windows 11 x64）：使用最终单文件 `JiaHaoClash-1.0.10-windows-amd64-setup.exe`（60,641,792 字节，SHA-256 `59fa8acb1e18f44c124a6573f9ab974d19a319b16bc963e4a04afacc79e5be11`），在干净用户数据下验证了 Prism 风格安装向导的欢迎页、安装中页、完成页，默认安装到当前用户目录、创建桌面与开始菜单快捷方式、注册卸载项；点击「完成」后成功启动已安装的 `JiaHaoClash.exe`，该应用实机显示仪表盘、配置、请求、流量统计、工具页面（Core 启动、`core.hello` / `engine.state` RPC 正常）。完整卸载已验证，卸载后程序目录、快捷方式和 HKCU 卸载项均被清理。
+- Windows 更新：`test/common/app_update_test.dart` 15 项测试（包含 Windows 安装包命名 `JiaHaoClash-<version>-windows-amd64-setup.exe` 与共用校验文件中的 Windows 条目）及更新相关 6 个测试文件共 **104 项全部通过**。用同源代码临时构建并安装的 `1.0.9` 测试版实机启动后，自动检查正确弹出「发现新版本 v1.0.10」，仪表盘顶部同时出现「有新版本」药丸；点击「更新」后进入下载流程并创建更新目录，但本机访问 `github.com` 的 Release 下载连接被重置（`DioException(connectionError)`），因此未能在本机完成 60 MB 安装包下载后的自动安装；下载进度、文件缺失、SHA-256 校验失败与安装失败提示由上述 Widget 测试覆盖。安装器的更新模式另外通过以 `/SILENT /SUPPRESSMSGBOXES /NORESTART /SP- /updatefrom=<pid>` 直接启动安装包来验证：无窗口提示、等待/结束旧应用、静默覆盖安装并自动重新启动 `JiaHaoClash.exe`，日志返回 `exit=0`。
+
 已知限制与未验证项：
 
 - **实时活动通知（VPN 与更新）未真机验证**：当前环境没有 Android 16 真机或模拟器，只确认了 Kotlin 编译与 JVM 单测（含灵动岛文案 `NotificationTextTest`）通过、通知参数字段与更新上岛状态有测试覆盖、权限与 API 调用受 `SDK_INT >= 36` 和 `canPostPromotedNotifications()` 保护。系统或 ROM 是否真的把 VPN 通知、更新提示与下载进度提升为超级岛 / 流体云，以及各厂商 SystemUI 的展示细节，需要在 Android 16 设备上实测。
-- **完整测试套件没有整体跑完**：`test/common/app_update_test.dart` 单独运行会因缺少应用初始化环境报 `Binding has not yet been initialized`（`a test runner outside an app bundle has nothing to replace`），应通过上游的 `dart run tool/test.dart` 在完整环境运行。1.0.8 时 Android `service` 模块 43 项 Kotlin 单测通过；`app` 模块只跑了 `SharedStateTest` 与 `ServiceStateMachineTest`，170 项中 1 项既有 `UsageSpool` 环境测试失败；其余 Android Kotlin 测试和桌面端构建未在本机运行。
+- **完整测试套件没有整体跑完**：本轮运行了更新相关 6 个测试文件（共 104 项，全部通过），其中 `app_update_test.dart` 的 15 项在 Windows 主机上全部通过；未整体重跑全部测试。1.0.8 时 Android `service` 模块 43 项 Kotlin 单测通过；`app` 模块曾运行 `SharedStateTest` 与 `ServiceStateMachineTest`，170 项中 1 项既有 `UsageSpool` 环境测试失败；其余 Android Kotlin 测试未在本机运行。桌面端构建与安装/更新安装器流程见上面的 Windows 实测记录。
 - **更新通道与历史版本**：当前最新稳定版是 `v1.0.10`（包含 1.0.10 的仪表盘顶部操作栏药丸、1.0.9 的自动检查 / 提醒可靠性修复、1.0.8 的灵动岛节点名、1.0.7 的「有新版本」药丸、1.0.6 的默认极致液态玻璃与 1.0.1 的更新上岛），`main` 与 `pre` 分支同步到正式版提交，默认稳定通道和预发布通道都会选到它。`v1.0.9`、`v1.0.8`、`v1.0.7`、`v1.0.6`、`v1.0.1`、`v1.0.1-pre.1`、`v1.0.0` 的安装版本检查更新都能收到 `v1.0.10`。`v1.0.1-pre.1` 仅作为历史 Pre-release 保留。旧 `v1.0.0-pre.1` 的更新检查仍指向上游，需要手动安装一次较新的包。
 - **灵动岛节点名的来源与限制**：岛上显示的是出口 IP 探测（`probeOutboundIp`）返回的 `chains` 首项，也就是这次探测实际命中的出口节点名，不是另外读取代理页当前高亮的选项；规则模式下不同业务可能走不同节点，岛上展示的是当前出口探测命中的节点。节点名依赖探测成功返回，探测失败或尚未完成时小岛按「地区 → 速率」回退；直连时显示 `DIRECT`；节点名很长时系统可能截断小岛短文本。未在 Android 16 真机验证实际显示与截断效果。
 - **「有新版本」药丸的位置与适用范围**：位于首页（仪表盘）顶部操作栏、**「编辑」按钮左侧**，与下载更新时显示进度百分比的 `LiveStatusButton` 在同一操作区（`statusActions`）。发现新版本且不处于下载 / 已就绪状态时显示带更新图标的「有新版本」胶囊；处于 `UpdateDownload`（下载中 / 已就绪）时药丸隐藏，同一位置由 `LiveStatusButton` 显示进度百分比或「更新已就绪」。编辑仪表盘时该操作区隐藏。不再放在配置卡片「自定义」来源标签旁，也不在「添加配置」菜单的「自定义」入口、主题页「自定义颜色」旁显示。药丸依赖一次成功的新版本检查（启动自动检查或手动检查）；从 1.0.9 起，点自动弹窗的「不再提示」只不再显示该版本的自动弹窗，自动检查继续、重启后检查到新版本仍会显示药丸；如果在设置中手动关闭「自动检查更新」，则重启后不会自动发现新版本，也不会出现药丸（手动检查发现后仍会出现）。应用重启后需要重新检查到新版本才会显示药丸（需要网络请求完成）；检查结果已是最新时隐藏。当前 Latest 就是 1.0.10，装在 1.0.10 上不会出现药丸；需要安装较旧版本才能看到 1.0.10 的提醒。
 - **液态玻璃默认档的适用范围**：1.0.6 起新安装和仍保存为 `standard` 的旧配置都会使用 `ultra` 极致档（升级步骤 10 一次性迁移）；显式选择了 `none` 或使用 HyperOS 皮肤的配置保持原样，不会被强制开启液态玻璃。
 - **更新上岛的条件与限制**：需要 Android 16（API 36）及以上、系统允许通知且 `canPostPromotedNotifications()` 返回 true，同时「实时活动通知」开关为开；系统低于 16 或不允许提升时不会显示上岛通知，只在 APP 内与系统 DownloadManager 通知里显示进度。进度由 APP 进程每 500 ms 轮询一次，APP 进程被杀后通知不再刷新；本 fork 没有为更新单独建立前台服务，也没有在 Android 16 真机验证实际超级岛 / 流体云展示。
-- **自更新目前只在 Android 上打通**：更新检查走 GitHub API，下载和校验要求 Release 里的 APK 与 `.txt` 校验文件严格按 JiaHaoClash 命名；本机网络无法访问 `github.com` 下载 54 MB 附件，下载校验逻辑由 Widget 测试覆盖（包括校验通过、校验失败、文件缺失、权限弹窗、上岛状态等 150 余项），真机上的系统下载、安装权限弹窗和替换旧 Debug 包仍需在 Android 手机上实测。桌面端没有发布和支持。
+- **自更新（Android 与 Windows 安装版）**：更新检查走 GitHub API。Android 下载和校验要求 Release 里的 APK 与 `.txt` 校验文件严格按 JiaHaoClash 命名；本机网络无法访问 `github.com` 下载 54 MB 附件，下载校验逻辑由 Widget 测试覆盖（包括校验通过、校验失败、文件缺失、权限弹窗、上岛状态等 150 余项），真机上的系统下载、安装权限弹窗和替换旧 Debug 包仍需在 Android 手机上实测。Windows 安装版要求 Release 同时提供 `JiaHaoClash-<version>-windows-amd64-setup.exe` 与包含其 SHA-256 的同一份校验文件；本机已验证旧版本（临时 1.0.9 构建）能弹出 1.0.10 更新提示，但 `github.com` 下载连接被重置，未能在本机完成 60 MB 安装包的自动下载与后续安装（下载校验由测试和安装器更新模式实测分别覆盖）；通过 `runas` 启动更新安装器时 Windows 可能弹出 UAC 确认；便携目录没有 `unins000.exe`，不参与自动更新，只打开 Release 页面。
+- **Windows 版验证范围**：只在当前 Windows 11 x64（1600×900，NVIDIA GTX 1650）实机验证；未在 Windows 10 上实机测试，未做 macOS / Linux 构建。Windows 版没有导入真实订阅/节点，未验证实际代理转发、TUN、系统代理、托盘/热键与 Helper 服务全流程；安装程序未代码签名，SmartScreen 可能提示。安装程序、应用内更新与这两个平台的已知限制以本节为准。
 - **1.0.10 正式版仍是 Debug 签名包**：版本名已是不带 pre 后缀的 `1.0.10`，APK 仍使用 `.dev` 包名和 Debug 证书（历史版本相同，证书 SHA-256 指纹 `b22a13a14074e54ce8bc64ae28668f9ad60c327fd8e4b928f8f735e3556825f6`），不能覆盖正式签名包，也不适合直接对外分发。
 - **旧主题不会自动从上游红变蓝**：已在旧版里保存 `0xFFF44847` 的设备需要手动切皮肤或重置，原因见上表。
 - **`cornerScale` / `cornerSmoothing` 尚未接入渲染**：目前只是 token 与测试值，不要把它当成已经生效的圆角调节。

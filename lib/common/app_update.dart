@@ -199,7 +199,9 @@ Future<void> clearUpdateDownloads() async {
 
 // Inno Setup writes unins000.exe beside the app; the portable zip has none.
 bool get isInstalledWindowsBuild {
-  return File(join(appPath.executableDirPath, 'unins000.exe')).existsSync();
+  return File(
+    join(File(Platform.resolvedExecutable).parent.path, 'unins000.exe'),
+  ).existsSync();
 }
 
 // inno_setup.iss waits for `updatefrom` to exit, then relaunches the app.
