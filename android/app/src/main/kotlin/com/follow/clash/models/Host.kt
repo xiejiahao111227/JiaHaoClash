@@ -39,3 +39,20 @@ data class SystemDownload(
     val path: String = "",
     @SerializedName("user_agent") val userAgent: String = "",
 )
+
+/** Where the routed exit last went, as the host's `probes` topic says. */
+data class HostExit(
+    val countryCode: String = "",
+    val ip: String = "",
+    val node: String = "",
+)
+
+/** What the host's `app_update` topic says of interest to the service's live activity. */
+data class HostUpdate(
+    val state: String = "idle",
+    val tag: String = "",
+    val received: Long = 0,
+    val total: Long? = null,
+    /** The newer release the app is offering while its prompt is open. */
+    val available: String? = null,
+)

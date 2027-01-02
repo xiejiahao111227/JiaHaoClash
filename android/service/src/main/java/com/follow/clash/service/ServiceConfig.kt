@@ -3,6 +3,7 @@ package com.follow.clash.service
 import android.content.Context
 import androidx.core.content.edit
 import com.follow.clash.common.GlobalState
+import com.follow.clash.service.models.LiveExit
 import com.follow.clash.service.models.NotificationParams
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -11,9 +12,12 @@ private const val ALWAYS_ON = "always_on"
 
 object ServiceConfig {
     private val mutableNotificationParams = MutableStateFlow(NotificationParams())
+    private val mutableLiveExit = MutableStateFlow(LiveExit())
     private val mutableMitm = MutableStateFlow(false)
 
     val notificationParams = mutableNotificationParams.asStateFlow()
+
+    val liveExit = mutableLiveExit.asStateFlow()
 
     val mitm = mutableMitm.asStateFlow()
 
@@ -34,6 +38,10 @@ object ServiceConfig {
 
     fun updateNotificationParams(params: NotificationParams) {
         mutableNotificationParams.value = params
+    }
+
+    fun updateLiveExit(exit: LiveExit) {
+        mutableLiveExit.value = exit
     }
 
     fun updateMitm(enabled: Boolean) {

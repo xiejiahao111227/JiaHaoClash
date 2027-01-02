@@ -162,6 +162,8 @@ struct Entry {
     found: Option<Found>,
     under: Option<Route>,
     kept: Option<Kept>,
+    /// The node the exit probe said it left by, when that is known.
+    via: Option<String>,
 }
 
 struct Asking {
@@ -447,6 +449,7 @@ impl Routed {
         let now = self.route;
         let found = told.found.filter(|_| self.is_known);
         let is_success = found.as_ref().is_some_and(|found| !found.is_failure());
+        let via = told.node.clone();
         let node = told.node.map(Target::Outbound);
         let node = node.filter(|node| is_success && under == now && node != target);
         let also = node.zip(found.clone());
@@ -455,6 +458,7 @@ impl Routed {
             found,
             under: Some(under),
             kept: None,
+            via: None,
         };
         let mut waits = false;
         if !self.is_known || under.has_moved(now) {
@@ -479,6 +483,7 @@ impl Routed {
                     found,
                     under: Some(under),
                     kept: kept.map(|(route, found)| Kept { found, route }),
+                    via: via.clone(),
                 });
             } else {
                 held.fail(failed(found), version, told.timed_out);
@@ -499,6 +504,7 @@ impl Routed {
                 found: Some(found),
                 under: Some(under),
                 kept: None,
+                via: None,
             });
         }
         if epoch > now.epoch || version > now.version {
@@ -580,11 +586,14 @@ impl Routed {
             }
             let last = held.entry.take().unwrap_or_default();
             let kept = last.kept.filter(|_| due == Ask::Move);
+            let keep_known = due.keeps_found();
+            let via = last.via.clone();
             held.entry = Some(match due.keeps_entry() {
                 true => Entry { kept: None, ..last },
                 false => Entry {
-                    found: last.found.filter(|_| due.keeps_found()),
+                    found: last.found.filter(|_| keep_known),
                     kept: kept.clone(),
+                    via: via.filter(|_| keep_known),
                     ..Entry::default()
                 },
             });
@@ -593,11 +602,11 @@ impl Routed {
         }
     }
 
-    pub fn shown(&self) -> impl Iterator<Item = (&Target, Progress, Option<&Found>)> {
+    pub fn shown(&self) -> impl Iterator<Item = (&Target, Progress, Option<&Found>, Option<&str>)> {
         let shown = self.held.iter();
         shown.filter_map(|(target, held)| {
             let entry = held.entry.as_ref()?;
-            Some((target, entry.state, entry.found.as_ref()))
+            Some((target, entry.state, entry.found.as_ref(), entry.via.as_deref()))
         })
     }
 }

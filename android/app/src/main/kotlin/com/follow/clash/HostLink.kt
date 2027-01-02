@@ -10,14 +10,17 @@ import com.follow.clash.core.CoreCallException
 import com.follow.clash.core.CoreClient
 import com.follow.clash.core.HostTransport
 import com.follow.clash.models.Asked
+import com.follow.clash.models.HostExit
 import com.follow.clash.models.HostNotice
 import com.follow.clash.models.HostRun
+import com.follow.clash.models.HostUpdate
 import com.follow.clash.models.SharedState
 import com.follow.clash.models.Wanted
 import com.follow.clash.system.SystemCaStore
 import com.follow.clash.system.deviceNames
 import com.google.gson.Gson
 import com.google.gson.JsonElement
+import com.google.gson.JsonObject
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
@@ -41,6 +44,8 @@ internal data class HostState(
     val work: List<Wanted>? = null,
     val startsAtBoot: Boolean? = null,
     val look: SharedState? = null,
+    val exit: HostExit = HostExit(),
+    val update: HostUpdate? = null,
 )
 
 internal object HostLink {
@@ -91,8 +96,55 @@ internal object HostLink {
                 work = topics["system_work"]?.asJsonArray?.map { gson.fromJson(it, Wanted::class.java) } ?: state.work,
                 startsAtBoot = topics["starts_at_boot"]?.asBoolean ?: state.startsAtBoot,
                 look = topics["service_look"]?.let { gson.fromJson(it, SharedState::class.java) } ?: state.look,
+                exit = topics["probes"]?.let(::parseExit) ?: state.exit,
+                update = topics["app_update"]?.let(::parseUpdate) ?: state.update,
             )
         }
+    }
+
+    /** The routed outbound is the empty key; an absent entry means there is none to show. */
+    private fun parseExit(topic: JsonElement): HostExit {
+        val outbound = topic.takeIf { it.isJsonObject }?.asJsonObject
+            ?.get("outbounds")?.takeIf { it.isJsonObject }?.asJsonObject
+            ?.get("")?.takeIf { it.isJsonObject }?.asJsonObject
+            ?: return HostExit()
+        val found = outbound.get("found")?.takeIf { it.isJsonObject }?.asJsonObject
+        return HostExit(
+            countryCode = found?.string("countryCode").orEmpty(),
+            ip = found?.string("ip").orEmpty(),
+            node = outbound.string("node").orEmpty(),
+        )
+    }
+
+    private fun JsonObject.string(name: String): String? =
+        get(name)?.takeIf { it.isJsonPrimitive }?.asString
+
+    private fun parseUpdate(topic: JsonElement): HostUpdate? {
+        val update = topic.takeIf { it.isJsonObject }?.asJsonObject ?: return null
+        val total = update.get("total")?.takeIf { it.isJsonPrimitive }?.asLong
+        return HostUpdate(
+            state = update.string("state") ?: "idle",
+            tag = update.string("tag").orEmpty(),
+            received = update.get("received")?.takeIf { it.isJsonPrimitive }?.asLong ?: 0L,
+            total = total,
+            available = update.string("available"),
+        )
+    }
+
+    /** Keeps the routed exit looked up for the live activity even with no UI attached. */
+    @Synchronized
+    fun watchLiveExit(on: Boolean) {
+        if (!isOpen) return
+        client.send(
+            "probe.watch",
+            mapOf(
+                "shown" to false,
+                "live" to on,
+                "services" to emptyList<String>(),
+                "outbounds" to if (on) listOf("") else emptyList(),
+                "qualities" to emptyList<String>(),
+            ),
+        )
     }
 
     /** Only [connect] opens the next host. With a [session], only for the host of that one. */

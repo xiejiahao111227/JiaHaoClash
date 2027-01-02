@@ -1,16 +1,17 @@
 {
   "topics": {
-    "idle": {"state": "idle", "installable": true, "failure": null},
-    "checking": {"state": "checking", "installable": true, "failure": null},
+    "idle": {"state": "idle", "installable": true, "failure": null, "available": null},
+    "checking": {"state": "checking", "installable": true, "failure": null, "available": null},
     "downloading": {
       "state": "downloading",
       "tag": "v1.2.3",
       "received": 500,
       "total": 1000,
       "installable": true,
-      "failure": null
+      "failure": null,
+      "available": null
     },
-    "ready": {"state": "ready", "tag": "v1.2.3", "installable": true, "failure": null}
+    "ready": {"state": "ready", "tag": "v1.2.3", "installable": true, "failure": null, "available": null}
   },
   "found": [
     {"found": "release", "tag": "v1.2.3", "notes": "notes"},

@@ -276,6 +276,7 @@ final class FakeRun {
     'state': 'idle',
     'installable': true,
     'failure': null,
+    'available': null,
   };
 
   static const _delaySub = 1 << 40;

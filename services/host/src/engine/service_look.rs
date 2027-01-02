@@ -29,6 +29,7 @@ struct Look {
     current_profile_name: String,
     only_statistics_proxy: bool,
     show_stop_action: bool,
+    live_updates: bool,
     mitm: bool,
     start_tip: &'static str,
     stop_tip: &'static str,
@@ -41,6 +42,12 @@ struct Look {
     not_running: &'static str,
     cellular_network: &'static str,
     wired_network: &'static str,
+    discover_new_version: &'static str,
+    update_available: &'static str,
+    update_downloading: &'static str,
+    update_ready: &'static str,
+    update_ready_tip: &'static str,
+    update_label: &'static str,
 }
 
 impl Engine {
@@ -76,6 +83,7 @@ impl Engine {
             current_profile_name: row.map_or(String::new(), |row| row.text("label").to_owned()),
             only_statistics_proxy: app["onlyStatisticsProxy"] == true,
             show_stop_action: app["showNotificationStopAction"] == true,
+            live_updates: app["liveUpdates"] != false,
             mitm: settings.decrypts(),
             start_tip: texts.start_vpn,
             stop_tip: texts.stop_vpn,
@@ -88,6 +96,12 @@ impl Engine {
             not_running: texts.not_running,
             cellular_network: texts.cellular,
             wired_network: texts.wired,
+            discover_new_version: texts.discover_new_version,
+            update_available: texts.update_available,
+            update_downloading: texts.update_downloading,
+            update_ready: texts.update_ready,
+            update_ready_tip: texts.update_ready_tip,
+            update_label: texts.update_label,
         });
         let look = look.to_string();
         self.topics.publish(BTreeMap::from([(TOPIC, look.clone())]));

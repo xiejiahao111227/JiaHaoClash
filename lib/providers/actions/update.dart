@@ -129,6 +129,9 @@ class UpdateAction extends _$UpdateAction {
 
   Future<void> _prompt(String tag, String? notes, {required bool user}) async {
     final installable = ref.read(appUpdatesProvider).installable;
+    if (installable) {
+      await _offerUpdate(tag);
+    }
     final accepted = await _hold(
       () => _ask(
         title: currentAppLocalizations.discoverNewVersion,
@@ -147,10 +150,36 @@ class UpdateAction extends _$UpdateAction {
       if (installable) {
         unawaited(_download(tag));
       } else {
+        await _dismissOfferedUpdate();
         unawaited(openReleasePage(tag));
       }
-    } else if (!user && accepted == false) {
-      await _rememberDismissedTag(tag);
+    } else {
+      await _dismissOfferedUpdate();
+      if (!user && accepted == false) {
+        await _rememberDismissedTag(tag);
+      }
+    }
+  }
+
+  Future<void> _offerUpdate(String tag) async {
+    try {
+      await host.client.offerUpdate(tag);
+    } catch (error) {
+      commonPrint.log(
+        'The update was not offered on the live activity: ${compactError(error)}',
+        logLevel: LogLevel.warning,
+      );
+    }
+  }
+
+  Future<void> _dismissOfferedUpdate() async {
+    try {
+      await host.client.dismissUpdate();
+    } catch (error) {
+      commonPrint.log(
+        'The offered update stayed on the live activity: ${compactError(error)}',
+        logLevel: LogLevel.warning,
+      );
     }
   }
 
@@ -250,6 +279,7 @@ class UpdateAction extends _$UpdateAction {
         'The update download did not start: ${compactError(error)}',
         logLevel: LogLevel.warning,
       );
+      await _dismissOfferedUpdate();
       await _showUpdateFailure(tag, switch (error) {
         CoreMethodException(kind: 'conflict') =>
           currentAppLocalizations.updateDownloadFailed,

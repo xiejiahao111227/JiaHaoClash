@@ -46,6 +46,12 @@ pub(super) struct Texts {
     pub resumes_on_leave: &'static str,
     pub running: &'static str,
     pub not_running: &'static str,
+    pub discover_new_version: &'static str,
+    pub update_available: &'static str,
+    pub update_downloading: &'static str,
+    pub update_ready: &'static str,
+    pub update_ready_tip: &'static str,
+    pub update_label: &'static str,
 }
 
 include!(concat!(env!("OUT_DIR"), "/texts.rs"));

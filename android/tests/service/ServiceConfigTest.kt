@@ -1,5 +1,6 @@
 package com.follow.clash.service
 
+import com.follow.clash.service.models.LiveExit
 import com.follow.clash.service.models.NotificationParams
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
@@ -16,6 +17,7 @@ class ServiceConfigTest {
         assertEquals("STOP", defaults.stopText)
         assertEquals(false, defaults.onlyStatisticsProxy)
         assertEquals(true, defaults.showStopAction)
+        assertEquals(true, defaults.liveUpdates)
     }
 
     @Test
@@ -41,5 +43,14 @@ class ServiceConfigTest {
 
         assertSame(second, ServiceConfig.notificationParams.value)
         assertNotSame(first, ServiceConfig.notificationParams.value)
+    }
+
+    @Test
+    fun `live exit emits through the state flow`() = runTest {
+        val exit = LiveExit(countryCode = "JP", ip = "203.0.113.8", node = "Tokyo 01")
+
+        ServiceConfig.updateLiveExit(exit)
+
+        assertSame(exit, ServiceConfig.liveExit.value)
     }
 }

@@ -112,6 +112,7 @@ dependencies {
     implementation(project(":common"))
     implementation(project(":core"))
     implementation(project(":system"))
+    implementation(libs.androidx.core)
     implementation(libs.core.splashscreen)
     implementation(libs.gson)
     testImplementation(libs.junit)

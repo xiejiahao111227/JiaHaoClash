@@ -261,6 +261,24 @@ void main() {
       }
     });
 
+    hostWidgets(
+      'offers the release to the live activity and drops it on dismiss',
+      (tester) async {
+        final container = await pumpApp(tester);
+        _find(_bulletsOnly);
+        final shown = checkUpdate(container);
+        await tester.pumpAndSettle();
+
+        expect(_asked('app_update.offer'), [
+          {'tag': 'v0.8.96'},
+        ]);
+        await tapCancel(tester);
+        await shown;
+        await tester.pumpAndSettle();
+        expect(_asked('app_update.dismiss'), hasLength(1));
+      },
+    );
+
     hostWidgets('asks nothing when automatic checks are off', (tester) async {
       final container = await pumpApp(tester);
       container

@@ -208,6 +208,7 @@ abstract class AppSettingProps with _$AppSettingProps {
     @Default(false) bool onlyStatisticsProxy,
     @Default(true) bool trafficStatistics,
     @Default(true) bool showNotificationStopAction,
+    @Default(true) bool liveUpdates,
     @Default(false) bool autoLaunch,
     @Default(false) bool silentLaunch,
     @Default(false) bool autoRun,

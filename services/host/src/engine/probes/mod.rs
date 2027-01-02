@@ -104,6 +104,8 @@ enum Message {
 struct Targets {
     /// Whether the client can be seen.
     shown: bool,
+    /// Keeps the routed exit looked up while no client can be seen, for a live activity.
+    live: bool,
     services: BTreeSet<String>,
     outbounds: BTreeSet<String>,
     /// The addresses.
@@ -173,6 +175,9 @@ struct ServiceEntry<'a> {
 struct ExitEntry<'a> {
     state: Progress,
     found: Option<&'a Exit>,
+    /// The node the exit probe left by; absent while none is known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    node: Option<&'a str>,
 }
 
 #[derive(Serialize)]
@@ -343,8 +348,14 @@ impl<A: Asks> Checks<A> {
             }
         }
         let is_shown = self.watched.values().any(|of| of.shown);
-        let routed = self.watched.values().flat_map(Targets::routed).collect();
-        self.routed.follow(&self.asks, is_shown, &routed);
+        let active = is_shown || self.watched.values().any(|of| of.live);
+        let routed = self
+            .watched
+            .values()
+            .filter(|of| of.shown || of.live)
+            .flat_map(Targets::routed)
+            .collect();
+        self.routed.follow(&self.asks, active, &routed);
     }
 
     /// A failure that is watched stays past its time.
@@ -369,15 +380,17 @@ impl<A: Asks> Checks<A> {
             (ip.as_str(), ShownQuality { quality, stage })
         });
         let (mut services, mut outbounds) = (BTreeMap::new(), BTreeMap::new());
-        for (target, state, found) in self.routed.shown() {
+        for (target, state, found, via) in self.routed.shown() {
             match target {
                 Target::Service(name) => {
                     let found = found.and_then(Found::check);
                     services.insert(name.as_str(), ServiceEntry { state, found });
                 }
-                Target::Outbound(node) => {
+                Target::Outbound(key) => {
                     let found = found.and_then(Found::exit);
-                    outbounds.insert(node.as_str(), ExitEntry { state, found });
+                    let known = state == Progress::Found && !key.is_empty();
+                    let node = via.or_else(|| known.then_some(key.as_str()));
+                    outbounds.insert(key.as_str(), ExitEntry { state, found, node });
                 }
             }
         }

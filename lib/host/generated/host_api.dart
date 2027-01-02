@@ -89,6 +89,9 @@ abstract final class HostApi {
   static HostCall<UpdateInstall> appUpdateInstall({int? pid}) =>
       (method: 'app_update.install', params: {'pid': ?pid}, decode: UpdateInstall.fromJson);
 
+  static HostCall<void> appUpdateOffer({required String tag}) =>
+      (method: 'app_update.offer', params: {'tag': tag}, decode: (_) {});
+
   static HostCall<void> backupCancel() =>
       (method: 'backup.cancel', params: const {}, decode: (_) {});
 
@@ -377,14 +380,14 @@ abstract final class HostApi {
   static HostCall<String> runPreview({required int profile}) =>
       (method: 'run.preview', params: {'profile': profile}, decode: (json) => json as String);
 
-  static HostCall<void> probeRefresh({bool? shown, List<String>? services, List<String>? outbounds, List<String>? qualities}) =>
-      (method: 'probe.refresh', params: {'shown': ?shown, 'services': ?services, 'outbounds': ?outbounds, 'qualities': ?qualities}, decode: (_) {});
+  static HostCall<void> probeRefresh({bool? shown, bool? live, List<String>? services, List<String>? outbounds, List<String>? qualities}) =>
+      (method: 'probe.refresh', params: {'shown': ?shown, 'live': ?live, 'services': ?services, 'outbounds': ?outbounds, 'qualities': ?qualities}, decode: (_) {});
 
   static HostCall<void> probeResumed() =>
       (method: 'probe.resumed', params: const {}, decode: (_) {});
 
-  static HostCall<void> probeWatch({bool? shown, List<String>? services, List<String>? outbounds, List<String>? qualities}) =>
-      (method: 'probe.watch', params: {'shown': ?shown, 'services': ?services, 'outbounds': ?outbounds, 'qualities': ?qualities}, decode: (_) {});
+  static HostCall<void> probeWatch({bool? shown, bool? live, List<String>? services, List<String>? outbounds, List<String>? qualities}) =>
+      (method: 'probe.watch', params: {'shown': ?shown, 'live': ?live, 'services': ?services, 'outbounds': ?outbounds, 'qualities': ?qualities}, decode: (_) {});
 
   static HostCall<void> autostartSet({required bool enabled}) =>
       (method: 'autostart.set', params: {'enabled': enabled}, decode: (_) {});
@@ -490,22 +493,23 @@ final class AppUpdate {
   /// Whether an update can take the place of this install.
   final bool installable;
   final AppUpdateFailure? failure;
+  final String? available;
   final AppUpdateState state;
 
-  const AppUpdate({required this.installable, this.failure, required this.state});
+  const AppUpdate({required this.installable, this.failure, this.available, required this.state});
 
   @override
   bool operator ==(Object other) =>
-      other is AppUpdate && _deep.equals([other.installable, other.failure, other.state], [installable, failure, state]);
+      other is AppUpdate && _deep.equals([other.installable, other.failure, other.available, other.state], [installable, failure, available, state]);
 
   @override
-  int get hashCode => _deep.hash([installable, failure, state]);
+  int get hashCode => _deep.hash([installable, failure, available, state]);
 
-  static final initial = AppUpdate.fromJson(json.decode('{"state":"idle","installable":false,"failure":null}'));
+  static final initial = AppUpdate.fromJson(json.decode('{"state":"idle","installable":false,"failure":null,"available":null}'));
 
   factory AppUpdate.fromJson(Object? json) {
     final it = json! as JsonMap;
-    return AppUpdate(installable: it['installable'] as bool, failure: switch (_given(it, 'failure')) { null => null, final it => AppUpdateFailure.fromJson(it) }, state: AppUpdateState.fromJson(it));
+    return AppUpdate(installable: it['installable'] as bool, failure: switch (_given(it, 'failure')) { null => null, final it => AppUpdateFailure.fromJson(it) }, available: _given(it, 'available') as String?, state: AppUpdateState.fromJson(it));
   }
 }
 
@@ -930,19 +934,21 @@ final class DelayTestChangeSettled extends DelayTestChange {
 final class ExitEntry {
   final ProbeState state;
   final IpInfo? found;
+  /// The node the exit probe left by; absent while none is known.
+  final String? node;
 
-  const ExitEntry({required this.state, this.found});
+  const ExitEntry({required this.state, this.found, this.node});
 
   @override
   bool operator ==(Object other) =>
-      other is ExitEntry && _deep.equals([other.state, other.found], [state, found]);
+      other is ExitEntry && _deep.equals([other.state, other.found, other.node], [state, found, node]);
 
   @override
-  int get hashCode => _deep.hash([state, found]);
+  int get hashCode => _deep.hash([state, found, node]);
 
   factory ExitEntry.fromJson(Object? json) {
     final it = json! as JsonMap;
-    return ExitEntry(state: ProbeState.fromJson(it['state']), found: switch (_given(it, 'found')) { null => null, final it => IpInfo.fromJson(it) });
+    return ExitEntry(state: ProbeState.fromJson(it['state']), found: switch (_given(it, 'found')) { null => null, final it => IpInfo.fromJson(it) }, node: it['node'] as String?);
   }
 }
 

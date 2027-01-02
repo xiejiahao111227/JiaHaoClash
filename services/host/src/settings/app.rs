@@ -95,6 +95,7 @@ pub(super) const APP: &Model = &[
     ("onlyStatisticsProxy", Flag, "false"),
     ("trafficStatistics", Flag, "true"),
     ("showNotificationStopAction", Flag, "true"),
+    ("liveUpdates", Flag, "true"),
     ("autoLaunch", Flag, "false"),
     ("silentLaunch", Flag, "false"),
     ("autoRun", Flag, "false"),

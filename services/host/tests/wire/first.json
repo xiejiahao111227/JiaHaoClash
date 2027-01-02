@@ -4,7 +4,8 @@
     "app_update": {
       "state": "idle",
       "installable": true,
-      "failure": null
+      "failure": null,
+      "available": null
     },
     "appSettingProps": {
       "locale": null,
@@ -36,6 +37,7 @@
       "onlyStatisticsProxy": false,
       "trafficStatistics": true,
       "showNotificationStopAction": true,
+      "liveUpdates": true,
       "autoLaunch": false,
       "silentLaunch": false,
       "autoRun": false,

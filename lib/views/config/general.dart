@@ -313,6 +313,11 @@ class GeneralView extends ConsumerWidget {
           update: (state, value) =>
               state.copyWith(showNotificationStopAction: value),
         ),
+        _appSettingToggle(
+          title: (l) => l.liveUpdates,
+          select: (state) => state.liveUpdates,
+          update: (state, value) => state.copyWith(liveUpdates: value),
+        ),
       ],
     ];
   }

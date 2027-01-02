@@ -10,7 +10,7 @@ const HELPER_NAMES: &str = "../helper/names.txt";
 const RUNNER: &str = "../../windows/runner";
 
 /// The field in `engine/texts.rs`, and the key it has in the app's texts.
-const TEXTS: [(&str, &str); 41] = [
+const TEXTS: [(&str, &str); 47] = [
     ("show", "show"),
     ("start", "start"),
     ("stop", "stop"),
@@ -52,6 +52,12 @@ const TEXTS: [(&str, &str); 41] = [
     ("resumes_on_leave", "resumesOnLeave"),
     ("running", "running"),
     ("not_running", "notRunning"),
+    ("discover_new_version", "discoverNewVersion"),
+    ("update_available", "updateAvailable"),
+    ("update_downloading", "updateDownloading"),
+    ("update_ready", "updateReady"),
+    ("update_ready_tip", "updateReadyTip"),
+    ("update_label", "update"),
 ];
 
 /// Windows shows them with a notification, and the tray as sharp as the app's.

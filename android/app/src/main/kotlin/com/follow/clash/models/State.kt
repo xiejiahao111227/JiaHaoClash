@@ -19,6 +19,13 @@ data class SharedState(
     val notRunning: String = "Not running",
     val cellularNetwork: String = "Mobile network",
     val wiredNetwork: String = "Wired network",
+    val liveUpdates: Boolean = true,
+    val discoverNewVersion: String = "New version found",
+    val updateAvailable: String = "Version {version} is available. Tap to open the app.",
+    val updateDownloading: String = "Downloading update",
+    val updateReady: String = "Update ready",
+    val updateReadyTip: String = "The update has downloaded. Tap to install it.",
+    val updateLabel: String = "Update",
 )
 
 /**

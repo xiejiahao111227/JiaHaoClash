@@ -2,6 +2,7 @@
   "currentProfileName": "Work",
   "onlyStatisticsProxy": true,
   "showStopAction": false,
+  "liveUpdates": true,
   "mitm": true,
   "startTip": "Démarrage du VPN…",
   "stopTip": "Arrêt du VPN…",
@@ -13,5 +14,11 @@
   "running": "En cours d’exécution",
   "notRunning": "À l’arrêt",
   "cellularNetwork": "Réseau mobile",
-  "wiredNetwork": "Réseau filaire"
+  "wiredNetwork": "Réseau filaire",
+  "discoverNewVersion": "Nouvelle version disponible",
+  "updateAvailable": "La version {version} est disponible. Touchez pour ouvrir l’application.",
+  "updateDownloading": "Téléchargement de la mise à jour",
+  "updateReady": "Mise à jour prête",
+  "updateReadyTip": "La mise à jour est téléchargée. Touchez pour l’installer.",
+  "updateLabel": "Mettre à jour"
 }

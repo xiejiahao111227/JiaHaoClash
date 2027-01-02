@@ -102,6 +102,8 @@ struct Held {
     failure: Option<Failure>,
     /// The only one that can be downloaded: the last that was found.
     offered: Option<String>,
+    /// The newer release the app offered, until it is answered or another check happens.
+    available: Option<String>,
 }
 
 type Looked = Option<Result<Release, ApiError>>;
@@ -160,6 +162,7 @@ struct Shown<'a> {
     /// Whether an update can take the place of this install.
     installable: bool,
     failure: Option<&'a Failure>,
+    available: Option<&'a str>,
 }
 
 #[derive(Default, Serialize)]
@@ -208,6 +211,12 @@ struct Wanted {
 
 #[derive(Deserialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
+struct Offered {
+    tag: String,
+}
+
+#[derive(Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 struct Install {
     /// The process of the app, which on a desktop the installer waits for.
     pid: Option<u32>,
@@ -236,6 +245,7 @@ commands! {
     "app_update.dismiss": Empty => () = |engine, _| engine.dismiss_update();
     "app_update.download": Wanted => () = Engine::download_update;
     "app_update.install": Install => Installed = Engine::install_update;
+    "app_update.offer": Offered => () = Engine::offer_update;
 }
 
 const fn topic<'a>() -> Topic<Shown<'a>> {
@@ -329,6 +339,7 @@ impl Held {
             stage,
             installable,
             failure,
+            available: self.available.as_deref(),
         }
     }
 
@@ -399,6 +410,7 @@ impl Engine {
             .show(&self.topics, |held| match &held.state {
                 State::Idle => {
                     let (tells, looked) = watch::channel(None);
+                    held.available = None;
                     held.state = State::Checking(looked.clone());
                     self.spawn(self.clone().look_for_update(tells));
                     Some(looked)
@@ -422,6 +434,22 @@ impl Engine {
         Ok(Found::Release { tag, notes })
     }
 
+    /// The app is telling the user about this release, so the service may show it too.
+    async fn offer_update(self: Arc<Self>, Offered { tag }: Offered) -> Result<(), ApiError> {
+        let offered = self.app_update.show(&self.topics, |held| {
+            if held.offered.as_deref() != Some(tag.as_str()) || !matches!(held.state, State::Idle) {
+                return false;
+            }
+            held.available = Some(tag);
+            true
+        });
+        if offered {
+            Ok(())
+        } else {
+            Err(refused("this is not the release that was found"))
+        }
+    }
+
     async fn look_for_update(self: Arc<Self>, tells: watch::Sender<Looked>) {
         let looked = async {
             let (settings, _) = self.sources.shown()?;
@@ -434,6 +462,9 @@ impl Engine {
         self.app_update.show(&self.topics, |held| {
             held.state = State::Idle;
             held.offered = looked.as_ref().ok().map(|release| release.tag.clone());
+            if looked.is_err() {
+                held.available = None;
+            }
         });
         tells.send_replace(Some(looked));
     }
@@ -453,6 +484,7 @@ impl Engine {
             }
             let id = self.app_update.next_id(held);
             held.failure = None;
+            held.available = None;
             held.state = State::Downloading(Download {
                 id: id.clone(),
                 tag: tag.clone(),
@@ -652,6 +684,7 @@ impl Engine {
                 }
             }
             held.failure = None;
+            held.available = None;
             Ok(held.drop_ready())
         })?;
         if let Some(directory) = dropped {

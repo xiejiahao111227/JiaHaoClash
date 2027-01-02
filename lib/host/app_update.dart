@@ -33,6 +33,10 @@ extension UpdateCommands on HostClient {
 
   Future<void> dismissUpdate() => send(HostApi.appUpdateDismiss());
 
+  /// Lets the service show this release on a live activity while the prompt is open.
+  Future<void> offerUpdate(String tag) =>
+      send(HostApi.appUpdateOffer(tag: tag));
+
   /// [pid] is the app, which the installer of a desktop waits for.
   Future<UpdateInstall> installUpdate({int? pid}) =>
       send(HostApi.appUpdateInstall(pid: pid), timeout: _untilHostGivesUp);

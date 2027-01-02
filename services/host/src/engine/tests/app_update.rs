@@ -323,7 +323,7 @@ async fn one_that_is_no_newer_is_not_offered_unless_any_is_wanted() {
     let bench = computer(&Arc::default()).await;
     assert_eq!(
         bench.topic("app_update"),
-        json!({"state": "idle", "installable": true, "failure": null})
+        json!({"state": "idle", "installable": true, "failure": null, "available": null})
     );
     for installed in ["1.2.3", "1.3.0-pre.1", "v2.0.0"] {
         let found = bench.asks("check", json!({"installed": installed})).await;

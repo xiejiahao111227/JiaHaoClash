@@ -8,6 +8,8 @@ import com.follow.clash.common.receiveBroadcastFlow
 import com.follow.clash.common.runIdOf
 import com.follow.clash.core.CoreCallException
 import com.follow.clash.models.HostRun
+import com.follow.clash.models.HostExit
+import com.follow.clash.models.HostUpdate
 import com.follow.clash.models.SharedState
 import com.follow.clash.plugins.VpnConsentPlugin
 import com.follow.clash.service.NetworkObserver
@@ -34,6 +36,13 @@ import kotlinx.coroutines.withTimeoutOrNull
 
 private const val NETWORK_WAIT_MILLIS = 1_000L
 
+private data class LiveFrame(
+    val shared: SharedState,
+    val run: HostRun,
+    val exit: HostExit,
+    val update: HostUpdate?,
+)
+
 /** Passes what the user and the system ask for on to the host, which alone decides whether the run is on. */
 object ServiceState {
     private val system = AndroidServiceSystem(
@@ -47,6 +56,7 @@ object ServiceState {
     )
     private val work =
         SystemWork(AndroidUpdateSystem(GlobalState.application), GlobalState, HostLink::tell, GlobalState::log)
+    private val liveActivity = LiveActivity()
 
     // Opening the host blocks, and what the user asked for last is to come last.
     @OptIn(ExperimentalCoroutinesApi::class)
@@ -69,6 +79,24 @@ object ServiceState {
         GlobalState.launch {
             val runs = HostLink.state.map { it.run }.distinctUntilChanged()
             shared.combine(runs, ::Pair).collect { (state, run) -> show(state, run) }
+        }
+        GlobalState.launch {
+            HostLink.state
+                .map { state -> LiveFrame(sharedOr(state.look), state.run, state.exit, state.update) }
+                .distinctUntilChanged()
+                .collect { frame -> liveActivity.apply(frame.shared, frame.run, frame.exit, frame.update) }
+        }
+        GlobalState.launch {
+            HostLink.state
+                .map { state ->
+                    state.session to (
+                        sharedOr(state.look).liveUpdates &&
+                            state.run.running &&
+                            !state.run.suspended
+                        )
+                }
+                .distinctUntilChanged()
+                .collect { (_, on) -> HostLink.watchLiveExit(on) }
         }
         GlobalState.launch {
             var shown = 0L
@@ -198,6 +226,7 @@ object ServiceState {
                 onlyStatisticsProxy = state.onlyStatisticsProxy,
                 showStopAction = state.showStopAction,
                 pause = state.pauseNotice(run),
+                liveUpdates = state.liveUpdates,
             ),
         )
         ServiceConfig.updateMitm(state.mitm)
