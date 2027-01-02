@@ -109,18 +109,10 @@ begin
 end;
 
 procedure ClearStaleProxy;
-var
-  AppPath: String;
-  ResultCode: Integer;
 begin
-  AppPath := ExpandConstant('{app}\JiaHaoClash.exe');
-  if FileExists(AppPath) then
-  begin
-    if IsUninstaller then
-      Exec(AppPath, '--clear-stale-proxy', '', SW_HIDE, ewWaitUntilTerminated, ResultCode)
-    else
-      ExecAsOriginalUser(AppPath, '--clear-stale-proxy', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  end;
+  // The host clears the proxy and exits; the app would start the full UI and
+  // keep this setup waiting until the person closes it.
+  RunHost('--clear-stale-proxy');
 end;
 
 function PointsIntoApp(Value: String): Boolean;

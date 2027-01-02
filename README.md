@@ -103,7 +103,7 @@ f6cb515017e3acb35cde31294e319ce04a38574f1f3c0d8d1893132730eff536
 
 ### Windows 电脑版（当前正式版 1.2.0）
 
-- 1.2.2 测试版安装程序：`JiaHaoClash-1.2.2-pre.1-windows-amd64-setup.exe`（74,904,064 字节，约 71.4 MB），SHA-256 `6a16542ca38924c3c05f9311709ed749448d5447d2d4b38b8fe7c0b374a3d519`；这是 Pre-release 测试包，不设为 Latest。
+- 1.2.2 测试版安装程序：`JiaHaoClash-1.2.2-pre.1-windows-amd64-setup.exe`（74,904,064 字节，约 71.4 MB），SHA-256 `1d930ad606197ed4a77d858ad81771b0c0640613ef77a5d061aa30a0096a5089`；这是 Pre-release 测试包，不设为 Latest。
 - 1.2.0 正式版文件：`JiaHaoClash-1.2.0-windows-amd64-setup.exe`（74,912,256 字节，约 71.4 MB），从 [v1.2.0 正式版 Release](https://github.com/xiejiahao111227/JiaHaoClash/releases/tag/v1.2.0) 下载；SHA-256：
 
   ```text
@@ -164,7 +164,7 @@ flutter build apk --release --target-platform android-arm64
 - 改版本时只需要改 `pubspec.yaml` 的 `version`，再重新构建；APK 内的 `versionName` / `versionCode` 跟着变。当前 `versionCode` 采用上游脚本的 `YYYYMMDD` 格式；本轮 1.2.2 测试版为 `1.2.2+2027010201`，构建标签 `v1.2.2-pre.1`，Android、Windows 应用、安装器与关于页统一为 1.2.2（安装器显示标签 `v1.2.2-pre.1`）。
 - **发版流程（应用内更新依赖以下约定，缺一项更新就会失败或找不到包）**：改 `pubspec.yaml` 的 `version` 并构建 → 把 `build/app/outputs/flutter-apk/app-release.apk` 复制为仓库根目录 `JiaHaoClash-<version>-arm64-release.apk` → 生成同名 `JiaHaoClash-<version>-SHA256SUMS.txt`（APK 一行；Windows 安装版再加一行 setup）→ 创建并推送 tag `v<version>` → 在 GitHub 创建同名 Release，上传 APK、Windows setup（如有）和校验文件；正式版不勾 Pre-release 并设为 Latest，预览测试版勾 Pre-release（并放到 `pre` 分支）→ 在 Release 说明的「本次更新」编号列表外包一层 `<!-- flclash:changelog:begin -->` / `<!-- flclash:changelog:end -->`，这样新版本弹窗会显示这些条目 → 最后同步更新 README 的下载表、版本号与 SHA。
 - 仓库根目录的 APK 文件名、README 的下载表、`SHA256SUMS.txt` 和 GitHub Release 说明不会自动跟着改，发版时需要一起更新并重新上传 APK。当前 `v1.2.2-pre.1` 测试版按预发布流程发布为 Pre-release（不设为 Latest）；`v1.2.0` 正式版仍为 Latest（Android + Windows）；`v1.0.9`、`v1.0.8`、`v1.0.7`、`v1.0.6`、`v1.0.1`、`v1.0.1-pre.1`、`v1.0.0` 以及旧 `v1.0.0-pre.2`、`v1.0.0-pre.1` 的安装包保留在各自 Release。
-- Windows 安装程序随 Release 发布：资产名 `JiaHaoClash-<version>-windows-amd64-setup.exe`，校验文件里追加该文件的 SHA-256；安装后的应用会用上述 Windows 更新流程。`v1.2.2-pre.1` 的 Windows 测试安装程序（74,904,064 字节，SHA-256 `6a16542ca38924c3c05f9311709ed749448d5447d2d4b38b8fe7c0b374a3d519`）上传到该 Pre-release；`v1.2.0` 的 Windows 安装程序（74,912,256 字节，SHA-256 `000b5d56fdf862619e99c591c2f4ab6fb7cbff383be99841e907c2a6809a7e2f`）保留在正式 Release；`v1.0.10` 正式 Release 不再包含 Windows 资产，旧的 1.0.10 Windows 测试包已移出交付目录。后续正式版或测试版发布时都要同步上传 Windows setup 并写入校验文件，否则 Windows 安装版检查到新版本后只能前往 Release 页面手动下载。
+- Windows 安装程序随 Release 发布：资产名 `JiaHaoClash-<version>-windows-amd64-setup.exe`，校验文件里追加该文件的 SHA-256；安装后的应用会用上述 Windows 更新流程。`v1.2.2-pre.1` 的 Windows 测试安装程序（74,904,064 字节，SHA-256 `1d930ad606197ed4a77d858ad81771b0c0640613ef77a5d061aa30a0096a5089`）上传到该 Pre-release；`v1.2.0` 的 Windows 安装程序（74,912,256 字节，SHA-256 `000b5d56fdf862619e99c591c2f4ab6fb7cbff383be99841e907c2a6809a7e2f`）保留在正式 Release；`v1.0.10` 正式 Release 不再包含 Windows 资产，旧的 1.0.10 Windows 测试包已移出交付目录。后续正式版或测试版发布时都要同步上传 Windows setup 并写入校验文件，否则 Windows 安装版检查到新版本后只能前往 Release 页面手动下载。
 - 本 fork 的远端 `main` 在上游基线之上叠加：`4bc26bca`（`feat: 嘉豪Clash 1.0.0-pre.1`，63 个文件）以及后续的主题、更新、文档 / README 提交；上游后续的新提交不会自动合并进来。
 - 上游同步不是自动的：以后合并上游新版时，需要重新对照 `ThemeProps`、皮肤、通知和免责声明的改动，避免新上游字段覆盖这里的默认值。
 
@@ -176,7 +176,7 @@ flutter build apk --release --target-platform android-arm64
 - Flutter 本轮相关测试：更新弹窗与实时活动操作、新版本药丸、host 探测/更新模型、配置模型等 6 个文件共 **104 项全部通过**；新增「打开更新弹窗时发送 `app_update.offer`、关闭时发送 `app_update.dismiss`」断言后，`update_dialog_test` 24 项全部通过（`.tooling/logs/test-live-dialog-1202.log`）。
 - Rust host：官方接口生成测试 `the_app_knows_the_interface` 通过并重建了 `lib/host/generated/host_api.dart`；定向运行 `app_update` 23 项、`probes` 37 项、`settings` 2 项、`service_look` 1 项全部通过。完整 host 测试 `1005 passed / 26 failed / 2 ignored`，26 项失败均为 Windows 环境下的平台/路径断言（例如 `probes/final.yaml` 与 `probes\final.yaml` 分隔符不同、macOS keychain 测试），与本次改动无关。
 - Android 原生：`LiveActivityTest` 4 项、`SharedStateTest` 8 项、`ServiceConfigTest` 4 项、`NotificationTextTest` 3 项及 `service` 模块 36 项全部通过；`:app:testDebugUnitTest` 56 项中 1 项上游 `SystemWorkTest.only the file of a listed download is installed` 因 Windows 路径分隔符（期望 `/apk`、实际 `\apk`）失败，与本次无关。
-- 本地 `v1.2.2-pre.1` APK 57,676,148 字节，SHA-256 `49386ee3b7e3266154a6f9659981da4f642004bc9c3a581beccd277d10ab5aa8`（`aapt2` 核对 `versionName=1.2.2`、`versionCode=2027010201`、`label=嘉豪Clash`、三套 ABI；`libapp.so` 只含 `v1.2.2-pre.1`、不含 `v1.2.0` 或 `v1.1.0-pre.1`；含 `POST_PROMOTED_NOTIFICATIONS` 权限）；Windows 测试安装程序 74,904,064 字节，SHA-256 `6a16542ca38924c3c05f9311709ed749448d5447d2d4b38b8fe7c0b374a3d519`；`JiaHaoClash-1.2.2-pre.1-SHA256SUMS.txt` 同时包含两条。
+- 本地 `v1.2.2-pre.1` APK 57,676,148 字节，SHA-256 `49386ee3b7e3266154a6f9659981da4f642004bc9c3a581beccd277d10ab5aa8`（`aapt2` 核对 `versionName=1.2.2`、`versionCode=2027010201`、`label=嘉豪Clash`、三套 ABI；`libapp.so` 只含 `v1.2.2-pre.1`、不含 `v1.2.0` 或 `v1.1.0-pre.1`；含 `POST_PROMOTED_NOTIFICATIONS` 权限）；Windows 测试安装程序 74,904,064 字节，SHA-256 `1d930ad606197ed4a77d858ad81771b0c0640613ef77a5d061aa30a0096a5089`；`JiaHaoClash-1.2.2-pre.1-SHA256SUMS.txt` 同时包含两条。
 - 1.2.0 正式版历史验证记录保留：APK 57,654,928 字节 / SHA-256 `f6cb5150…`，Windows 74,912,256 字节 / SHA-256 `000b5d56…`；1.2.0 实机完成 host/Core 启动与 `host.hello`，并在发布后以真实 GitHub Latest 检查未再提示更新。
 - 旧 Windows 1.0.10 实机验证记录（安装、启动、更新提示与卸载）保留在本报告历史中；1.0.10 的 Windows 安装包不再属于正式版资产。
 
